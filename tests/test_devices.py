@@ -43,7 +43,7 @@ def test_no_delay_is_unchanged():
 
 
 def test_decoder_settings_field():
-    s = swi3score.DecoderSettings()
+    s = swi3score.DecoderSettings(starts_at_cold_start=True)
     s.hub_depth_overrides = [(2, 1), (3, 2)]
     assert list(s.hub_depth_overrides) == [(2, 1), (3, 2)]
 
@@ -138,7 +138,7 @@ def test_command_table_peripheral_register_name():
     QApplication.instance() or QApplication([])
     from swi3s_studio.model.registers import RegisterMap
     from swi3s_studio.ui.command_table import CommandTableModel
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     pm = PeripheralRegisterMap.from_json(
         _AMP.read_text(encoding="utf-8"))
     cmd = {"command": "WriteA32", "has_address": True, "address": 0x10000104,
@@ -156,7 +156,7 @@ def test_register_view_expansion_survives_rebuild():
     QApplication.instance() or QApplication([])
     from swi3s_studio.model.registers import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     pm = PeripheralRegisterMap.from_json(
         _AMP.read_text(encoding="utf-8"))
     rv = RegisterView(rmap)
@@ -186,7 +186,7 @@ def test_register_view_compare_shows_csv_only_device():
     QApplication.instance() or QApplication([])
     from swi3s_studio.model.registers import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     rv = RegisterView(rmap)
     df = DeviceRegisterFile(rmap, 0)
     df.apply_write(0x10000104, bytes([0x2A]))
@@ -206,7 +206,7 @@ def test_a_hub_depth_outside_the_range_is_clamped_and_reported():
     two rules."""
     from swi3s_studio import import_notes, workspace
     from swi3s_studio.session import MAX_HUB_DEPTH
-    assert workspace.MAX_HUB_DEPTH is MAX_HUB_DEPTH and MAX_HUB_DEPTH == 5
+    assert workspace.DECODE_INPUT_DOMAINS["hub_depth"] == (0, MAX_HUB_DEPTH) and MAX_HUB_DEPTH == 5
     saved = Workspace.single(source={"type": "demo"},
                              device_hub_depths={"2": 9, "3": -1, "4": 5, "12": 1})
     with import_notes.collect() as read:

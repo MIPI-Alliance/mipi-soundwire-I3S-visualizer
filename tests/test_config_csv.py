@@ -17,9 +17,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.model import Provenance
-from swi3s_studio.model.bus_config import BusConfig, demo_config
+from swi3s_studio.model.bus_config import BusConfig, Device, Manager, demo_config
 from swi3s_studio.session import Session
 from swi3s_studio.workspace import session_from_source
 
@@ -37,11 +38,11 @@ def test_bus_config_csv_roundtrip_preserves_display_and_manager():
     cfg = demo_config()
     cfg.dataports[0].display_fields = 5      # Sample+Bit (not the default 6)
     cfg.dataports[1].display_fields = 1      # Sample only
-    cfg.dataports[2].device_number = -1      # a manager data port
+    cfg.dataports[2].device = Manager()      # a manager data port
     cfg2 = BusConfig.from_csv_text(cfg.to_csv())
     assert cfg2.dataports[0].display_fields == 5, cfg2.dataports[0].display_fields
     assert cfg2.dataports[1].display_fields == 1, cfg2.dataports[1].display_fields
-    assert cfg2.dataports[2].device_number == -1, cfg2.dataports[2].device_number
+    assert cfg2.dataports[2].device == Manager(), cfg2.dataports[2].device
 
 
 def test_cds_per_source_roundtrip_and_legacy_migration():
@@ -84,7 +85,7 @@ def test_channel_grouping_exceeding_channels_is_safe():
     dp.channel_grouping = 17                        # absurd (> channels, > 16)
     with tempfile.TemporaryDirectory() as d:
         p = cfg.to_csv_file(os.path.join(d, "cg.csv"))
-        cells = swi3score.grid_from_csv(p, 16)      # must not crash / read OOB
+        cells = swi3score.grid_from_config(text_of(p), 16)      # must not crash / read OOB
     data = [c for c in cells if not c.get("is_cds")]
     assert data, "no data cells placed"
     assert all(c.get("channel", 0) == 0 for c in data)   # only channel 0 exists
@@ -98,7 +99,7 @@ def _grid_key(c: dict):
 def test_a_malformed_column_count_cannot_reach_the_decoder_as_a_modulus():
     """NumColumns_REG is not validated on the way in, and columnCount() is used as a MODULUS.
 
-    `LoadCsv` takes the field straight from parseInt, and `Decoder::run` computes
+    `LoadCsvText` keeps the cell's int32 value in the field, and `Decoder::run` computes
     `mColumn = (mColumnCount - phaseOffset % mColumnCount) % mColumnCount`, so an unclamped
     `NumColumns_REG,-1` is a division by zero (SIGFPE on x86_64, a silent mis-decode on
     ARM64).
@@ -121,8 +122,8 @@ def test_a_malformed_column_count_cannot_reach_the_decoder_as_a_modulus():
             with open(path, "w", encoding="utf-8") as f:
                 f.write(f"AppVersion,2.0.0\nNumColumns_REG,{num_columns}\n")
             src = swi3score.TransitionSampleSource(clock, data, False, False, 100_000_000)
-            settings = swi3score.DecoderSettings()
-            settings.config_csv_path = path
+            settings = swi3score.DecoderSettings(starts_at_cold_start=True)
+            settings.config_text = text_of(path)
             settings.decode_audio = False
             dec = swi3score.Decoder(src, settings)
             dec.run()                    # must not divide by zero
@@ -175,7 +176,7 @@ def test_config_csv_drives_decode_and_persists():
         sess = Session.from_demo(64, cold_start=True, config_csv=csv)
         # Reached the decoder, and the ORIGINAL path is persisted in the source
         # descriptor (not the normalized temp path).
-        assert sess._config_csv, "config path not applied to the decode"
+        assert sess.config_csv, "config path not applied to the decode"
         assert sess.source.get("config_csv") == csv, sess.source
 
 
@@ -192,7 +193,7 @@ def test_config_csv_decodes_a_capture_that_starts_after_the_commit():
         full.config_dataports_at(int(full.segments[-1]["start_sample"]) + 60000))
     with tempfile.TemporaryDirectory() as d:
         path = cfg.to_csv_file(os.path.join(d, "late.csv"))
-        csv_ports = {(dp.device_number, dp.number(i)) for i, dp in enumerate(cfg.dataports)
+        csv_ports = {(dp.device.number, dp.number(i)) for i, dp in enumerate(cfg.dataports)
                      if dp.enabled and dp.num_channels()}
         streams = set(Session(late, config_csv=path).audio_store().streams())
     assert csv_ports and streams == csv_ports == set(full.audio_store().streams())
@@ -204,7 +205,7 @@ def test_config_csv_survives_workspace_reload():
         sess = Session.from_demo(64, cold_start=True, config_csv=csv)
         reloaded = session_from_source(sess.source)
         assert reloaded.source.get("config_csv") == csv
-        assert reloaded._config_csv
+        assert reloaded.config_csv
 
 
 def test_gui_capture_open_actions():
@@ -231,26 +232,37 @@ def test_gui_capture_open_actions():
     assert not hasattr(win, "_file_gated") and not hasattr(win, "_file_always")
 
 
+def _past_the_setup() -> Session:
+    """The demo from past its last commit: a capture whose every row the config CSV of its
+    ports covers, opened without one."""
+    full = Session.from_demo(300)
+    t0 = int(full.segments[-1]["start_sample"]) + 20000
+    cap = full.capture.subcapture(t0, int(full.capture.clock_edges[-1]))
+    return Session(cap, source={"type": "test"})
+
+
 def test_apply_config_csv_imposes_grid_and_registers():
     """Applying a config CSV to an ALREADY-OPEN capture (no reopen) seeds the bus
-    grid and register map from it (Provenance.CSV) so both match the CSV from row 0,
-    and removing it reverts to the snoop-only decode."""
+    grid and register map of a section framed at its NumColumns from it (Provenance.CSV),
+    so both match the CSV from row 0 of a capture past its setup, and removing it reverts
+    to the snoop-only decode."""
     with tempfile.TemporaryDirectory() as d:
         csv = _config_csv(d)
-        sess = Session.from_demo(64)                          # opened WITHOUT a config CSV
+        sess = _past_the_setup()                              # opened WITHOUT a config CSV
         assert not sess._csv_replay
         grid_before = sorted(map(_grid_key, sess.grid_cells_at(0, 8)))
 
         sess.apply_config_csv(csv)                            # <-- in-place import
-        assert sess._config_csv and sess.source.get("config_csv") == csv
+        assert sess.config_csv and sess.source.get("config_csv") == csv
+        assert [g["config_source"] for g in sess.segments] == ["whole"]
 
         # Bus grid at row 0 matches the CSV (no wire commands are in effect yet, so the
         # CSV baseline is all there is).
-        want_grid = sorted(map(_grid_key, swi3score.grid_from_csv(csv, 8)))
+        want_grid = sorted(map(_grid_key, swi3score.grid_from_config(text_of(csv), 8)))
         assert sorted(map(_grid_key, sess.grid_cells_at(0, 8))) == want_grid
 
         # Register map at row 0 carries the CSV values, tagged "CSV Import".
-        want = {(dev, a): (v & 0xFF) for dev, a, v in swi3score.registers_from_csv(csv)}
+        want = {(dev, a): (v & 0xFF) for dev, a, v in swi3score.registers_from_config(text_of(csv))}
         files = sess.register_files_at(0)
         assert want, "config CSV encoded no registers"
         for (dev, a), v in want.items():
@@ -442,43 +454,56 @@ def test_imposing_a_wider_config_warns_instead_of_silently_dropping_ports(monkey
         assert started, "accepting the prompt must proceed to the re-decode"
 
 
+@pytest.mark.parametrize("fault", ["missing", "ValueError", "RuntimeError"])
+def test_imposing_a_csv_that_does_not_read_goes_to_the_session_import(monkeypatch, tmp_path,
+                                                                       fault):
+    """The import's width check reads the CSV first. A CSV that does not read (OSError,
+    ValueError) raises no prompt and goes on to the re-decode, whose Session import refuses
+    and reports it; any other error is not caught by the width check."""
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    QApplication.instance() or QApplication([])
+    from swi3s_studio.ui.main_window import MainWindow
+    win = MainWindow()
+    win.load_demo()
+    started, prompts = [], []
+    monkeypatch.setattr(win, "_load_async", lambda *a, **k: started.append(True))
+    monkeypatch.setattr(QMessageBox, "warning",
+                        staticmethod(lambda *a, **k: prompts.append(a) or QMessageBox.No))
+    path = tmp_path / "bad.csv"
+    if fault != "missing":
+        def boom(_path):
+            raise {"ValueError": ValueError, "RuntimeError": RuntimeError}[fault]("width check")
+        monkeypatch.setattr(win._authoring_ctl, "config_from_csv", boom)
+        path.write_text("x\n")
+    if fault == "RuntimeError":
+        with pytest.raises(RuntimeError, match="width check"):
+            win._apply_config_csv_path(str(path))
+        assert not started
+    else:
+        win._apply_config_csv_path(str(path))
+        assert started and not prompts
+
+
 def test_the_collision_check_sees_what_the_csv_will_encode():
-    """`duplicate_dp_numbers` and the CSV writer must agree about the device number.
-
-    The writer collapses anything outside {-1} u [0, 11] onto device 0, because the register
-    cannot hold the -1 Manager sentinel and has nowhere else to put an out-of-range value.
-    Both go through `csv_device_identity`, so two ports at -2 and -9 sharing a dp_number
-    collide in the check before the export merges them.
-
-    The Manager and a genuine device 0 sharing a
-    dp_number is LEGITIMATE (the flag distinguishes them on the wire and on reload), so
-    keying on the collapsed number alone would invent a collision.
-    """
-    from swi3s_studio.model.bus_config import csv_device_identity
-
-    # The encoding itself: the pair the CSV carries.
-    assert csv_device_identity(-1) == (0, True), "Manager encodes as device 0 + flag"
-    assert csv_device_identity(0) == (0, False)
-    assert csv_device_identity(7) == (7, False)
-    assert csv_device_identity(-2) == (0, False), "out of range has nowhere but device 0"
-    assert csv_device_identity(-9) == (0, False)
-
-    # 1. Out-of-range ports that the export would merge are reported BEFORE the export.
+    """`duplicate_dp_numbers` keys on the port's device as the CSV writes it: two ports on one
+    device sharing a dp_number collide, two on different devices (an off-bus number, which
+    the CSV writes as read, included) do not, and the Manager is not device 0."""
+    # 1. Off-bus numbers are written as read, so only the same number collides.
     merged = demo_config()
-    merged.dataports[0].device_number = -2
+    merged.dataports[0].device = Device(-2)
     merged.dataports[0].dp_number = 3
-    merged.dataports[1].device_number = -9
+    merged.dataports[1].device = Device(-9)
     merged.dataports[1].dp_number = 3
-    dups = merged.duplicate_dp_numbers()
-    assert 0 in dups and 1 in dups, \
-        f"two ports the export merges onto device 0 must collide, got {dups}"
+    assert merged.duplicate_dp_numbers() == []
+    merged.dataports[1].device = Device(-2)
+    assert {0, 1} <= set(merged.duplicate_dp_numbers())
 
     # 2. Manager + a real device 0 on the same dp_number is not a collision.
     ok = demo_config()
     ok.dataports[5].dp_number = 99            # move the slot that owns dp 5 by default
-    ok.dataports[0].device_number = -1
+    ok.dataports[0].device = Manager()
     ok.dataports[0].dp_number = 5
-    ok.dataports[1].device_number = 0
+    ok.dataports[1].device = Device(0)
     ok.dataports[1].dp_number = 5
     assert ok.duplicate_dp_numbers() == [], \
         "the Manager and device 0 are distinct on the wire; this is not a clash"
@@ -486,13 +511,13 @@ def test_the_collision_check_sees_what_the_csv_will_encode():
     # 3. And that pair still round-trips with the Manager intact.
     with tempfile.TemporaryDirectory() as d:
         back = BusConfig.from_csv(ok.to_csv_file(os.path.join(d, "mgr.csv")))
-    assert back.dataports[0].device_number == -1, "the Manager flag did not survive"
-    assert back.dataports[1].device_number == 0
+    assert back.dataports[0].device == Manager(), "the Manager flag did not survive"
+    assert back.dataports[1].device == Device(0)
 
     # 4. An ordinary same-device collision is still caught.
     same = demo_config()
-    same.dataports[0].device_number = 4
+    same.dataports[0].device = Device(4)
     same.dataports[0].dp_number = 2
-    same.dataports[1].device_number = 4
+    same.dataports[1].device = Device(4)
     same.dataports[1].dp_number = 2
     assert {0, 1} <= set(same.duplicate_dp_numbers())

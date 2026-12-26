@@ -44,16 +44,11 @@ FAULT, VENDOR, EVENT, STATE = "fault", "vendor", "event", "state"
 _REPORTING_PREFIXES = ("IntStat", "IntCascade", "DevStat", "PortStatus", "ReadyCh",
                        "EC_", "COUNT_")
 
-_rmap = None
-
 
 def _register_map():
-    """The shared spec register map, loaded once (this is called per command byte)."""
-    global _rmap
-    if _rmap is None:
-        from ..model import RegisterMap
-        _rmap = RegisterMap.load()
-    return _rmap
+    """The shared spec register map (RegisterMap.default, resolved once)."""
+    from ..model import RegisterMap
+    return RegisterMap.default()
 
 
 def classify(field_name: str) -> str:

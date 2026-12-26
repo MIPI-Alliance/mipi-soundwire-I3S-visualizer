@@ -12,8 +12,9 @@ import os
 import tempfile
 
 import swi3score
+from config_text import text_of
 
-from swi3s_studio.model.bus_config import BusConfig, demo_config
+from swi3s_studio.model.bus_config import BusConfig, Device, demo_config
 from swi3s_studio.swviz.io.csv_handler import CSVHandler
 from swi3s_studio.swviz.models import Interface
 from swi3s_studio.swviz.viz import VizConfig
@@ -28,7 +29,7 @@ def _tmp(name="t.csv"):
 def test_number_resolution():
     cfg = BusConfig()
     # Unset sentinel resolves to the slot index.
-    assert cfg.dataports[5].dp_number == -1
+    assert cfg.dataports[5].dp_number is None
     assert cfg.dataports[5].number(5) == 5
     # Explicit number overrides.
     cfg.dataports[5].dp_number = 20
@@ -37,14 +38,14 @@ def test_number_resolution():
 
 def test_uniqueness_within_device():
     cfg = demo_config()
-    cfg.dataports[0].device_number = 0
+    cfg.dataports[0].device = Device(0)
     cfg.dataports[0].dp_number = 17
-    cfg.dataports[1].device_number = 0
+    cfg.dataports[1].device = Device(0)
     cfg.dataports[1].dp_number = 17
     # BOTH slots of a colliding group are reported, so the authoring check catches
     # the clash no matter which slot the user just edited (not only the later one).
     assert set(cfg.duplicate_dp_numbers()) == {0, 1}
-    cfg.dataports[1].device_number = 1
+    cfg.dataports[1].device = Device(1)
     assert cfg.duplicate_dp_numbers() == []          # same number, different device -> ok
     # Defaults (distinct = slot index) never collide.
     assert BusConfig().duplicate_dp_numbers() == []
@@ -88,7 +89,7 @@ def test_v2_backcompat_missing_row():
     with open(p, "w", encoding="utf-8") as f:
         f.write(stripped)
     back = BusConfig.from_csv(p)
-    assert back.dataports[7].dp_number == -1         # absent -> sentinel
+    assert back.dataports[7].number(7) == 7          # absent -> the column's number
     assert back.dataports[7].number(7) == 7          # resolves to slot index
 
 
@@ -110,7 +111,7 @@ def test_cpp_register_addressing_follows_number():
     cfg.dataports[0].dp_number = 17                  # re-target dev0 DP0 -> block 0x2000+17*0x100
     p = _tmp()
     cfg.to_csv_file(p)
-    regs = swi3score.registers_from_csv(p)           # (device, address, value)
+    regs = swi3score.registers_from_config(text_of(p))           # (device, address, value)
     block = 0x2000 + 17 * 0x100
     hits = [a for (d, a, _v) in regs if d == 0 and block <= a < block + 0x100]
     assert hits, f"no dev0 registers in DP17 block 0x{block:X}"

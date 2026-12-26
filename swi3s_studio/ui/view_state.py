@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 from typing import Any, List, Optional
 
-from .. import import_notes
+from .. import import_notes, untrusted
 from ..model.registers import DEVICE_COUNT
 
 MAX_PX = 1 << 16                 # the widest column or pane a saved width may name
@@ -50,10 +50,22 @@ def bounded_number(v, lo: int, hi: int) -> Optional[int]:
     return n if n is not None and lo <= n <= hi else None
 
 
-def valid_width(w) -> bool:
-    """Whether `w` is a saved column or pane width: a whole JSON number of 1..MAX_PX
-    pixels (int(w) is the width)."""
-    return bounded_number(w, 1, MAX_PX) is not None
+def saved_width(w) -> Optional[int]:
+    """`w` as a saved column or pane width, a whole JSON number of 1..MAX_PX pixels; None
+    for any other value."""
+    return bounded_number(w, 1, MAX_PX)
+
+
+def _each(what: str, values: list) -> List[str]:
+    """One `_report` entry naming the saved `values` that do not read: `what`, then the first
+    few of them by `untrusted.shown` and how many more; none for no values."""
+    return [f"{what} {import_notes.listed(untrusted.shown(v) for v in values)}"] if values else []
+
+
+def _listed(v):
+    """A saved list's entries: () for a missing value, else `v` itself, so a value that is
+    not a list raises one of `_BAD_VALUE` where its entries are read."""
+    return () if v is None else v
 
 
 def _ints(row, n: int) -> tuple:
@@ -69,12 +81,11 @@ def _ints(row, n: int) -> tuple:
 
 def _flag(d: dict, key: str, bad: List[str]) -> Optional[bool]:
     """d[key] when it is a JSON true or false; None when absent, and None with `key` added
-    to `bad` when it is anything else."""
-    v = d.get(key)
-    if v is None or isinstance(v, bool):
-        return v
-    bad.append(key)
-    return None
+    to `bad` for any other value, null included (`untrusted.saved_flag`)."""
+    v, read = untrusted.saved_flag(d, key, None)
+    if not read:
+        bad.append(key)
+    return v
 
 
 def _report(source: Optional[str], pane: str, bad: List[str],
@@ -129,7 +140,7 @@ def restore_audio(view, d: Any, zoom: bool = True, source: Optional[str] = None)
     bad: List[str] = []
     saved = d.get("channels")
     try:
-        chans: Optional[set] = {_ints(r, 3) for r in saved or ()}
+        chans: Optional[set] = {_ints(r, 3) for r in _listed(saved)}
     except _BAD_VALUE:
         chans = None
         bad.append("channels")
@@ -137,12 +148,12 @@ def restore_audio(view, d: Any, zoom: bool = True, source: Optional[str] = None)
     if chans is not None and (chans or isinstance(saved, list)):
         view.set_channel_selection(chans)
     try:
-        spectro = {_ints(r, 3) for r in d.get("spectrogram") or ()}
+        spectro = {_ints(r, 3) for r in _listed(d.get("spectrogram"))}
     except _BAD_VALUE:
         spectro = None
         bad.append("spectrogram")
     try:
-        frames = {t[:3]: t[3] for t in (_ints(r, 4) for r in d.get("spectrogram_frames") or ())}
+        frames = {t[:3]: t[3] for t in (_ints(r, 4) for r in _listed(d.get("spectrogram_frames")))}
     except _BAD_VALUE:
         frames = None
         bad.append("spectrogram_frames")
@@ -172,14 +183,15 @@ def restore_audio(view, d: Any, zoom: bool = True, source: Optional[str] = None)
     if vzoom is not None and vzoom != view._vzoom_btn.isChecked():
         view._vzoom_btn.setChecked(vzoom)
     width = d.get("channel_list_width")
-    if width is not None and bounded_number(width, 0, MAX_PX) is None:
+    px = bounded_number(width, 0, MAX_PX)
+    if width is not None and px is None:
         bad.append("channel_list_width")
-    elif width is not None:
-        width = int(width)
+    elif px is not None:
+        width = px
         total = sum(view._splitter.sizes())
         view._splitter.setSizes([width, max(1, total - width)])
     rng = _pair(d.get("x_range_s"))
-    if rng is None and d.get("x_range_s"):
+    if rng is None and d.get("x_range_s") is not None:
         bad.append("x_range_s")
     _report(source, "Audio", bad)
     if zoom and rng is not None:
@@ -188,7 +200,7 @@ def restore_audio(view, d: Any, zoom: bool = True, source: Optional[str] = None)
 
 # ---- Capture (one view per lane) ----
 _CAPTURE_TOGGLES = (("rsp_markers", "_cds_btn"), ("samples", "_samp_btn"),
-                    ("hide_legend", "_legend_btn"))
+                    ("hide_legend", "_legend_btn"), ("show_clock", "_clock_btn"))
 
 
 def capture_state(view) -> dict:
@@ -210,7 +222,7 @@ def restore_capture(view, d: Any, zoom: bool = True, source: Optional[str] = Non
             if btn.isEnabled() and on != btn.isChecked():
                 btn.setChecked(on)
     rng = _pair(d.get("x_range_s"))
-    if rng is None and d.get("x_range_s"):
+    if rng is None and d.get("x_range_s") is not None:
         bad.append("x_range_s")
     _report(source, "Capture", bad)
     if zoom and rng is not None:
@@ -278,10 +290,10 @@ def restore_commands_header(table, d: Any, source: Optional[str] = None) -> None
         column, order = names.index(pair[0]), Qt.SortOrder(direction)
     if sort is not None and column < 0 and source is not None:
         if sortable:
-            import_notes.warn(source, f"the saved Commands sort order {sort[1]!r} is not 0 "
+            import_notes.warn(source, f"the saved Commands sort order {untrusted.shown(sort[1])} is not 0 "
                                       f"or 1; the rows are in capture order")
         else:
-            what = repr(sort[0]) if pair and isinstance(sort[0], str) else repr(sort)
+            what = untrusted.shown(sort[0] if pair and isinstance(sort[0], str) else sort)
             import_notes.warn(source, f"the saved Commands sort {what} is not a sortable "
                                       f"column of the table; the rows are in capture order")
     table.sortByColumn(column, order)
@@ -318,8 +330,8 @@ def restore_samples(view, d: Any, source: Optional[str] = None) -> None:
         return
     bad: List[str] = []
     try:
-        ports = {_ints(r, 2) for r in d.get("ports") or ()}
-        chans = {_ints([c], 1)[0] for c in d.get("channels") or ()}
+        ports = {_ints(r, 2) for r in _listed(d.get("ports"))}
+        chans = {_ints([c], 1)[0] for c in _listed(d.get("channels"))}
     except _BAD_VALUE:
         bad.append("ports or channels")       # the boxes stay; op and value still apply
     else:
@@ -336,7 +348,7 @@ def restore_samples(view, d: Any, source: Optional[str] = None) -> None:
     if i >= 0:
         view._op_cb.setCurrentIndex(i)
     elif "op" in d and op != "":
-        bad.append(f"op {op!r}")
+        bad.append(f"op {untrusted.shown(op)}")
     view._op_cb.blockSignals(False)
     if isinstance(value, str):
         view._val_edit.blockSignals(True)
@@ -367,7 +379,7 @@ def restore_registers(view, d: Any, source: Optional[str] = None) -> None:
         if dev is not None:
             view.choose_device(dev)
         else:
-            bad.append(f"device {d.get('device')!r}")
+            bad.append(f"device {untrusted.shown(d.get('device'))}")
     hidden = d.get("hidden")
     # The open blocks are the unfiltered ones: the filter is off while they are opened, then
     # takes the saved setting, or the pane's own when the saved one is missing or malformed.
@@ -377,7 +389,7 @@ def restore_registers(view, d: Any, source: Optional[str] = None) -> None:
     if isinstance(expanded, list):
         names = [v for v in expanded if isinstance(v, str)]
         view.set_expanded_blocks(names)       # each entry is a block id or a block title
-        bad.extend(f"open block {v!r}" for v in expanded if not isinstance(v, str))
+        bad.extend(_each("open block", [v for v in expanded if not isinstance(v, str)]))
     elif expanded is not None:
         bad.append("expanded")
     if isinstance(hidden, list):
@@ -385,7 +397,8 @@ def restore_registers(view, d: Any, source: Optional[str] = None) -> None:
         known = {p.value: p for p in Provenance}
         names = [v for v in hidden if isinstance(v, str)]
         view.set_hidden_provenances(known[v] for v in names if v in known)
-        bad.extend(f"filter {v!r}" for v in hidden if not isinstance(v, str) or v not in known)
+        bad.extend(_each("filter", [v for v in hidden
+                                    if not isinstance(v, str) or v not in known]))
     else:
         view.set_hidden_provenances(kept_filter)
         if hidden is not None:
@@ -397,8 +410,8 @@ def restore_registers(view, d: Any, source: Optional[str] = None) -> None:
         bad.append("col_widths")
     widths = widths if isinstance(widths, dict) else {}
     titles = set(view.column_titles())
-    bad.extend(f"width of {t!r}" for t, w in widths.items()
-               if str(t) not in titles or not valid_width(w))
+    bad.extend(_each("width of", [t for t, w in widths.items()
+                                  if str(t) not in titles or saved_width(w) is None]))
     view.set_column_widths(widths)
     _report(source, "Registers", bad)
 
@@ -467,8 +480,8 @@ def restore_timing(view, d: Any, source: Optional[str] = None) -> None:
             i = _region_by_span(view, str(d.get("region", "")))
     if i >= 0 and i != view._region.currentIndex():
         view._region.setCurrentIndex(i)               # rebuilds the filter for the region
-    elif i < 0 and (d.get("region") or section is not None):
-        bad.append(f"region {d.get('region', section)!r}")
+    elif i < 0 and (d.get("region") not in (None, "") or section is not None):
+        bad.append(f"region {untrusted.shown(d.get('region', section))}")
     want = d.get("filter")
     if isinstance(want, list):
         if not all(isinstance(w, str) for w in want):
@@ -484,7 +497,8 @@ def restore_timing(view, d: Any, source: Optional[str] = None) -> None:
         bad.append("filter")
     if isinstance(d.get("hidden"), list):
         rows = d["hidden"]
-        if all(isinstance(r, list) and len(r) == 2 and all(isinstance(x, bool) for x in r)
+        if all(isinstance(r, list) and len(r) == 2
+               and all(untrusted.flag(x) is not None for x in r)
                for r in rows):
             view._cat_hidden = {(a, b) for a, b in rows}
         else:

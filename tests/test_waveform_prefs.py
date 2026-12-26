@@ -288,3 +288,8 @@ def test_preferences_is_in_the_menu(win):
     assert act.text().replace("&", "") == want
     assert act.menuRole() == act.MenuRole.PreferencesRole      # macOS: the app menu, ⌘,
     assert any(act in m.menu().actions() for m in win.menuBar().actions() if m.menu())
+
+
+def test_the_default_colours_of_an_unknown_kind_are_a_key_error():
+    with pytest.raises(KeyError, match="'nope'"):
+        line_style.defaults("nope")

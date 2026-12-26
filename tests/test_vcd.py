@@ -9,6 +9,7 @@ Run: QT_QPA_PLATFORM=offscreen PYTHONPATH=. python3 -m pytest tests/test_vcd.py
 import os
 import re
 import tempfile
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -18,6 +19,7 @@ import pytest
 from swi3s_studio import decode_capture, import_notes
 from swi3s_studio.ingest import transitions, vcd
 from swi3s_studio.ingest.capture import Capture
+from swi3s_studio.untrusted import quoted
 
 
 def _write_vcd(path, cap, clk_id="!", dat_id="%", timescale="1ns", extra_vars=""):
@@ -63,7 +65,7 @@ def _write_vcd(path, cap, clk_id="!", dat_id="%", timescale="1ns", extra_vars=""
 def _slow_vcd(tmp_path, timescale):
     p = tmp_path / "slow.vcd"
     cap = Capture(np.array([1, 2], dtype=np.uint64), np.array([2], dtype=np.uint64),
-                  False, False, 1)
+                  False, False, 1, source="test")
     _write_vcd(str(p), cap, timescale=timescale)
     return str(p)
 
@@ -264,8 +266,7 @@ def test_malformed_time_stamp_names_the_file_and_token(tmp_path):
     for bad in ("#2.5", "#-5", "#abc", "#" + "9" * 30, "#\u0663", f"#{1 << 64}"):
         p = tmp_path / "bad.vcd"
         p.write_text(_VCD_HEAD + f"#0\n0!\n0%\n{bad}\n1!\n", encoding="utf-8")
-        shown = bad if len(bad) <= 40 else bad[:40] + "\u2026"
-        with pytest.raises(ValueError, match=r"bad\.vcd: " + re.escape(repr(shown))
+        with pytest.raises(ValueError, match=r"bad\.vcd: " + re.escape(quoted(bad))
                            + " is not a time stamp"):
             vcd.load_capture(str(p), "!", "%")
 
@@ -313,8 +314,7 @@ def test_an_unterminated_block_is_reported_by_its_keyword_once(tmp_path):
     assert len(open_notes) == 1 and "$comment block has no $end" in open_notes[0]
 
 
-@pytest.mark.parametrize("native", [True, False])
-def test_a_dump_on_one_line_is_read_in_steps(tmp_path, monkeypatch, native):
+def test_a_dump_on_one_line_is_read_in_steps(tmp_path, monkeypatch):
     changes = " ".join(f"#{t} {t % 2}!" for t in range(1, 40001))
     p = tmp_path / "flat.vcd"
     p.write_text(_VCD_HEAD.replace("\n", " ") + "#0 0! 0% " + changes + "\n", encoding="utf-8")
@@ -338,10 +338,7 @@ def test_a_dump_on_one_line_is_read_in_steps(tmp_path, monkeypatch, native):
         def __exit__(self, *exc):
             return self.f.__exit__(*exc)
 
-    if not native:
-        monkeypatch.setattr(vcd, "_NATIVE", None)
     monkeypatch.setattr(vcd, "_READ_CHARS", step)
-    monkeypatch.setattr(vcd, "_READ_BYTES", step)
     monkeypatch.setattr(vcd, "_NATIVE_READ_BYTES", step)
     monkeypatch.setattr(vcd, "open", lambda *a, **k: _Spy(real_open(*a, **k)), raising=False)
     cap = vcd.load_capture(str(p), "!", "%")
@@ -349,33 +346,6 @@ def test_a_dump_on_one_line_is_read_in_steps(tmp_path, monkeypatch, native):
     assert cap.clock_edges.tolist() == list(range(1, 40001))
     assert len(reads) > 100                          # many steps, not one read of the file
     assert all(n == step and got <= step for n, got in reads)
-
-
-def test_the_value_changes_are_read_by_the_native_scanner(tmp_path, monkeypatch):
-    """The module routes through swi3score.VcdScanner when the loaded core has it; the
-    NumPy reader (`_scan`) is not reached."""
-    import swi3score
-    assert vcd._NATIVE is swi3score.VcdScanner
-
-    def no_array_reader(*_a, **_k):
-        raise AssertionError("the NumPy reader was used")
-
-    monkeypatch.setattr(vcd, "_scan", no_array_reader)
-    cap, _notes = _load_text(tmp_path, "#0\n0!\n0%\n#10\n1!\n#20\n1%\n")
-    assert cap.clock_edges.tolist() == [10] and cap.data_edges.tolist() == [20]
-    assert vcd.transition_counts_until(str(tmp_path / "t.vcd")) == ({"!": 1, "%": 1}, False, 20)
-
-
-def test_without_the_native_scanner_the_numpy_reader_reads_the_value_changes(tmp_path,
-                                                                              monkeypatch):
-    monkeypatch.setattr(vcd, "_NATIVE", None)
-    used = []
-    real = vcd._scan
-    monkeypatch.setattr(vcd, "_scan", lambda *a: used.append(1) or real(*a))
-    cap, _notes = _load_text(tmp_path, "#0\n0!\n0%\n#10\n1!\n#20\n1%\n")
-    assert cap.clock_edges.tolist() == [10] and cap.data_edges.tolist() == [20]
-    assert vcd.transition_counts_until(str(tmp_path / "t.vcd")) == ({"!": 1, "%": 1}, False, 20)
-    assert len(used) == 2
 
 
 def test_a_token_that_straddles_a_read_step_is_not_split(tmp_path):
@@ -490,8 +460,11 @@ def test_a_bounded_count_stops_after_the_given_number_of_changes(tmp_path):
     assert cut and counts == {"!": 4}
 
 
-def test_the_edge_budget_is_checked_every_so_many_edges_and_refuses_only_when_exceeded(
+def test_the_edge_budget_is_checked_every_so_many_edges_and_when_the_scan_ends(
         tmp_path, monkeypatch):
+    """The edges held are checked against the budget every `_CHECK_EVERY` edges and once
+    more when the scan ends, so a dump of fewer edges than that is refused past it too,
+    by the time of its last edge; a dump at the budget loads."""
     monkeypatch.setattr(vcd, "_CHECK_EVERY", 4)
     lines = ["$timescale 1ns $end", "$var wire 1 ! clk $end", "$enddefinitions $end", "#0", "0!"]
     for t in range(1, 5):
@@ -504,7 +477,10 @@ def test_the_edge_budget_is_checked_every_so_many_edges_and_refuses_only_when_ex
         with pytest.raises(vcd.VcdTooLargeError):
             vcd.load_capture(str(p), "!", "%", max_bytes=held - 1)
         monkeypatch.setattr(vcd, "_CHECK_EVERY", 5)   # the fifth edge is never reached
-        assert vcd.load_capture(str(p), "!", "%", max_bytes=1).clock_edges.size == 4
+        assert vcd.load_capture(str(p), "!", "%", max_bytes=held).clock_edges.size == 4
+        with pytest.raises(vcd.VcdTooLargeError) as e:
+            vcd.load_capture(str(p), "!", "%", max_bytes=held - 1)
+        assert (e.value.edges, e.value.held, e.value.last_time) == (4, held, 4)
 
 
 def test_a_clock_signal_that_is_also_the_data_signal_is_refused_by_file(tmp_path):
@@ -642,3 +618,61 @@ def test_a_dump_with_no_enddefinitions_says_the_header_is_unterminated(tmp_path,
 def test_a_dump_with_its_enddefinitions_makes_no_header_note(tmp_path):
     cap, notes = _load_text(tmp_path, "#0\n0!\n0%\n#10\n1!\n")
     assert cap.clock_edges.tolist() == [10] and notes == []
+
+
+def test_a_time_stamp_that_is_not_utf8_is_refused_by_name(tmp_path):
+    p = tmp_path / "raw.vcd"
+    p.write_bytes(_VCD_HEAD.encode("utf-8") + b"#0\n0!\n0%\n#1\xff2\n1!\n")
+    with pytest.raises(ValueError, match=r"raw\.vcd: '#1�2' is not a time stamp"):
+        vcd.load_capture(str(p), "!", "%")
+
+
+def test_a_long_bad_timescale_is_shown_clipped_by_the_one_clip_rule(tmp_path):
+    text = "9" * 200 + " parsecs"
+    p = tmp_path / "ts.vcd"
+    p.write_text(_VCD_HEAD.replace("$timescale 1ns $end", f"$timescale {text} $end"),
+                 encoding="utf-8")
+    with pytest.raises(ValueError, match=re.escape(f"ts.vcd: unrecognised $timescale "
+                                                   f"{quoted(text.replace(' ', ''))}")):
+        vcd.read_info(str(p))
+
+
+def _two_signal_vcd(path, clk: bytes, dat: bytes, name: bytes = b"clk") -> str:
+    body = (b"$timescale 1ns $end\n$scope module t $end\n$var wire 1 " + clk + b" " + name
+            + b" $end\n$var wire 1 " + dat + b" dat $end\n$upscope $end\n$enddefinitions $end\n"
+            + b"#0\n0" + clk + b"\n0" + dat + b"\n"
+            + b"".join(b"#%d\n%d" % (t, (t // 10) & 1) + clk + b"\n" for t in range(10, 400, 10))
+            + b"#395\n1" + dat + b"\n")
+    Path(path).write_bytes(body)
+    return str(path)
+
+
+@pytest.mark.parametrize("clk, dat, refused", [
+    (b"\xff", b"\xfe", [b"\xff", b"\xfe"]),         # two codes that are not UTF-8
+    (b"\xff", b"!", [b"\xff"]),                     # one
+    (b"a\x80", b"a\x81", [b"a\x80", b"a\x81"]),     # differing in a byte that is not UTF-8
+    ("é".encode(), "ü".encode(), []),               # UTF-8 codes stay two signals
+])
+def test_identifier_codes_that_are_not_text_are_refused_naming_them(tmp_path, clk, dat,
+                                                                  refused):
+    """Two identifier codes never read as one signal: a code that is not UTF-8 text is
+    refused by read_info, the probe and the load, naming its bytes; UTF-8 codes stay two
+    signals."""
+    from swi3s_studio.ingest import probe
+    path = _two_signal_vcd(tmp_path / "v.vcd", clk, dat)
+    if not refused:
+        info = vcd.read_info(path)
+        assert [s.ident for s in info.scalar_signals] == [clk.decode(), dat.decode()]
+        cap = vcd.load_capture(path, clk.decode(), dat.decode(), max_bytes=0)
+        assert cap.clock_edges.size == 39 and cap.data_edges.size == 1
+        return
+    named = ", ".join(repr(b) for b in refused)
+    for read in (vcd.read_info, lambda p: probe.probe([p])):
+        with pytest.raises(ValueError, match=re.escape("v.vcd: the identifier code") + ".*"
+                           + re.escape(named) + ".* not UTF-8 text"):
+            read(path)
+
+
+def test_a_reference_name_that_is_not_utf8_is_shown_with_a_replacement_character(tmp_path):
+    path = _two_signal_vcd(tmp_path / "v.vcd", b"!", b'"', name=b"cl\xffk")
+    assert [s.name for s in vcd.read_info(path).scalar_signals] == ["cl�k", "dat"]

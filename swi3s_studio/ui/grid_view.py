@@ -1,7 +1,7 @@
 """2D bus-grid view: the Rows x Columns raster, rendered like the SWI3S Visualizer.
 
 Cells come from the C++ placement cascade (`Session.grid_cells()` for a decoded
-bus, or `grid_from_csv` for an authored config) — the same renderer serves both.
+bus, or `grid_from_config` for an authored config) — the same renderer serves both.
 The grid is MULTI-EMIT: each (row, col) may carry a *source* transport (drawn in
 the top half of the row) and a *sink* transport (bottom half), exactly like the
 Visualizer's source/sink split. Data cells are coloured per (device, data-port)

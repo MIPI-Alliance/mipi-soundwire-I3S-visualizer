@@ -4127,7 +4127,7 @@ def test_a_crossing_symbol_carries_one_coefficient_wherever_it_appears():
 def test_every_lone_clock_detection_is_an_x_mp_crossing():
     """A single crossing is named for its direction, driver then receiver: the Manager drives
     the clock and a Peripheral receives it, so a Peripheral's lone detection of it is `X_MP`,
-    `X_MP,A` / `X_MP,B` at Peripheral A / B on a P->P leg (`clock_detection_symbol`). `X_PM`
+    `X_MP,A` / `X_MP,B` at Peripheral A / B on a P->P leg (`clock_detection`). `X_PM`
     on `Man_t_RF,CLK` is only a Sigma_cross,PM sum's clock addend, shown beside its data
     addend on `Per_t_RF,DATA` with the sum's case letters: PM_setup's, and
     Sigma_cross,PM,hold's same-polarity cases, `rr` / `ff`, on both lanes. Every other

@@ -17,7 +17,7 @@ def decode_demo(samples_per_channel: int = 300):
     # (auto column-detect + UI-rate tracking need a few rows of each geometry).
     levels = swi3score.make_demo_levels(samples_per_channel)
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    settings = swi3score.DecoderSettings()  # auto column count, audio on
+    settings = swi3score.DecoderSettings(starts_at_cold_start=True)  # auto column count, audio on
     dec = swi3score.Decoder(src, settings)
     dec.run()
     return dec
@@ -67,7 +67,7 @@ def test_dscr_disable_drops_port_from_audio_and_samples():
 
     # A confirmed DSCR commit (is_commit, NOT a sync point) is present.
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    d = swi3score.Decoder(src, swi3score.DecoderSettings())
+    d = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     dscr = [c for c in d.commands()
             if c.get("is_commit") and c.get("commit_confirmed") and not c.get("has_sync_point")]
@@ -85,7 +85,7 @@ def test_dscr_disable_drops_port_from_audio_and_samples():
     # Samples-view cousin: with bit-sample collection on, dp1 must produce NO bit samples
     # after the DSCR row (else the Raw Capture / samples view shows the disabled port too).
     src2 = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.collect_bit_samples = True
     d2 = swi3score.Decoder(src2, st)
     d2.run()
@@ -103,7 +103,7 @@ def test_dscr_disabling_last_port_stops_audio():
     N = 64
     levels = swi3score.make_dscr_disable_levels(N, disable_all=True)
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    d = swi3score.Decoder(src, swi3score.DecoderSettings())
+    d = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     # Both ports are disabled by the DSCR, so each stops at the commit (only the first-phase
     # N samples), instead of running to the end of the capture (2N).
@@ -120,7 +120,7 @@ def test_dscr_enabling_a_port_decodes_it_from_its_first_sample():
     N = 64
     levels = swi3score.make_dscr_enable_levels(N)
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                          swi3score.DecoderSettings())
+                          swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     commits = [(c["command"], c.get("has_sync_point")) for c in d.commands()
                if c.get("is_commit") and c.get("commit_confirmed")]
@@ -139,7 +139,7 @@ def test_dscr_enabling_a_port_decodes_it_from_its_first_sample():
     from swi3s_studio.ingest import transitions
     from swi3s_studio.session import Session
     cap = transitions.build_capture_from_levels(levels)   # seekable — same numbering both paths
-    st = swi3score.DecoderSettings(); st.collect_bit_samples = True
+    st = swi3score.DecoderSettings(starts_at_cold_start=True); st.collect_bit_samples = True
     full = swi3score.Decoder(cap.sample_source(), st); full.run()
     sample = np.asarray(full.bit_samples()["sample"], np.int64)
     dp = np.asarray(full.bit_samples()["dp"], np.int32)
@@ -149,7 +149,7 @@ def test_dscr_enabling_a_port_decodes_it_from_its_first_sample():
     w_sample = np.asarray(win["sample"], np.int64)
     w_dp = np.asarray(win["dp"], np.int32)
     for port in (0, 1):
-        expect = np.sort(sample[(dp == port) & (sample >= lo) & (sample <= hi)])
+        expect = np.sort(sample[(dp == port) & (sample >= lo) & (sample < hi)])
         assert expect.size > 100, port
         assert np.array_equal(np.sort(w_sample[w_dp == port]), expect), port
 
@@ -164,7 +164,7 @@ def test_immediate_single_ranked_write_reconfigures_decode():
     N = 64
     levels = swi3score.make_immediate_scrambler_levels(N)
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    d = swi3score.Decoder(src, swi3score.DecoderSettings())
+    d = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     # The single-ranked PortControl write is present and CRC-valid.
     assert any(c["command"] == "WriteA32" and c["crc_valid"] and c["address"] == 0x200B
@@ -198,7 +198,7 @@ def test_windowed_bit_samples_match_full_across_mid_interval_reconfigure():
     levels = swi3score.make_immediate_scrambler_levels(N, mid_interval=True)
     cap = transitions.build_capture_from_levels(levels)   # seekable — same numbering both paths
 
-    st = swi3score.DecoderSettings(); st.collect_bit_samples = True
+    st = swi3score.DecoderSettings(starts_at_cold_start=True); st.collect_bit_samples = True
     d = swi3score.Decoder(cap.sample_source(), st); d.run()
     dp0_full = np.sort(np.asarray(d.bit_samples()["sample"], np.int64)[
         np.asarray(d.bit_samples()["dp"], np.int32) == 0])
@@ -207,7 +207,7 @@ def test_windowed_bit_samples_match_full_across_mid_interval_reconfigure():
 
     win = Session(cap).port_bit_marks(lo, hi, max_marks=1_000_000)
     w_dp0 = np.sort(np.asarray(win["sample"], np.int64)[np.asarray(win["dp"], np.int32) == 0])
-    expect = dp0_full[(dp0_full >= lo) & (dp0_full <= hi)]
+    expect = dp0_full[(dp0_full >= lo) & (dp0_full < hi)]
     assert w_dp0.size == expect.size and np.array_equal(w_dp0, expect), (
         "windowed dp0 bit samples diverge from the full decode across a mid-interval "
         f"reconfigure (windowed {w_dp0.size} vs full {expect.size} in-window)")
@@ -222,7 +222,7 @@ def test_dscr_enabling_a_channel_keeps_the_port_phase():
     N = 64
     levels = swi3score.make_dscr_enable_levels(N, enable_channel=True)
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                          swi3score.DecoderSettings())
+                          swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     commits = [c for c in d.commands() if c.get("is_commit") and c.get("commit_confirmed")]
     assert [c["command"] for c in commits] == ["SSCR", "DSCR"]
@@ -260,7 +260,7 @@ def test_decode_progress_unknown_before_run():
     ratio / NaN / divide-by-zero — Decoder::progress() explicitly guards total_uis == 0."""
     levels = swi3score.make_dscr_disable_levels(16)
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    d = swi3score.Decoder(src, swi3score.DecoderSettings())
+    d = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
     assert d.total_uis == 0 and d.progress_uis == 0
     assert d.progress == 0.0, "progress before run() (total unknown) must be 0.0, not NaN"
 
@@ -275,7 +275,7 @@ def test_enablech_curr_write_error_rule():
     for interval, want_error in ((0, False), (1, True), (63, True)):
         levels = swi3score.make_enablech_curr_write_levels(32, interval)
         src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-        d = swi3score.Decoder(src, swi3score.DecoderSettings())
+        d = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
         d.run()
         curr_writes = [c for c in d.commands()
                        if c["command"] == "WriteA32" and c["crc_valid"]
@@ -355,7 +355,7 @@ def test_audio_rate_stable_with_audio_decode():
     rates = []
     for audio_on in (False, True):
         src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-        s = swi3score.DecoderSettings()
+        s = swi3score.DecoderSettings(starts_at_cold_start=True)
         s.decode_audio = audio_on
         d = swi3score.Decoder(src, s)
         d.run()
@@ -369,7 +369,7 @@ def _audio_counts(overrides):
     2-col safe-lock (no audio); 1 = 8-col, 2 = 16-col."""
     levels = swi3score.make_demo_levels(300)
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    s = swi3score.DecoderSettings()
+    s = swi3score.DecoderSettings(starts_at_cold_start=True)
     s.register_overrides = overrides
     d = swi3score.Decoder(src, s)
     d.run()
@@ -409,12 +409,11 @@ def test_register_override_no_cross_port_corruption():
 
 
 def test_wide_bit_layout_spans_columns():
-    """A data port with BitWidth>0 (wide bits) holds each data bit across
-    (BitWidth+1) adjacent columns in the grid — so the renderer merges them into a
-    `C{ch}B{bit} xN` cell, matching the Visualizer. The bit IDENTITY is stamped on
-    EVERY UI of the wide bit (not just the sample point), so it's correct for a source
-    (sampled first UI) AND a sink (sampled last UI), with no phantom `C-1B*` held column.
-    A wide bit needs HorizontalCount increased to have room."""
+    """A data port with BitWidth>0 (wide bits) holds each data bit for (BitWidth+1) UIs. A
+    source's bit occupies every UI of the wide bit, so the renderer merges the run into a
+    `C{ch}B{bit} xN` cell; a sink's bit occupies its sample UI alone, the last UI of the wide
+    bit, as the Visualizer places it. Neither leaves a phantom `C-1B*` held column. A wide bit
+    needs HorizontalCount increased to have room."""
     from swi3s_studio.model.registers import DP_BASE, DP_STRIDE
     from swi3s_studio.session import Session
     s = Session.from_demo(64, cold_start=True)
@@ -437,16 +436,18 @@ def test_wide_bit_layout_spans_columns():
                         and c["row"] == 0], key=lambda c: c["col"])
         return cells
 
-    for is_sink in (False, True):
-        cells = row0(is_sink)
-        bits = [c["bit"] for c in cells]
-        # Each bit repeats across 2 adjacent columns (wide x2). dp0 is 16-bit PCM
-        # (SampleSize=15, single-rank), so MSB-first the columns are 15,15,14,14,13,13.
-        assert bits[:6] == [15, 15, 14, 14, 13, 13], (is_sink, bits)
-        # No phantom held column, and each pair shares channel + sample so it merges.
-        assert all(c["channel"] >= 0 for c in cells), (is_sink, cells)
-        assert all(cells[2 * i]["channel"] == cells[2 * i + 1]["channel"]
-                   and cells[2 * i]["sample"] == cells[2 * i + 1]["sample"] for i in range(3))
+    # dp0 is 16-bit PCM (SampleSize=15, single-rank), so MSB-first the bits are 15, 14, 13.
+    # Source: each bit on both UIs of its wide bit, columns 1-2, 3-4, 5-6.
+    cells = row0(is_sink=False)
+    assert [(c["col"], c["bit"]) for c in cells[:6]] == [
+        (1, 15), (2, 15), (3, 14), (4, 14), (5, 13), (6, 13)], cells
+    assert all(c["channel"] >= 0 for c in cells), cells
+    assert all(cells[2 * i]["channel"] == cells[2 * i + 1]["channel"]
+               and cells[2 * i]["sample"] == cells[2 * i + 1]["sample"] for i in range(3))
+    # Sink: each bit on the last UI of its wide bit alone, columns 2, 4, 6.
+    cells = row0(is_sink=True)
+    assert [(c["col"], c["bit"]) for c in cells[:3]] == [(2, 15), (4, 14), (6, 13)], cells
+    assert all(c["channel"] >= 0 for c in cells), cells
     s.clear_register_overrides()
 
 

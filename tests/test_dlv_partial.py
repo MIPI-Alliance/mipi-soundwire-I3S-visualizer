@@ -4,7 +4,9 @@ column count blind-detected — so RSPs, CDS and the recovered clock come out wi
 the §5.1.2 PHY-select ever being on the wire. Complements the FBCSE partial path. A pair
 sampled too slowly for one sample per DLV UI is not decoded as DLV and says so, and a DLV
 TX-map region ends at the last recovered Row Sync Point. Detection needs both min_valid
-CRC-valid commands and a valid ratio of min_valid_ratio; the rate reader raises ValueError
+CRC-valid commands and a valid ratio of min_valid_ratio, and a caller's forced column count
+wins over the detected one, as a Force Column Count pin on the first section does (the row
+phase derived at the pinned count, no guess note); the rate reader raises ValueError
 naming the file for a CSV it cannot read as text, reads the times in the header's Time unit,
 and stops at the first blank row. A pair is complementary while at most 0.5 % of its edges
 are missing or sit on another sample.
@@ -19,49 +21,23 @@ import pytest
 
 from swi3s_studio import import_notes
 from swi3s_studio.analysis import dlv_detect
-from swi3s_studio.ingest import digital_csv, raw_export, transitions
+from swi3s_studio.ingest import raw_export, transitions
 from swi3s_studio.ingest.capture import Capture
 from swi3s_studio.session import Session
 
 
-def test_is_complementary_pair():
+def test_a_differential_pair_is_a_pair():
     dlv = transitions.demo_capture(200, phy=3)             # differential pair
     fbcse = transitions.demo_capture(200, phy=2)           # forwarded clock + NRZS data
-    assert dlv_detect.is_complementary(dlv)
-    assert not dlv_detect.is_complementary(fbcse)
-
-
-def test_true_sample_rate_from_edge_csv():
-    """A Logic edge (per-transition) CSV: the finest spacing is one UI, not one sample.
-    true_sample_rate_csv and digital_csv.infer_sample_rate (the grid the timestamps sit on)
-    both recover the real rate."""
-    cap = transitions.demo_capture(200, phy=3)             # 500 MHz demo
-    with tempfile.TemporaryDirectory() as d:
-        p = os.path.join(d, "dlv.csv")
-        raw_export.export_csv(cap, p, clock_name="SW_CLK", data_name="SW_DATA")
-        assert dlv_detect.true_sample_rate_csv(p) == cap.sample_rate_hz
-        assert digital_csv.looks_complementary(p, 1, 2)
-        assert digital_csv.infer_sample_rate(p) == cap.sample_rate_hz   # the timestamp grid
-
-
-def test_fbcse_csv_not_complementary():
-    """A forwarded-clock capture's channels are independent (~half the rows differ),
-    so it is NOT flagged complementary and stays on the normal (FBCSE) load path."""
-    cap = transitions.demo_capture(200, phy=2)
-    with tempfile.TemporaryDirectory() as d:
-        p = os.path.join(d, "fbcse.csv")
-        raw_export.export_csv(cap, p, clock_name="CLK", data_name="DATA")
-        assert not digital_csv.looks_complementary(p, 1, 2)
+    assert dlv_detect.is_pair(dlv)
+    assert not dlv_detect.is_pair(fbcse)
 
 
 def test_detect_columns_on_partial_dlv():
     cap = transitions.demo_capture(400, phy=3)
-    det = dlv_detect.detect_columns(cap)
-    assert det is not None
-    cols, valid, total, ratio, row_rate, inverted = det
-    assert cols == 4 and valid >= 4 and ratio >= 0.5       # the demo starts in Safe-Lock-4
-    assert abs(row_rate - 3072.0) < 60.0                   # ~3.072 MRows/s reference
-    assert inverted is False                               # not DP/DN-swapped
+    pick = dlv_detect.detect_columns(cap)
+    assert pick.columns == 4 and pick.evidence             # the demo starts in Safe-Lock-4
+    assert pick.inverted is False                          # not DP/DN-swapped
 
 
 def test_detect_handles_swapped_dp_dn():
@@ -70,26 +46,32 @@ def test_detect_handles_swapped_dp_dn():
     (still recovering the same column count)."""
     cap = transitions.demo_capture(400, phy=3)
     swapped = Capture(cap.clock_edges, cap.data_edges,
-                      not cap.initial_clock, not cap.initial_data, cap.sample_rate_hz)
-    det = dlv_detect.detect_columns(swapped)
-    assert det is not None and det[5] is True and det[3] >= 0.5   # inverted, decodes
+                      not cap.initial_clock, not cap.initial_data, cap.sample_rate_hz, source="test")
+    pick = dlv_detect.detect_columns(swapped)
+    assert pick.inverted is True and pick.evidence and pick.columns == 4
 
 
-def test_from_digital_csv_auto_dlv_swapped():
+def test_from_digital_csv_dlv_swapped():
     """A swapped DLV edge CSV still loads as DLV: the polarity is auto-corrected at
-    ingest (dlv_detected reports it inverted), the swap is the one import note, and
-    commands come out CRC-valid."""
+    ingest (dlv_detected reports it inverted), the swap is the first import note, the rest
+    being the join notes of a file that cannot say it starts at reset, and commands come
+    out CRC-valid."""
     cap = transitions.demo_capture(400, phy=3)
     swapped = Capture(cap.clock_edges, cap.data_edges,
-                      not cap.initial_clock, not cap.initial_data, cap.sample_rate_hz)
+                      not cap.initial_clock, not cap.initial_data, cap.sample_rate_hz, source="test")
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "swapped_dlv.csv")
         raw_export.export_csv(swapped, p, clock_name="DN", data_name="DP")  # wires reversed
         with import_notes.collect() as notes:
             s = Session.from_digital_csv(p, 1, 2)
-    assert [(n.source, n.message) for n in notes] == [
-        ("swapped_dlv.csv", "the differential pair's two channels are swapped (DN on the "
-                            "clock channel); they are read the other way round")]
+    swap = ("swapped_dlv.csv", "the differential pair's two channels are swapped (DN on the "
+                               "clock channel); they are read the other way round")
+    assert swap in [(n.source, n.message) for n in notes], notes
+    assert all("does not hold its" in n.message or "descrambler settles" in n.message
+               or "may run unseen" in n.message
+               or n.message.startswith(f"the times sit on the {cap.sample_rate_hz:,} Hz grid")
+               for n in notes if (n.source, n.message) != swap), notes
+    assert s.sample_rate_hz == cap.sample_rate_hz
     assert s.is_dlv and s.dlv_detected[1] is True
     assert s.commands and all(c["crc_valid"] for c in s.commands)
 
@@ -150,12 +132,10 @@ def test_a_dlv_tx_region_ends_at_the_last_recovered_row_sync():
     """A region whose next region starts past the last recovered Row Sync Point ends at that
     point: the TX map counts only rows that have one."""
     s = Session.from_demo(48, phy=3, cold_start=True)
-    first, second = s.segments[0], s.segments[1]
     nrsp = int(s._recovered_row_syncs().size)
-    second["row_base"] = nrsp + 1000
-    origin, cols, end_ui, row_lo, row_hi = s._tx_dlv_region(first)
-    assert (row_lo, row_hi) == (int(first["row_base"]), nrsp)
-    assert end_ui == origin + (nrsp - row_lo) * cols
+    s.segments = [s.segments[0], {**s.segments[1], "row_base": nrsp + 1000}]
+    first = s.row_clock.segments[0]
+    assert (first.row_base, first.row_base + first.rows) == (int(s.segments[0]["row_base"]), nrsp)
 
 
 def test_partial_dlv_visualizer_config_has_geometry():
@@ -192,8 +172,7 @@ def test_single_region_dlv_config_roundtrips_clean():
 
 
 def test_from_digital_csv_fbcse_stays_fbcse():
-    """A forwarded-clock CSV must NOT be misrouted as DLV (auto_dlv is a no-op when
-    the pair isn't complementary)."""
+    """A forwarded-clock CSV is not read as DLV: its two lines are no complementary pair."""
     cap = transitions.demo_capture(200, phy=2)
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "fbcse.csv")
@@ -211,20 +190,102 @@ def test_detection_keeps_the_width_the_capture_starts_at(samples):
     follows the commit to 16 columns."""
     cap = transitions.demo_capture(samples, phy=3)
     at = {cols: dlv_detect.detect_columns(cap, candidates=(cols,)) for cols in (4, 16)}
-    assert at[16] is not None and at[16][3] == 1.0          # clean at 16 ...
-    assert at[4][1] > at[16][1]                             # ... but 4 reads more
-    assert dlv_detect.detect_columns(cap)[0] == 4
+    assert at[16].evidence                                  # clean at 16 ...
+    assert at[4].valid > at[16].valid                       # ... but 4 reads more
+    assert dlv_detect.detect_columns(cap).columns == 4
     s = Session(cap)
     assert [seg["column_count"] for seg in s.segments] == [4, 16]
-    assert len(s.commands) == at[4][2] and all(c["crc_valid"] for c in s.commands)
+    assert len(s.commands) == at[4].valid and all(c["crc_valid"] for c in s.commands)
     first_write = next(c for c in s.commands if c["command"] == "WriteA32")
     assert first_write["address"] == 0x1081                 # NumColumns: the Safe-Lock setup
+
+
+def test_a_callers_forced_count_wins_over_the_detected_one():
+    """A partial DLV capture the pick reads at 4 columns decodes at the caller's forced 16
+    from its first sample, with no measured count recorded; unforced it frames at the
+    pick's 4."""
+    cap = transitions.demo_capture(600, phy=3)
+    forced = Session(cap, forced_column_count=16)
+    assert forced.is_dlv and [seg["column_count"] for seg in forced.segments] == [16]
+    assert forced.dlv_detected is None
+    assert Session(cap).dlv_detected.columns == 4
+
+
+def _joined_on_a_row_periodic_line(k: int) -> Capture:
+    """A 16-column PHY3 stream joined mid-stream whose free columns carry the same edge in
+    every 16-column row (column k): the pick frames it at a narrower count and phase."""
+    import swi3score
+    base = swi3score.make_demo_levels_phy3(1500)
+    rc = np.asarray(base["row_columns"], np.int64)
+    starts = np.concatenate(([0], np.cumsum(rc)[:-1]))
+    busy = rc == 16
+    lv = np.asarray(base["levels"], bool).copy()
+    for r0 in starts[busy]:
+        lv[r0 + 10:r0 + 15] = False
+        lv[r0 + k - 1] = False
+        lv[r0 + k] = True
+        if k == 8:
+            lv[r0 + 7] = False
+    rate = 491_520_000
+    spu = rate / transitions.DLV_ROW_RATE_HZ / 16.0
+    cap = transitions.build_dlv_capture_from_levels(lv, rc, spu, rate)
+    at = int(round((int(np.nonzero(busy)[0][0]) + 401.37) * spu * 16))
+    return cap.subcapture(at, int(max(cap.clock_edges[-1], cap.data_edges[-1])) + 1)
+
+
+def _framing(s: Session):
+    return (list(s.decoder.row_sync_samples()),
+            sum(1 for c in s.commands if c.get("crc_valid")),
+            [seg["column_count"] for seg in s.segments])
+
+
+def _guess_sites(s: Session):
+    native = list(s.decoder.guesses())
+    return [g["site"] for g in native + s._link_guesses(native)]
+
+
+@pytest.mark.parametrize("k", [8, 13])
+@pytest.mark.parametrize("pin", ["whole", "region"])
+def test_a_pinned_count_frames_as_the_forced_count_does(k, pin):
+    """Force Column Count on the first section re-derives the row phase at the pinned
+    count: the pinned Session decodes the same row syncs and CRC-valid commands as one
+    constructed with that forced count, and neither the Session's guesses nor the
+    re-decode's notes call the count a guess; removing the pin frames at the pick again."""
+    cap = _joined_on_a_row_periodic_line(k)
+    forced = Session(cap, forced_column_count=16)
+    s = Session(cap)
+    picked = _framing(s)
+    assert s.dlv_detected.columns != 16 and "dlv-columns" in _guess_sites(s)
+    with import_notes.collect() as notes:
+        if pin == "whole":
+            s.force_column_count_in(0, 16)
+        else:
+            assert s.force_column_count_at(int(s.segments[0]["start_sample"]), 16) == 0
+    assert _framing(s) == _framing(forced) and _framing(s)[1] > 0
+    assert "dlv-columns" not in _guess_sites(s)
+    assert not [n for n in notes if "column count" in n.message]
+    s.force_column_count_in(0, 0)
+    assert _framing(s) == picked
+
+
+def test_a_pin_at_the_detected_count_changes_nothing():
+    """A pin at the count the pick already frames at decodes as the unpinned Session."""
+    cap = transitions.demo_capture(600, phy=3)
+    s = Session(cap)
+    before = _framing(s)
+    s.force_column_count_in(0, s.dlv_detected.columns)
+    assert _framing(s) == before and before[1] > 0
+    cap = _joined_on_a_row_periodic_line(13)
+    s = Session(cap)
+    before = _framing(s)
+    s.force_column_count_at(0, s.dlv_detected.columns)
+    assert _framing(s) == before and before[1] > 0
 
 
 def test_detection_of_a_mid_stream_operational_capture_is_16():
     cap = transitions.demo_capture(700, phy=3)
     op = cap.subcapture(cap.clock_edges[-1] // 2, int(cap.clock_edges[-1]))   # operational-only
-    assert dlv_detect.detect_columns(op)[0] == 16
+    assert dlv_detect.detect_columns(op).columns == 16
 
 
 def test_a_pair_too_slow_for_a_dlv_ui_is_not_decoded_as_dlv(monkeypatch):
@@ -233,15 +294,15 @@ def test_a_pair_too_slow_for_a_dlv_ui_is_not_decoded_as_dlv(monkeypatch):
     says why."""
     e = np.arange(1, 2001, dtype=np.uint64) * 3
     cap = Capture(clock_edges=e, data_edges=e.copy(), initial_clock=False,
-                  initial_data=True, sample_rate_hz=1_000_000)
-    assert dlv_detect.is_complementary(cap)
+                  initial_data=True, sample_rate_hz=1_000_000, source="test")
+    assert dlv_detect.is_pair(cap)
     assert dlv_detect.rate_too_low(1_000_000)
     assert not dlv_detect.rate_too_low(cap.sample_rate_hz * 7)      # 2 columns: >1 sample/UI
 
     def refused(*a, **k):
         raise AssertionError("a DLV decode was attempted")
     monkeypatch.setattr(dlv_detect.swi3score, "DlvSampleSource", refused)
-    assert dlv_detect.detect_columns(cap) is None
+    assert not dlv_detect.detect_columns(cap).evidence
     with import_notes.collect() as notes:
         sess = Session(cap)
     assert not sess.is_dlv
@@ -280,110 +341,45 @@ def _fake_core(cmds):
 
 
 def test_a_tie_between_widths_goes_to_the_narrowest(monkeypatch):
-    """Every candidate width and polarity decodes the same commands: the first tried, the
-    narrowest at the capture's own polarity, is kept."""
-    cmds = [{"crc_valid": True}] * 6 + [{"crc_valid": False}] * 2
+    """Every candidate width and polarity decodes the same commands from the same sample: the
+    smallest count, at the capture's own polarity, is kept."""
+    cmds = [{"crc_valid": True, "start_sample": 100}] * 6 + [{"crc_valid": False,
+                                                             "start_sample": 50}] * 2
     monkeypatch.setattr(dlv_detect, "swi3score", _fake_core(cmds))
-    det = dlv_detect.detect_columns(transitions.demo_capture(200, phy=3))
-    assert det is not None and (det[0], det[1], det[5]) == (2, 6, False)
+    pick = dlv_detect.detect_columns(transitions.demo_capture(200, phy=3))
+    assert (pick.columns, pick.valid, pick.inverted, pick.evidence) == (2, 6, False, True)
 
 
-def test_a_pair_whose_edge_counts_differ_past_the_tolerance_is_not_complementary():
-    """The edge counts may differ by `tol` (0.5 %) of the larger: 4 of 1000 do, 6 do not."""
+def test_a_pair_whose_edge_counts_differ_past_the_tolerance_is_not_a_pair():
+    """The edge counts may differ by PAIR_TOL (0.5 %) of the larger: 4 of 1000 do, 6 do not."""
     edges = np.arange(1, 1001, dtype=np.uint64) * 10
     for missing, pair in ((4, True), (6, False)):
-        cap = Capture(edges, edges[:-missing], False, True, 1_000_000)
-        assert dlv_detect.is_complementary(cap) is pair, missing
+        cap = Capture(edges, edges[:-missing], False, True, 1_000_000, source="test")
+        assert dlv_detect.is_pair(cap) is pair, missing
 
 
-def test_a_pair_whose_edges_differ_in_place_past_the_tolerance_is_not_complementary():
-    """Equal edge counts, and `tol` (0.5 %) of the edges may sit on another sample: 5 of
-    1000 do, 6 do not."""
+def test_a_pair_whose_edges_differ_in_place_past_the_tolerance_is_not_a_pair():
+    """Equal edge counts, and PAIR_TOL (0.5 %) of the edges may have no partner within an
+    eighth of the edge spacing: 5 of 1000 moved by 3 samples do, 6 do not; one sample is
+    within it."""
     edges = np.arange(1, 1001, dtype=np.uint64) * 10
-    for moved, pair in ((0, True), (5, True), (6, False), (100, False)):
+    for moved, by, pair in ((0, 3, True), (5, 3, True), (6, 3, False), (100, 3, False),
+                            (100, 1, True)):
         data = edges.copy()
-        data[np.arange(moved) * 7 + 3] += np.uint64(1)
-        cap = Capture(edges, data, False, True, 1_000_000)
-        assert dlv_detect.is_complementary(cap) is pair, moved
-
-
-@pytest.mark.parametrize("unit,scale", [("s", 1.0), ("ms", 1e3), ("us", 1e6),
-                                        ("\u00b5s", 1e6), ("ns", 1e9), ("ps", 1e12)])
-def test_the_rate_reads_the_header_time_unit(tmp_path, unit, scale):
-    """Edges on an 8 ns grid (125 MHz) give 125 MHz in any Time unit the header names, as
-    digital_csv scales the times, with no note."""
-    gaps = np.tile([8, 16, 24, 40], 50) * 1e-9
-    times = np.cumsum(gaps) * scale
-    p = tmp_path / "dlv.csv"
-    p.write_text(f"Time [{unit}],A,B\n" + "".join(
-        f"{float(t)!r},{i % 2},{1 - i % 2}\n" for i, t in enumerate(times)), encoding="utf-8")
-    with import_notes.collect() as notes:
-        assert dlv_detect.true_sample_rate_csv(str(p)) == 125_000_000
-    assert notes == []
-
-
-def test_the_rate_is_read_up_to_the_first_blank_row(tmp_path):
-    """Rows after a blank line do not enter the rate: 1 µs edges before it give 1 MHz
-    though the rows after it sit on a 10 ns grid."""
-    before = [f"{i * 1e-6:.9f},{i % 2},{1 - i % 2}\n" for i in range(20)]
-    after = [f"{20e-6 + i * 1e-8:.9f},{i % 2},{1 - i % 2}\n" for i in range(1, 20)]
-    p = tmp_path / "blank.csv"
-    p.write_text("Time [s],A,B\n" + "".join(before) + "\n" + "".join(after),
-                 encoding="utf-8")
-    assert dlv_detect.true_sample_rate_csv(str(p)) == 1_000_000
-    whole = tmp_path / "whole.csv"
-    whole.write_text("Time [s],A,B\n" + "".join(before + after), encoding="utf-8")
-    assert dlv_detect.true_sample_rate_csv(str(whole)) == 100_000_000
-
-
-def test_a_rate_is_snapped_only_within_two_percent_of_a_standard_one():
-    assert dlv_detect.snap_to_standard_rate(101_500_000) == 100_000_000      # 1.5 % off
-    assert dlv_detect.snap_to_standard_rate(102_500_000) == 102_500_000      # 2.5 %: kept
-    assert dlv_detect.snap_to_standard_rate(102_500_400) == 102_500_000      # to the kHz
-
-
-def test_a_non_finite_or_huge_time_is_left_out_of_the_rate(tmp_path):
-    """A nan or inf time cell, or a spacing too large for the picosecond GCD, does not
-    enter the rate: 1 µs edges give 1 MHz around any of them."""
-    rows = [f"{i * 1e-6:.9f},{i % 2},{1 - i % 2}\n" for i in range(20)]
-    for bad in ("inf", "nan", "-inf", "1e10"):
-        p = tmp_path / "dlv.csv"
-        p.write_text("Time [s],A,B\n" + "".join(rows[:10]) + f"{bad},0,1\n" + "".join(rows[10:]),
-                     encoding="utf-8")
-        with import_notes.collect() as notes, np.errstate(all="raise"):
-            assert dlv_detect.true_sample_rate_csv(str(p)) == 1_000_000, bad
-        assert notes == [], bad
-
-
-def test_a_spacing_under_500_hz_names_no_rate(tmp_path):
-    """Timestamps 1 s apart give a 1 Hz sample rate, which rounds to no analyzer rate: the
-    rate is not used (0), and the note says so rather than naming a 0 Hz snap."""
-    p = tmp_path / "slow.csv"
-    p.write_text("Time [s],A,B\n" + "".join(f"{t},{t % 2},{1 - t % 2}\n" for t in range(8)),
-                 encoding="utf-8")
-    with import_notes.collect() as notes:
-        assert dlv_detect.true_sample_rate_csv(str(p)) == 0
-    msgs = [n.message for n in notes]
-    assert any("rounds to no analyzer rate" in m for m in msgs), msgs
-    assert not any("snapped to the standard rate of 0" in m for m in msgs), msgs
+        data[np.arange(moved) * 7 + 3] += np.uint64(by)
+        cap = Capture(edges, data, False, True, 1_000_000, source="test")
+        assert dlv_detect.is_pair(cap) is pair, (moved, by)
 
 
 @pytest.mark.parametrize("valid,invalid,detected", [
-    (4, 4, True),            # ratio 0.5: accepted
-    (4, 5, False),           # enough valid commands, ratio under 0.5
-    (40, 41, False),
-    (3, 0, False),           # ratio 1, too few valid commands
+    (2, 0, True),            # two CRC-valid commands are evidence
+    (2, 40, True),           # whatever else fails its CRC
+    (1, 0, False),           # one is not
 ])
-def test_detection_needs_both_the_valid_count_and_the_valid_ratio(monkeypatch, valid,
+def test_a_pick_needs_two_valid_commands(monkeypatch, valid,
                                                                   invalid, detected):
-    cmds = [{"crc_valid": True}] * valid + [{"crc_valid": False}] * invalid
+    cmds = ([{"crc_valid": True, "start_sample": 10}] * valid
+            + [{"crc_valid": False, "start_sample": 5}] * invalid)
     monkeypatch.setattr(dlv_detect, "swi3score", _fake_core(cmds))
-    det = dlv_detect.detect_columns(transitions.demo_capture(200, phy=3))
-    assert (det is not None) is detected, det
-
-
-def test_a_csv_cell_past_the_field_limit_is_a_value_error_naming_the_file(tmp_path):
-    p = tmp_path / "wide.csv"
-    p.write_text("Time [s],A,B\n0.0,0,1\n" + "x" * 200_000 + ",1,0\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="wide.csv"):
-        dlv_detect.true_sample_rate_csv(str(p))
+    pick = dlv_detect.detect_columns(transitions.demo_capture(200, phy=3))
+    assert pick.evidence is detected, pick

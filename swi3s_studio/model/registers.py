@@ -11,56 +11,26 @@ within it); a WriteA32 of N bytes writes consecutive addresses.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
-import sys
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
+from ..paths import data_file
 
-def bundled_data_path(name: str) -> str:
-    """Path of the bundled data file or folder `name` (``registers.json``, ``regmaps``,
-    ``demos``), across the PyInstaller, repo (``data/``), packaged and pip data-files
-    (``<prefix>/share/swi3s-studio/``) layouts. The first that exists is returned, else the
-    first layout's path (the bundle's when frozen, else the repo's)."""
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # swi3s_studio/
-    candidates = [
-        os.path.join(os.path.dirname(here), "data", name),               # repo layout
-        os.path.join(here, "data", name),                                # packaged in pkg
-        os.path.join(sys.prefix, "share", "swi3s-studio", name),         # pip data-files
-    ]
-    base = getattr(sys, "_MEIPASS", None)                                # PyInstaller bundle
-    if base:
-        candidates.insert(0, os.path.join(base, "data", name))
-    for c in candidates:
-        if os.path.exists(c):
-            return c
-    return candidates[0]
+# The largest register map read, in bytes: the file, and what reading it builds
+# (`RegisterMap.load`), where each register, field and address held counts ENTRY_BYTES and
+# each name its UTF-8 bytes.
+MAX_REGISTER_MAP_BYTES = 16 << 20
+ENTRY_BYTES = 256
+# The addresses of one block: a register's offsets are 0..BLOCK_SIZE - 1.
+BLOCK_SIZE = 0x100
 
-
-def _default_registers_json() -> str:
-    """Locate data/registers.json across dev, installed, and PyInstaller layouts;
-    $SWI3S_REGISTERS overrides it when that file exists, and names a missing file in an
-    import warning before the bundled map is used."""
-    env = os.environ.get("SWI3S_REGISTERS")
-    if env and os.path.exists(env):
-        return env
-    bundled = bundled_data_path("registers.json")
-    if env:
-        from .. import import_notes
-        import_notes.warn("SWI3S_REGISTERS",
-                          f"$SWI3S_REGISTERS names {env!r}, which does not exist — the "
-                          f"bundled register map {bundled!r} is used")
-    return bundled
-
-
-DEFAULT_REGISTERS_JSON = _default_registers_json()
 
 SLC_BASE = 0x1000
 DP_BASE = 0x2000
-DP_STRIDE = 0x100
+DP_STRIDE = BLOCK_SIZE
 CURR_RANK_OFFSET = 0x40
 # DP CommitGroupMemb (single-ranked, offset 0x0A, reset 0b0001 = Commit Group 0):
 # a data port commits iff its membership mask intersects the commit's group mask.
@@ -72,7 +42,7 @@ PHY1_BASE = 0x100
 PHY2_BASE = 0x200
 PHY3_BASE = 0x300
 CDS_BASE = 0x1100
-CDS_BLOCK_SIZE = 0x100
+CDS_BLOCK_SIZE = BLOCK_SIZE
 CDS_CURR_BASE = CDS_BASE + 0xC0       # the CDS block's _CURR aliases: Dual-CURR-RO
 
 # SWI3S peripheral address-region map (the spec's "Peripheral Top-Level Address Map",
@@ -253,8 +223,49 @@ class RegisterSpec:
         return [(f.name, f.extract(byte_value), f) for f in self.fields]
 
 
-def _expand_array(base: RegisterSpec, array: Optional[dict]) -> List[RegisterSpec]:
-    """Turn one table row into the RegisterSpecs it really describes.
+# The JSON kinds a register's and a field's keys hold (`RegisterMap.load`); `offset` is read
+# by `_parse_offset_span`, and a key not listed is not read.
+_REGISTER_KINDS = {"name": (str,), "abs_address": (str, int), "reset": (str, int),
+                   "access": (str,), "dual_ranked": (bool,), "curr_offset": (str, int),
+                   "fields": (list,), "array": (dict,)}
+_FIELD_KINDS = {"name": (str,), "bits": (str,), "reset": (str, int), "access": (str,),
+                "excess1": (bool,), "description": (str,), "valid": (str,)}
+
+
+def _of_kinds(entry: dict, kinds: Dict[str, tuple], where: str, wrong: List[str]) -> dict:
+    """`entry`, an object of a register map, without each key whose value is not of the kinds
+    `kinds` names for it (true and false are not numbers); each is listed in `wrong` as
+    `<where>.<key>`."""
+    out = {}
+    for key, value in entry.items():
+        want = kinds.get(key)
+        if want is not None and (not isinstance(value, want)
+                                 or (isinstance(value, bool) and bool not in want)):
+            wrong.append(f"{where}.{key}")
+            continue
+        out[key] = value
+    return out
+
+
+def _array_index(v) -> Optional[int]:
+    """An array descriptor's `first` or `digits`: a whole number in 0..2**16, else None."""
+    from ..untrusted import whole
+    return whole(v, 0, 1 << 16)
+
+
+def _array_readable(array: dict) -> bool:
+    """Whether an `array` descriptor is of a known kind with whole-number indices."""
+    return (array.get("kind") in ("bits", "register")
+            and _array_index(array.get("first", 0)) is not None
+            and _array_index(array.get("digits", 0)) is not None)
+
+
+def _expand_array(base: RegisterSpec, array: Optional[dict]
+                  ) -> Optional[Iterable[RegisterSpec]]:
+    """Turn one table row into the RegisterSpecs it really describes, made one at a time
+    as they are taken; None for a row
+    covering several addresses whose ``array`` is of an unknown kind or index
+    (`_array_readable`).
 
     A row covering several addresses is one of two things, and the ``array`` descriptor in
     data/registers.json says which:
@@ -277,14 +288,20 @@ def _expand_array(base: RegisterSpec, array: Optional[dict]) -> List[RegisterSpe
     duplicate of the label at 0x29 bit 3; every other bit of both bytes ascends
     unbroken, so the generated name is DP17.
     """
-    if not array or base.span <= 1:
+    if array is None or base.span <= 1:
         return [base]
-    kind = array.get("kind")
+    if not _array_readable(array):
+        return None
     member = array.get("member") or base.name
-    first = int(array.get("first", 0))
-    digits = int(array.get("digits", 0))
+    first = _array_index(array.get("first", 0)) or 0
+    digits = _array_index(array.get("digits", 0)) or 0
+    return _members(base, array.get("kind"), member, first, digits)
+
+
+def _members(base: RegisterSpec, kind, member, first: int, digits: int
+             ) -> Iterator[RegisterSpec]:
+    """The RegisterSpecs of `_expand_array`'s readable array row, one per address."""
     src = base.fields[0] if base.fields else None
-    out: List[RegisterSpec] = []
 
     def index(n: int) -> str:
         return f"{n:0{digits}d}" if digits else str(n)
@@ -304,15 +321,12 @@ def _expand_array(base: RegisterSpec, array: Optional[dict]) -> List[RegisterSpe
                 name=name, hi=7, lo=0, reset=(src.reset if src else 0),
                 access=base.access, description=(src.description if src else ""),
             )]
-        else:
-            return [base]                     # unknown kind: leave the row as declared
-        out.append(RegisterSpec(
+        yield RegisterSpec(
             name=name, offset=base.offset + i, abs_address=base.abs_address + i,
             reset=base.reset, access=base.access, dual_ranked=base.dual_ranked,
             curr_offset=(base.curr_offset + i) if base.curr_offset is not None else None,
             fields=fields, span=1,
-        ))
-    return out
+        )
 
 
 @dataclass
@@ -332,33 +346,80 @@ class RegisterMap:
     _by_curr: Dict[str, Dict[int, RegisterSpec]] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, path: str = DEFAULT_REGISTERS_JSON) -> "RegisterMap":
-        """Read a spec register map. A register whose offset is neither a number nor a
-        range, a field whose bits are not `[hi:lo]` or `[n]`, and an `array` of an unknown
-        kind are reported through import_notes under the file's name."""
-        from .. import import_notes
-        with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
-        rm = cls(meta=doc.get("_meta", {}))
+    def load(cls, path: str) -> "RegisterMap":
+        """Read a spec register map (`untrusted.read_text_file`: a regular file of at most
+        MAX_REGISTER_MAP_BYTES). OSError when the file cannot be read; ValueError naming it
+        when it is not a regular file, is too large, or its text is not a register map (not
+        JSON, not an object, `blocks` not a list, no readable block). What the map builds
+        is bounded too: each block, register (an array row's every member), field and
+        address held counts ENTRY_BYTES, and each name its UTF-8 bytes, and a map past
+        MAX_REGISTER_MAP_BYTES of them is too large. Within a map each of
+        these is reported through import_notes under the file's name and skipped: a block
+        that is not an object with a name and a list of registers; a register that is not an
+        object, or whose offset is neither a number nor a range inside its block
+        (0..BLOCK_SIZE - 1); a field that is not an object, or whose bits are not `[hi:lo]`
+        or `[n]`. A register's or a field's value of another kind than its key holds
+        (`_REGISTER_KINDS`, `_FIELD_KINDS`) is reported and reads as that key's default, and
+        an `array` of an unknown kind or with an index that is not a whole number in
+        0..65536 is reported and kept as one register."""
+        from .. import import_notes, untrusted
+        src = import_notes.source_name(path)
+        text, read = untrusted.read_text_file(path, MAX_REGISTER_MAP_BYTES, source=src,
+                                              what="a register map")
+        for note in read:
+            import_notes.warn(src, note)
+        doc, _repeats = untrusted.loads(text, source=src, max_chars=MAX_REGISTER_MAP_BYTES)
+        if not isinstance(doc, dict) or not isinstance(doc.get("blocks", []), list):
+            raise ValueError(f"{src}: not a register map (an object with a list of blocks)")
+        meta = doc.get("_meta", {})
+        rm = cls(meta=meta if isinstance(meta, dict) else {})
         no_offset: List[str] = []
         bad_bits: List[str] = []
         bad_array: List[str] = []
-        for blk in doc.get("blocks", []):
+        bad_block: List[str] = []
+        wrong_kind: List[str] = []
+        not_object: List[str] = []
+        held = 0
+
+        def hold(entries: int, names: Iterable) -> None:
+            """Count `entries` and `names` against MAX_REGISTER_MAP_BYTES; ValueError past it."""
+            nonlocal held
+            held += ENTRY_BYTES * entries
+            held += sum(len(str(n).encode("utf-8", "surrogatepass")) for n in names)
+            if held > MAX_REGISTER_MAP_BYTES:
+                raise ValueError(f"{src}: too large for a register map (its blocks, registers, "
+                                 f"fields, addresses and names take over "
+                                 f"{MAX_REGISTER_MAP_BYTES:,} bytes)")
+        for i, blk in enumerate(doc.get("blocks", [])):
+            if (not isinstance(blk, dict) or not isinstance(blk.get("name"), str)
+                    or not isinstance(blk.get("registers"), list)):
+                bad_block.append(f"blocks[{i}]")
+                continue
             name = blk["name"]
+            hold(1, [name])
             regs: List[RegisterSpec] = []
             nxt: Dict[int, RegisterSpec] = {}
             cur: Dict[int, RegisterSpec] = {}
-            for r in blk["registers"]:
+            for j, r in enumerate(blk["registers"]):
+                if not isinstance(r, dict):
+                    not_object.append(f"{name}.registers[{j}]")
+                    continue
+                r = _of_kinds(r, _REGISTER_KINDS, f"{name}.registers[{j}]", wrong_kind)
                 offset, span = _parse_offset_span(r.get("offset"))
-                if offset is None:
+                if offset is None or not 0 <= offset <= offset + span <= BLOCK_SIZE:
                     no_offset.append(f"{name}.{r.get('name', '?')}")
                     continue
                 fields = []
-                for fdef in r.get("fields", []):
+                for k, fdef in enumerate(r.get("fields", [])):
+                    where = f"{name}.{r.get('name', '?')}"
+                    if not isinstance(fdef, dict):
+                        not_object.append(f"{where}.fields[{k}]")
+                        continue
+                    fdef = _of_kinds(fdef, _FIELD_KINDS, f"{where}.fields[{k}]", wrong_kind)
                     try:
                         hi, lo = _parse_bits(fdef["bits"])
-                    except (ValueError, KeyError, AttributeError):
-                        bad_bits.append(f"{name}.{r.get('name', '?')}.{fdef.get('name', '?')}")
+                    except (ValueError, KeyError):
+                        bad_bits.append(f"{where}.{fdef.get('name', '?')}")
                         continue
                     fields.append(FieldSpec(
                         name=fdef.get("name", "?"), hi=hi, lo=lo,
@@ -376,11 +437,13 @@ class RegisterMap:
                     dual_ranked=bool(r.get("dual_ranked", False)),
                     curr_offset=curr_off, fields=fields, span=span,
                 )
-                arr = r.get("array")
-                if (isinstance(arr, dict) and base.span > 1
-                        and arr.get("kind") not in ("bits", "register")):
+                specs = _expand_array(base, r.get("array"))
+                if specs is None:
                     bad_array.append(f"{name}.{base.name}")
-                for spec in _expand_array(base, arr):
+                    specs = [base]
+                for spec in specs:
+                    hold(1 + len(spec.fields) + spec.span * (1 + spec.dual_ranked),
+                         [spec.name] + [f.name for f in spec.fields])
                     regs.append(spec)
                     for k in range(spec.span):
                         nxt[spec.offset + k] = spec
@@ -392,16 +455,42 @@ class RegisterMap:
             rm.blocks[name] = regs
             rm._by_next[name] = nxt
             rm._by_curr[name] = cur
-        src = import_notes.source_name(path)
+        if not rm.blocks:
+            raise ValueError(f"{src}: no block of registers (a name and a list of registers)")
         for items, what in (
+                (bad_block, "block(s) without a name and a list of registers skipped"),
+                (not_object, "register(s) or field(s) that are not an object skipped"),
                 (no_offset, "register(s) with an offset that is neither a number nor a range "
                             "skipped"),
                 (bad_bits, "field(s) with an unreadable bits spec skipped"),
-                (bad_array, "array row(s) of an unknown kind kept as one register")):
+                (bad_array, "array row(s) of an unknown kind or index kept as one register"),
+                (wrong_kind, "value(s) of another kind than the key holds read as its "
+                             "default")):
             if items:
                 more = f", and {len(items) - 3} more" if len(items) > 3 else ""
                 import_notes.warn(src, f"{len(items)} {what}: {', '.join(items[:3])}{more}")
         return rm
+
+    @classmethod
+    def default(cls) -> "RegisterMap":
+        """The start-up register map, resolved at the first call and cached: the file
+        `$SWI3S_REGISTERS` names (`~` expanded) when it is a readable register map, else the
+        bundled data/registers.json. Resolving reports nothing; `default_notes` holds what
+        it found."""
+        if _DEFAULT is None:
+            _resolve_default()
+        assert _DEFAULT is not None
+        return _DEFAULT[0]
+
+    @staticmethod
+    def default_notes() -> Tuple[str, ...]:
+        """What resolving the start-up register map found: one note when `$SWI3S_REGISTERS`
+        names no readable register map, and the notes on a damaged block or row of the
+        map used. The front ends show them; a capture's notes never carry them."""
+        if _DEFAULT is None:
+            _resolve_default()
+        assert _DEFAULT is not None
+        return _DEFAULT[1]
 
     def resolve(self, address: int) -> Optional[ResolveResult]:
         """Resolve a 32-bit (within-device) address to its register + rank."""
@@ -714,3 +803,33 @@ def apply_commands(rmap: RegisterMap, commands, up_to_sample: Optional[int] = No
                     if mask & (1 << dev):
                         file_for(dev).apply_read(c["address"], read_data)
     return files
+
+
+# (the start-up register map, the notes resolving it gave), once resolved.
+_DEFAULT: Optional[Tuple[RegisterMap, Tuple[str, ...]]] = None
+
+
+def _resolve_default() -> None:
+    global _DEFAULT
+    from .. import import_notes
+    from ..untrusted import clipped, quoted
+    env = os.environ.get("SWI3S_REGISTERS")
+    rmap: Optional[RegisterMap] = None
+    notes: List[str] = []
+    if env:
+        with import_notes.collect() as found:
+            try:
+                rmap = RegisterMap.load(os.path.expanduser(env))
+            except (OSError, ValueError) as exc:
+                notes.append(f"$SWI3S_REGISTERS names {quoted(env)}, which is not a readable "
+                             f"register map ({clipped(str(exc))}); the bundled register map "
+                             "is used.")
+        notes += [f"$SWI3S_REGISTERS ({n.source}): {n.message}" for n in found]
+    if rmap is None:
+        path = data_file("data/registers.json")
+        if path is None:
+            raise FileNotFoundError("the bundled register map, data/registers.json, is not "
+                                    "where the app was installed")
+        with import_notes.collect():
+            rmap = RegisterMap.load(path)
+    _DEFAULT = (rmap, tuple(notes))

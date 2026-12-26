@@ -133,6 +133,7 @@ import os
 import re
 import unicodedata
 import weakref
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSettings, QSize, Qt, Signal
@@ -161,7 +162,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpacerItem,
@@ -176,7 +176,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import import_notes
+from .. import import_notes, untrusted
 from ..build_id import display_version
 from ..export.commands_csv import _text_cell
 from ..fsutil import write_whole
@@ -218,17 +218,19 @@ from ..timing.spec_source import (
     snap_to_launch_grid,
 )
 from ..timing.timeline import leg_timeline
-from . import timers
+from ..untrusted import shown
+from . import plain, timers
+from .empty_hint import EmptyHint
 from .inequality_diagram import InequalityDiagram
 from .latest_job import LatestJob
-from .save_path import suffixed_save_path
+from .save_path import Format, export_target, last_folder, remember_folder, suffixed_save_path
 from .theme import VizTheme, analyzer_stylesheet
 from .timing_diagram import EXPORT_FORMATS, DiagramSection, pct_text
 
 try:
     import yaml
     _HAVE_YAML = True
-except Exception:                                  # pragma: no cover - env dependent
+except ImportError:
     _HAVE_YAML = False
 
 # The QSettings key of the term diagram's column choice (`TimingView._set_diagram_show`): "spec",
@@ -244,13 +246,20 @@ def _saved_diagram_show() -> str:
     return value if value in _DIAGRAM_COLUMNS else "both"
 
 
-# The QSettings key of the folder the Timing page's file dialogs last used, shared with the
-# window's Open / Save Timing Settings.
-_LAST_DIR_KEY = "capture/last_dir_timing"
-
 # The largest Example file Load Example Settings reads, and the YAML it reads: a mapping of rows, with
 # no anchors or aliases (an alias is how a few lines expand to an unbounded document).
 _MAX_EXAMPLE_BYTES = 1 << 20
+# The most a launch box takes typed, in ns; a placement a low rate puts past it shows there.
+LAUNCH_MAX_NS = 10000.0
+F_CLK_MAX_MHZ = 27.0     # the F_CLK box's top
+# The most a saved launch placement reads, in UIs: `LAUNCH_MAX_NS` at the page's top rate.
+U_MAX = LAUNCH_MAX_NS / (1000.0 * CalcInputs().duty_min / F_CLK_MAX_MHZ)
+_PLACEMENT_KEYS = frozenset(f"proposed::{n}::{e}::ui" for n in ("Man_t_DD", "Man_t_ZD",
+                                                                 "Man_t_DZ")
+                            for e in ("min", "max"))
+# What reading an Example settings file may raise: the file, or text that is not settings.
+_EXAMPLE_ERRORS: Tuple[type[BaseException], ...] = (
+    (OSError, ValueError) + ((yaml.YAMLError,) if _HAVE_YAML else ()))
 
 if _HAVE_YAML:
     class _ExampleLoader(yaml.SafeLoader):
@@ -1190,25 +1199,12 @@ def _find_choice(combo: QComboBox, value) -> int:
     return combo.findData(value) if isinstance(value, str) else -1
 
 
-_SHOWN_VALUE_CHARS = 60
-
 # The clock duty the launch grid is placed at: the one the model evaluates with.
 _LAUNCH_DUTY = CalcInputs().duty_min
 
 
-def _cut(text: str) -> str:
-    """`text` cut to `_SHOWN_VALUE_CHARS` characters with an ellipsis, so a name or value read
-    from a file cannot make a warning oversized."""
-    return text if len(text) <= _SHOWN_VALUE_CHARS else text[:_SHOWN_VALUE_CHARS - 1] + "…"
-
-
-def _shown(value) -> str:
-    """A saved value's repr for a warning, cut by `_cut`."""
-    return _cut(repr(value))
-
-
 def _unknown_choice(key: str, value, combo: QComboBox, outcome: str = "kept") -> str:
-    return (f"'{key}' {_shown(value)} is not one of the choices offered; "
+    return (f"'{key}' {shown(value)} is not one of the choices offered; "
             f"{combo.currentText() or combo.currentData()!r} is {outcome}")
 
 
@@ -1217,21 +1213,18 @@ _ROW_KEYS = frozenset({"min", "max", "pick"})   # the keys a saved row may hold
 
 def _set_spin(spin, value, label: str, clamped: List[str],
               unread: Optional[List[str]] = None) -> None:
-    """Set a spin box from a saved number, adding `label` to `clamped` when the number is
-    outside the box's range (the box takes the nearest end). A value that is not a finite
-    number (text, a flag, null) leaves the box as it is and adds `label` and the value to
-    `unread`."""
-    try:
-        v = math.nan if isinstance(value, (bool, str)) else float(value)
-    except (TypeError, ValueError, OverflowError):
-        v = math.nan
-    if not math.isfinite(v):
+    """Set a spin box from a saved number (`untrusted.real`), adding `label` to `clamped`
+    when the number is outside the box's range, however large (the box takes the nearest
+    end). A value that is not a number (NaN, text, a flag, null) leaves the box as it is and
+    adds `label` and the value to `unread`."""
+    v, note = untrusted.real(value, spin.minimum(), spin.maximum())
+    if v is None:
         if unread is not None:
-            unread.append(f"{label} = {_shown(value)}")
+            unread.append(f"{label} = {shown(value)}")
         return
     spin.setValue(v)
-    if v < spin.minimum() or v > spin.maximum():
-        clamped.append(f"{label} = {v:g} (read as {spin.value():g})")
+    if note:
+        clamped.append(f"{label} = {shown(value)} (read as {spin.value():g})")
 
 
 def _unread_note(unread: List[str], outcome: str = "kept as they were") -> str:
@@ -1430,12 +1423,13 @@ def _unevaluable_note(error: str) -> str:
 
 def _snapped_note(mode_value: str, moved: List[Tuple[str, float, float]]) -> str:
     """The import note for launch values moved onto a clocked mode's grid: `moved` is
-    (label, value read, value set)."""
+    (label, value read, value set). Each value read prints exactly, as `shown` prints it."""
     grid = launch_grid_UI(LaunchMode(mode_value))
-    shown = ", ".join(f"{label} = {old:g} (set to {new:g})" for label, old, new in moved[:3])
+    listed = ", ".join(f"{label} = {shown(old)} (set to {new:g})"
+                       for label, old, new in moved[:3])
     more = f", and {len(moved) - 3} more" if len(moved) > 3 else ""
     return (f"{len(moved)} Manager launch value(s) not on the {grid:g} UI grid a "
-            f"{mode_value} clock places, moved to the nearest point: {shown}{more}")
+            f"{mode_value} clock places, moved to the nearest point: {listed}{more}")
 
 
 class _ClickLabel(QLabel):
@@ -1461,6 +1455,17 @@ class _DoubleClickLabel(QLabel):
             return
         super().mouseDoubleClickEvent(ev)
 
+
+
+@dataclass(frozen=True)
+class Drawn:
+    """What the diagram pane shows: inequality `leg` whole, or its term keyed `term`."""
+    leg: Inequality
+    term: str = ""
+
+    @property
+    def whole(self) -> bool:
+        return not self.term
 
 class TimingView(QWidget):
     # A double-click on the Timing Inequalities title: the window toggles the maximized view
@@ -1491,13 +1496,8 @@ class TimingView(QWidget):
         # Every style built from the palette, as (widget, css builder), so retheme() can
         # rebuild them.
         self._themed: List[Tuple[QWidget, Callable[[], str]]] = []
-        # The term diagram's leg and term key (None and "" while none is drawn), whether the
-        # leg is drawn whole instead (`_on_inequality_clicked`, its term ""), and each side's
-        # worst corner per inequality: its result and its row picks (`_worst_results`), both
-        # set together by `_recompute`.
-        self._diagram_leg: Optional[Inequality] = None
-        self._diagram_term = ""
-        self._diagram_whole = False
+        # What the diagram pane shows (`_draw`): None while it is closed.
+        self._drawn: Optional[Drawn] = None
         # Whether the splitter's handle has been dragged since the diagram pane opened: until
         # it is, `_fit_split` sets the split.
         self._split_dragged = False
@@ -1559,7 +1559,7 @@ class TimingView(QWidget):
         self._results_title.doubleClicked.connect(self.maximizeRequested.emit)
         head.addWidget(self._results_title)
         # "Computing…" while a recompute runs, else empty (`_blank_results`).
-        self._status = QLabel("")
+        self._status = plain.label("")
         self._theme(self._status, lambda: f"color:{VizTheme.TEXT_DIM};")
         head.addWidget(self._status)
         # Each column's binding F_max and the inequality that sets it (`_render_binding`).
@@ -1589,7 +1589,7 @@ class TimingView(QWidget):
         body.addWidget(self._trace_hint)
         # The advisory line's text while a recompute shows no margins and the top bar that
         # carries the line is hidden (`_sync_page_visibility`).
-        self._results_notice = QLabel("")
+        self._results_notice = plain.label("")
         self._theme(self._results_notice, lambda: f"color:{VizTheme.SEM_ERROR};")
         self._results_notice.setWordWrap(True)
         self._results_notice.setContentsMargins(_HEAD_INDENT, 0, 0, 0)
@@ -1603,6 +1603,9 @@ class TimingView(QWidget):
         self._tree.term_clicked.connect(self._on_term_clicked)
         self._tree.inequality_clicked.connect(self._on_inequality_clicked)
         self._tree.cleared.connect(self._on_cleared)
+        # Over the results while a recompute shows no margins: why (`_show_compute_error`).
+        self._tree_hint = EmptyHint(self._tree.viewport())
+        self._tree_hint.say(None)
         # One column, the rows' text, under a blank header that spaces the first heading from
         # the tree's top: a substitution row ends in its margin and its F_max.
         self._tree.setHeaderLabels([""])
@@ -1971,6 +1974,7 @@ class TimingView(QWidget):
             btn.setChecked(key == self._diagram_show)
         self._diagram.set_shown_column({"spec": 0, "proposed": 1}.get(self._diagram_show))
         self._diagram.place_corner()
+        self._fit_diagram_pane()
 
     def is_diagram_maximized(self) -> bool:
         return self._diagram_max
@@ -1978,6 +1982,7 @@ class TimingView(QWidget):
     def restyle_diagram(self) -> None:
         """Draw the term diagram again from the `diagram_style` settings in force."""
         self._diagram.restyle()
+        self._fit_diagram_pane()
 
     def diagram_units(self) -> tuple[float, int]:
         """The term diagram's line height and body font size in px, at full scale
@@ -2019,7 +2024,7 @@ class TimingView(QWidget):
         for r, (side, spec_combo, shape) in enumerate(
                 (("Manager", self._man_spec_combo, self._man_shape),
                  ("Peripheral", self._per_spec_combo, self._per_shape))):
-            grid.addWidget(QLabel(side), r, 0)
+            grid.addWidget(plain.label(side), r, 0)
             grid.addWidget(spec_combo, r, 1)
             grid.addItem(QSpacerItem(_px(10), 0), r, 2)
             grid.addWidget(QLabel("Ramp model"), r, 3)
@@ -2129,21 +2134,17 @@ class TimingView(QWidget):
         clk.addWidget(QLabel("Clock Frequency Target"))
         self._fclk = _NoWheelSpinBox()
         self._fclk.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self._fclk.setRange(0.001, 27.0)
+        self._fclk.setRange(0.001, F_CLK_MAX_MHZ)
         self._fclk.setDecimals(3)
         self._fclk.setSingleStep(0.1)
         self._fclk.setAlignment(Qt.AlignRight)
         self._fclk.setMaximumWidth(_BOX_W)
         self._fclk.setValue(13.2)
-        # The rate the clocked launch rows were last placed at: an F_CLK change keeps
-        # each row at its UI fraction by rescaling from this rate.
-        self._launch_fclk = self._fclk.value()
-        # A launch box holds at most 10000 ns and, on a rescale, no less than the row's
-        # tabulated minimum. Where a rescale lands past either, the box holds the limit
-        # and this holds (key -> (value the box was left with, the value it would have
-        # held)), so the next rescale starts from the placement and the UI fraction
-        # survives a transit through a very low or very high rate.
-        self._launch_unclamped: Dict[Tuple[str, str, str], Tuple[float, float]] = {}
+        # Each clocked Example launch row's placement, (row, "min"/"max") -> u, a fraction
+        # of the UI on the launch mode's grid (`_shown_ns`). The boxes show it at the
+        # selected rate, the model evaluates it and the file keeps it.
+        self._placement: Dict[Tuple[str, str], float] = {}
+        self._placement_rate = self._fclk.value()     # the rate the boxes last showed it at
         # Example rows whose boxes changed since the row's edit last finished.
         self._range_edited: set = set()
         # Example rows whose committed value a recompute has read but whose range is checked
@@ -2211,7 +2212,7 @@ class TimingView(QWidget):
         # shown while it has text (`_set_advisory`). Warns when the target exceeds what the
         # selected pair may legally clock (every SoundWire envelope tops out below SWI3S
         # PHY2's mandatory 13.2 MHz).
-        self._ceiling_label = QLabel("")
+        self._ceiling_label = plain.label("")
         self._theme(self._ceiling_label, lambda: f"color:{VizTheme.SEM_ERROR};")
         self._ceiling_label.setWordWrap(True)
         self._ceiling_label.setContentsMargins(_HEAD_INDENT, 0, 0, 0)
@@ -2328,7 +2329,7 @@ class TimingView(QWidget):
     def _col_head(self, text: str) -> QLabel:
         """A centred column header. Uses the standard (light) text colour like the
         rest of the labels — no separate dim shade."""
-        lab = QLabel(text)
+        lab = plain.label(text)
         lab.setAlignment(Qt.AlignHCenter)
         return lab
 
@@ -2362,7 +2363,7 @@ class TimingView(QWidget):
         lh, rh = self._col_head(left_lab), self._col_head(right_lab)
         self._left_heads = getattr(self, "_left_heads", []) + [lh]
         self._right_heads = getattr(self, "_right_heads", []) + [rh]
-        title = QLabel(section_title)
+        title = plain.label(section_title)
         title.setStyleSheet(_HEADER_CSS)
         grid.addWidget(title, 0, 0, 2, 1, Qt.AlignLeft | Qt.AlignVCenter)
         grid.addWidget(lh, 0, 1, 1, 2)
@@ -2403,7 +2404,7 @@ class TimingView(QWidget):
         unit = _unit_for(row)
         for side, cmin, cmax, cunit in (self._SPEC_COLS, self._EX_COLS):
             if side == "spec" and name in _EXAMPLE_ONLY_ROWS:
-                na = QLabel(_NOT_IN_SPEC)
+                na = plain.label(_NOT_IN_SPEC)
                 na.setAlignment(Qt.AlignCenter)
                 na.setToolTip("This column releases each side by its t_DZ. The EDE Delay "
                               "applies on the Example column, to a side on the EDE source.")
@@ -2435,7 +2436,7 @@ class TimingView(QWidget):
             self._max[(side, name)] = mx
             grid.addWidget(mn, gridrow, cmin)
             grid.addWidget(mx, gridrow, cmax)
-            grid.addWidget(QLabel(unit), gridrow, cunit)
+            grid.addWidget(plain.label(unit), gridrow, cunit)
 
     def _mark_range_edited(self, name: str) -> None:
         if not self._loading:
@@ -2443,43 +2444,107 @@ class TimingView(QWidget):
 
     def _on_range_edited(self, name: str, other: Optional[QDoubleSpinBox] = None) -> None:
         """Commit an edit of an Example row (a box's editingFinished: Enter, or focus leaving
-        it). The row changed when it was edited since its last commit and its boxes differ
-        from what the last recompute read; only then is it recomputed.
+        it). The row's checks run when it was edited since its last check, whatever another
+        control's recompute has read meanwhile; a recompute follows when a check changed its
+        boxes or the inputs differ from what the last recompute read (`_results_out_of_date`).
 
         A box finishing because focus moved to the row's other box (`other`) commits its
         value and leaves the range as typed: the range is checked once focus has left both.
         Then a minimum above the maximum (or the reverse) is exchanged, as a loaded range is,
-        and the advisory line says so, and a launch row is moved onto the clock's grid; a
-        recompute follows any of these. A commit of a row that did not change, with no check
-        pending, recomputes nothing; it only clears an exchange note on display."""
+        and the advisory line says so, and a launch row is moved onto the clock's grid
+        (`_check_row`). A commit of a row with no check pending recomputes nothing; it only
+        clears an exchange note on display."""
         if self._loading:
             return
-        changed = name in self._range_edited and any(
+        edited = name in self._range_edited
+        changed = edited and any(
             boxes[("proposed", name)].value()
             != self._read_inputs.get(f"proposed::{name}::{end}")
             for end, boxes in (("min", self._min), ("max", self._max)))
-        self._range_edited.discard(name)
         if other is not None and QApplication.focusWidget() is other:
-            if changed:
+            if edited:
+                self._range_edited.discard(name)
                 self._range_unchecked.add(name)
+            if changed:
                 self._recompute()
             return
         shown = bool(self._exchange_note)
-        if not changed and name not in self._range_unchecked:
+        if not edited and name not in self._range_unchecked:
             if shown:
                 self._exchange_note = ""
                 self._refresh_advisories()
             return
-        self._range_unchecked.discard(name)
-        swapped = self._exchange_inverted_ranges(("proposed",), (name,))
-        self._exchange_note = (
-            f"{_display_name(name)}: minimum above the maximum, exchanged" if swapped else "")
-        moved = (self._conform_launch_rows(edited=name) if name in self._LAUNCH_ROWS
-                 else [])
-        if changed or swapped or moved:
+        if self._check_row(name) or changed or self._results_out_of_date():
             self._recompute()
         elif shown:
             self._refresh_advisories()
+
+    def _check_row(self, name: str) -> bool:
+        """Run Example row `name`'s commit checks: set the row as `_committed_row` reads it,
+        its launch placement on the grid and an inverted range exchanged, which the advisory
+        line names. Returns whether a box moved by more than half a displayed step."""
+        self._range_edited.discard(name)
+        self._range_unchecked.discard(name)
+        boxes = {"min": self._min[("proposed", name)], "max": self._max[("proposed", name)]}
+        before = {end: box.value() for end, box in boxes.items()}
+        us, vs = self._committed_row(name)
+        swapped = (us["min"] != self._typed_placement(name, "min") if us
+                   else vs["min"] != before["min"])
+        if us:
+            for end in boxes:
+                self._placement[(name, end)] = us[end]
+            self._show_placement(name)
+        else:
+            was, self._loading = self._loading, True
+            try:
+                for end, box in boxes.items():
+                    box.setValue(vs[end])
+            finally:
+                self._loading = was
+        self._exchange_note = (
+            f"{_display_name(name)}: minimum above the maximum, exchanged" if swapped else "")
+        half = 0.5 * 10 ** -_decimals_for(_ROW_BY_NAME[name]) + 1e-9
+        return any(abs(box.value() - before[end]) > half for end, box in boxes.items())
+
+    def _committed_row(self, name: str) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Example row `name` as its commit checks leave it, changing nothing: (placements,
+        values) by end. Under a clocked mode each end at the placement its box holds
+        (`_typed_placement`) and the value that shows; else each box's value, and no
+        placement. A minimum above the maximum, by placement or by value, is exchanged."""
+        boxes = {"min": self._min[("proposed", name)], "max": self._max[("proposed", name)]}
+        us = ({end: self._typed_placement(name, end) for end in boxes}
+              if self._placed(name) else {})
+        vs = ({end: self._shown_ns(name, u) for end, u in us.items()} if us
+              else {end: box.value() for end, box in boxes.items()})
+        order = us or vs
+        if order["min"] > order["max"]:
+            us = {"min": us["max"], "max": us["min"]} if us else us
+            vs = {"min": vs["max"], "max": vs["min"]}
+        return us, vs
+
+    def _pending_rows(self) -> List[str]:
+        """The Example rows edited and not yet checked."""
+        return sorted(self._range_edited | self._range_unchecked)
+
+    def commit_pending(self) -> None:
+        """Run the checks of every Example row edited and not yet checked (`_check_row`), as
+        focus leaving it would, and recompute where one changed a row. Every writer of the
+        Example column calls it first."""
+        if any([self._check_row(name) for name in self._pending_rows()]):
+            self._recompute()
+
+    def committed_dict(self) -> dict:
+        """`to_dict` as it reads once every pending Example row is checked: each row as
+        `_committed_row` reads it, in the returned dict only. Changes nothing."""
+        d = self.to_dict()
+        for name in self._pending_rows():
+            boxes = {"min": self._min[("proposed", name)], "max": self._max[("proposed", name)]}
+            us, vs = self._committed_row(name)
+            for end, box in boxes.items():
+                d[f"proposed::{name}::{end}"] = round(vs[end], box.decimals())
+                if us:
+                    d[f"proposed::{name}::{end}::ui"] = us[end]
+        return d
 
     @staticmethod
     def _make_spin(decimals: int = 2, signed: bool = False) -> QDoubleSpinBox:
@@ -2502,14 +2567,23 @@ class TimingView(QWidget):
     def _read_rows(self, side: str) -> List[CalcRow]:
         out: List[CalcRow] = []
         held = {r.name for r in _side_rows(side)}
+        pending = set(self._pending_rows())
         for row in self._rows():
             if row.name not in held:
                 continue
             sc = _display_scale(row)             # % display → fraction for CalcInputs
             # An inverted pair (typed, not yet exchanged by `_on_range_edited`) is read
-            # as the range it spans.
-            mn, mx = sorted((self._min[(side, row.name)].value() / sc,
-                             self._max[(side, row.name)].value() / sc))
+            # as the range it spans. A clocked launch row is its placement at the rate,
+            # which the model places on the grid with the row's floor as the box does; a
+            # row edited and not yet checked is the placement its boxes hold
+            # (`_typed_placement`), the one its check commits.
+            ends = [self._min[(side, row.name)].value() / sc,
+                    self._max[(side, row.name)].value() / sc]
+            if side == "proposed" and self._placed(row.name):
+                place = (self._typed_placement if row.name in pending
+                         else lambda n, e: self._placement[(n, e)])
+                ends = [place(row.name, end) * self._launch_ui() for end in ("min", "max")]
+            mn, mx = sorted(ends)
             # `is_window` travels with the row: dropping it here would re-collapse the
             # threshold window on the way from the spin boxes to the model.
             out.append(CalcRow(row.name, row.binds,
@@ -2524,7 +2598,7 @@ class TimingView(QWidget):
         man = self._man_spec_combo.currentData()
         per = self._per_spec_combo.currentData()
         # The floor each clocked launch row is re-placed with when F_CLK changes
-        # (`_conform_launch_rows`), so F_max follows the placements the rows take.
+        # (`_shown_ns`), so F_max follows the placements the rows take.
         floors = {name: float(self._seed_range(side, _ROW_BY_NAME[name], man, per,
                                                self._size_combo.currentData()).min)
                   for name in self._LAUNCH_ROWS}
@@ -2684,6 +2758,8 @@ class TimingView(QWidget):
             for row in _side_rows(side):
                 d[f"{side}::{row.name}::min"] = self._min[(side, row.name)].value()
                 d[f"{side}::{row.name}::max"] = self._max[(side, row.name)].value()
+        for (name, end), u in self._placement.items():
+            d[f"proposed::{name}::{end}::ui"] = u
         return d
 
     def set_from_dict(self, d: dict, source: Optional[str] = None) -> None:
@@ -2705,7 +2781,7 @@ class TimingView(QWidget):
         with a note."""
         notes: List[str] = []
         self._exchange_note = ""
-        known = set(self.to_dict()) | _LEGACY_KEYS
+        known = set(self.to_dict()) | _LEGACY_KEYS | _PLACEMENT_KEYS
         unknown = sorted(str(k) for k in d if k not in known and not str(k).endswith("::pick"))
         if unknown:
             notes.append(f"{len(unknown)} setting(s) this version does not read, ignored: "
@@ -2722,7 +2798,7 @@ class TimingView(QWidget):
                               else "SWI3S_PHY2")
             if ("phy" in d and not (type(legacy_phy) is int and legacy_phy in (1, 2))
                     and not ("man_spec" in d and "per_spec" in d)):
-                notes.append(f"'phy' {_shown(legacy_phy)} is not 1 or 2; SWI3S PHY2 is used")
+                notes.append(f"'phy' {shown(legacy_phy)} is not 1 or 2; SWI3S PHY2 is used")
             # A dict with no spec keys describes an all-SWI3S bus.
             for combo, key in ((self._man_spec_combo, "man_spec"),
                                (self._per_spec_combo, "per_spec")):
@@ -2747,18 +2823,18 @@ class TimingView(QWidget):
                                              self._launch_combo))
             # A saved handover_ui is kept. A missing one, or one that is not a flag, takes
             # the selected pair's allocation (`_pair_handover_ui`).
-            ho = d.get("handover_ui")
             pair_ho = self._pair_handover_ui()
-            if ho is not None and not isinstance(ho, bool):
-                notes.append(f"'handover_ui' {_shown(ho)} is not true or false; the selected "
-                             f"pair's allocation ({str(pair_ho).lower()}) is used")
-            self._ho_ui_check.setChecked(ho if isinstance(ho, bool) else pair_ho)
+            ho, ok = untrusted.saved_flag(d, "handover_ui", pair_ho)
+            if not ok:
+                notes.append(f"'handover_ui' {shown(d['handover_ui'])} is not true or false; "
+                             f"the selected pair's allocation ({str(pair_ho).lower()}) is used")
+            self._ho_ui_check.setChecked(ho)
             # A missing man_keeper_forced is a keeper that follows the line.
-            forced = d.get("man_keeper_forced", False)
-            if not isinstance(forced, bool):
-                notes.append(f"'man_keeper_forced' {_shown(forced)} is not true or false; "
-                             "the keeper follows the line (false)")
-            self._keeper_forced_check.setChecked(forced is True)
+            forced, ok = untrusted.saved_flag(d, "man_keeper_forced", False)
+            if not ok:
+                notes.append(f"'man_keeper_forced' {shown(d['man_keeper_forced'])} is not "
+                             "true or false; the keeper follows the line (false)")
+            self._keeper_forced_check.setChecked(forced)
             # A missing pp_placement means "unknown" (each leg at its own worst placement).
             pp = _find_choice(self._pp_combo, d.get("pp_placement", "unknown"))
             if pp >= 0:
@@ -2769,7 +2845,7 @@ class TimingView(QWidget):
             requested = self._launch_combo.currentData()
             self._sync_spec_controls()
             if self._launch_combo.currentData() != requested:
-                notes.append(f"'launch_mode' {_shown(requested)} does not apply to a SoundWire "
+                notes.append(f"'launch_mode' {shown(requested)} does not apply to a SoundWire "
                              f"Manager; {self._launch_combo.currentText()!r} is used")
             self._seed_values()
             clamped: List[str] = []
@@ -2783,9 +2859,18 @@ class TimingView(QWidget):
                 self._set_shape(combo, value)
                 if value is not None and _find_choice(combo, value) < 0:
                     notes.append(_unknown_choice(key, value, combo, "used"))
+            # A clocked launch row is restored from its saved placement where it has one, and
+            # otherwise from its value in ns, moved onto the restored mode's grid.
+            off_grid: List[Tuple[str, float, float]] = []
+            placed = self._saved_placements(d, unread, clamped, off_grid)
+            self._reach_launch_boxes()
             for row in _side_rows("proposed"):
-                self._apply_keys("proposed", row.name, d, clamped, unread)
-            differ = self._spec_values_differing(d)
+                self._apply_keys("proposed", row.name, d, clamped, unread,
+                                 skip={e for n, e in placed if n == row.name})
+            moved = self._read_placements(
+                placed, {(n, e) for n in self._LAUNCH_ROWS for e in ("min", "max")
+                         if f"proposed::{n}::{e}" in d and (n, e) not in placed})
+            differ = self._spec_values_differing(d, unread)
             if differ:
                 more = f", and {len(differ) - 3} more" if len(differ) > 3 else ""
                 notes.append(f"{len(differ)} Specification value(s) differ from this "
@@ -2802,13 +2887,9 @@ class TimingView(QWidget):
                 notes.append(_inverted_note(swapped))
         finally:
             self._loading = False
-        # The restored launch rows are kept, moved onto the restored mode's grid where
-        # it is clocked; a value that moves is reported.
-        moved = self._conform_launch_rows()
-        if moved:
-            notes.append(_snapped_note(self._launch_combo.currentData(),
-                                       [(f"{side}::{name}::{end}", old, new)
-                                        for side, name, end, old, new in moved]))
+        if moved or off_grid:
+            notes.append(_snapped_note(self._launch_combo.currentData(), off_grid + [
+                (f"proposed::{name}::{end}", old, new) for name, end, old, new in moved]))
         if source is not None:
             for msg in notes:
                 import_notes.warn(source, msg)
@@ -2821,27 +2902,33 @@ class TimingView(QWidget):
 
     def _apply_keys(self, side: str, name: str, d: dict,
                     clamped: Optional[List[str]] = None,
-                    unread: Optional[List[str]] = None) -> None:
-        # A "::pick" key is ignored: corners are selected per inequality.
-        kmin, kmax = f"{side}::{name}::min", f"{side}::{name}::max"
+                    unread: Optional[List[str]] = None, skip: frozenset | set = frozenset()
+                    ) -> None:
+        """Set row `name`'s boxes on `side` from `d`'s min and max keys, but the ends in
+        `skip`. A "::pick" key is ignored: corners are selected per inequality."""
         out = clamped if clamped is not None else []
-        if kmin in d:
-            _set_spin(self._min[(side, name)], d[kmin], kmin, out, unread)
-        if kmax in d:
-            _set_spin(self._max[(side, name)], d[kmax], kmax, out, unread)
+        for end, boxes in (("min", self._min), ("max", self._max)):
+            key = f"{side}::{name}::{end}"
+            if key in d and end not in skip:
+                _set_spin(boxes[(side, name)], d[key], key, out, unread)
 
-    def _spec_values_differing(self, d: dict) -> List[str]:
+    def _spec_values_differing(self, d: dict, unread: List[str]) -> List[str]:
         """The `spec::<row>::min/max` keys of `d` holding a number more than half a displayed
-        step from the Specification box, which holds the selected pair's table value."""
+        step from the Specification box, which holds the selected pair's table value, however
+        far (`untrusted.real` over that window); a saved value that is not a number is added
+        to `unread`."""
         out: List[str] = []
         for row in _side_rows("spec"):
             half_step = 0.5 * 10 ** -_decimals_for(row) + 1e-9
             for end, boxes in (("min", self._min), ("max", self._max)):
                 key = f"spec::{row.name}::{end}"
-                v = d.get(key)
-                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                if key not in d:
                     continue
-                if math.isfinite(v) and abs(v - boxes[("spec", row.name)].value()) > half_step:
+                table = boxes[("spec", row.name)].value()
+                v, note = untrusted.real(d[key], table - half_step, table + half_step)
+                if v is None:
+                    unread.append(f"{key} = {shown(d[key])}")
+                elif note:
                     out.append(key)
         return out
 
@@ -2856,7 +2943,13 @@ class TimingView(QWidget):
                 for name in (n for (sd, n) in self._min
                              if sd == side and (names is None or n in names)):
                     lo, hi = self._min[(side, name)], self._max[(side, name)]
-                    if lo.value() > hi.value():
+                    if side == "proposed" and self._placed(name):
+                        u = self._placement
+                        if u[(name, "min")] > u[(name, "max")]:
+                            u[(name, "min")], u[(name, "max")] = u[(name, "max")], u[(name, "min")]
+                            self._show_placement(name)
+                            swapped.append(f"{side}::{name}")
+                    elif lo.value() > hi.value():
                         a, b = lo.value(), hi.value()
                         lo.setValue(b)
                         hi.setValue(a)
@@ -3041,6 +3134,7 @@ class TimingView(QWidget):
         self.setStyleSheet(_scaled_stylesheet())
         for widget, css in self._themed:
             widget.setStyleSheet(css())
+        self._tree_hint.retheme()
         self._sync_row_highlight()
         # The inputs are unchanged, so the results are redrawn in the new palette, not
         # recomputed.
@@ -3063,12 +3157,22 @@ class TimingView(QWidget):
                 and self._diagram_term not in self._hl):
             self._hide_diagram()
 
+    @property
+    def _diagram_leg(self) -> Optional[Inequality]:
+        return self._drawn.leg if self._drawn else None
+
+    @property
+    def _diagram_term(self) -> str:
+        return self._drawn.term if self._drawn else ""
+
+    @property
+    def _diagram_whole(self) -> bool:
+        return bool(self._drawn and self._drawn.whole)
+
     def _hide_diagram(self) -> None:
         """Forget the drawn term and close the diagram pane (a maximized diagram is put back
         first, so the inequalities are on screen again)."""
-        self._diagram_leg = None
-        self._diagram_term = ""
-        self._diagram_whole = False
+        self._drawn = None
         self._diagram.clear()
         if self._diagram_max:
             self.set_diagram_maximized(False)
@@ -3077,8 +3181,18 @@ class TimingView(QWidget):
         self._tree.viewport().update()
 
     def _diagram_min_width(self) -> int:
-        """The narrowest the diagram pane may be: 22 of the diagram's line heights."""
-        return int(22 * self._diagram.fontMetrics().height())
+        """The narrowest the diagram pane may be: 22 of the diagram's line heights, and at
+        least room for the diagram's widest label (`TimingDiagram.min_width`) with the pane's
+        margin, the scroll area's frame and its vertical scroll bar."""
+        scroll = self._diagram_scroll
+        insets = (self._diagram_pane.layout().contentsMargins().left()
+                  + 2 * scroll.frameWidth() + scroll.verticalScrollBar().sizeHint().width())
+        return max(int(22 * self._diagram.fontMetrics().height()),
+                   self._diagram.min_width() + insets)
+
+    def _fit_diagram_pane(self) -> None:
+        """Give the diagram pane its least width (`_diagram_min_width`) for what it draws."""
+        self._diagram_pane.setMinimumWidth(self._diagram_min_width())
 
     # ---- the term diagram ----
     def _on_term_clicked(self, key: str, leg: str) -> None:
@@ -3104,17 +3218,11 @@ class TimingView(QWidget):
         self.flush_recompute()
         if key not in self._hl or leg not in INEQUALITIES:
             return
-        self._diagram_leg = cast(Inequality, leg)
-        self._diagram_term = key
-        self._diagram_whole = False
-        self._tree.viewport().update()
-        self._open_diagram_pane()
-        self._show_diagram()
-        self._sync_diagram_nav()
+        self._draw(Drawn(cast(Inequality, leg), key))
 
     def _diagram_drawn(self) -> bool:
         """Whether the pane draws a term or an inequality whole."""
-        return bool(self._diagram_term) or self._diagram_whole
+        return self._drawn is not None
 
     def _on_cleared(self) -> None:
         """A click in empty space among the inequalities: the highlights clear, and a diagram
@@ -3136,19 +3244,22 @@ class TimingView(QWidget):
         self._draw_whole(leg)
 
     def _draw_whole(self, leg: str) -> None:
-        """Draw inequality `leg` whole in the diagram pane, opening it. With no results held
-        (a recompute runs) the pane shows the inequality's title and "Computing…" until the
-        result is in."""
-        self._diagram_leg = cast(Inequality, leg)
-        self._diagram_term = ""
-        self._diagram_whole = True
-        self._tree.viewport().update()
+        """Draw inequality `leg` whole in the diagram pane (`_draw`)."""
+        self._draw(Drawn(cast(Inequality, leg)))
+
+    def _draw(self, want: Drawn) -> None:
+        """Show `want` in the diagram pane, opening it. With no results held (a recompute
+        runs) the pane shows the inequality's title and "Computing…" until the result is in.
+        `_drawn` names `want` once the pane shows it; a drawing that raises closes the pane
+        (`_build_drawing`)."""
         self._open_diagram_pane()
         if self._worst:
-            self._show_diagram()
+            self._build_drawing(want)
         else:
-            self._diagram.show_inequality(_heading_title(self._diagram_leg), [])
+            self._diagram.show_inequality(_heading_title(want.leg), [])
             self._sync_diagram_columns()
+        self._drawn = want
+        self._tree.viewport().update()
         self._sync_diagram_nav()
 
     def _show_default_diagram(self) -> None:
@@ -3169,17 +3280,28 @@ class TimingView(QWidget):
             self._fit_split()
 
     def _show_diagram(self) -> None:
-        """Rebuild the diagram for the shown term, or the inequality drawn whole, from each
-        column's worst corner."""
-        leg = self._diagram_leg
-        if leg is None or not self._diagram_drawn() or not self._worst:
-            return
-        title, sections = _diagram_sections(leg, self._worst, self._worst_picks,
-                                            self._column_labels())
-        if self._diagram_whole:
-            self._diagram.show_inequality(_heading_title(leg), sections)
-        else:
-            self._diagram.show_term(title, self._diagram_term, sections)
+        """Rebuild the drawing the pane shows from each column's worst corner."""
+        if self._drawn is not None and self._worst:
+            self._build_drawing(self._drawn)
+
+    def _build_drawing(self, want: Drawn) -> None:
+        """Draw `want` from each column's worst corner. A drawing that raises closes the pane,
+        drops the term's highlight and says so in the advisory line; the exception is raised
+        on, to the application's error handling."""
+        try:
+            title, sections = _diagram_sections(want.leg, self._worst, self._worst_picks,
+                                                self._column_labels())
+            if want.whole:
+                self._diagram.show_inequality(_heading_title(want.leg), sections)
+            else:
+                self._diagram.show_term(title, want.term, sections)
+        except Exception as exc:
+            self._hl.discard(want.term)
+            self._hide_diagram()
+            self._refresh_highlight()
+            self._set_advisory(f"⚠ {_heading_title(want.leg)} could not be drawn "
+                               f"({type(exc).__name__}: {exc})")
+            raise
         self._sync_diagram_columns()
 
     def diagram_export_actions(self) -> Tuple[QAction, QAction]:
@@ -3196,36 +3318,42 @@ class TimingView(QWidget):
 
     def export_diagram(self, light: bool = False) -> None:
         """Ask for a file and write the drawn diagram to it (`TimingDiagram.export`), on the
-        light palette with `light`. The dialog's filter picks the format and a PNG's scale
-        (`_EXPORT_FILTERS`, the first the default) and the file takes its extension. A write
-        that fails, or a diagram closed while the dialog was open, is reported in a message
-        naming the file."""
+        light palette with `light`, starting in the Timing folder and remembering the one
+        chosen. A png, svg or pdf typed in the name picks the format; otherwise the dialog's
+        filter picks it and the file takes its extension (`save_path.export_target`;
+        `_EXPORT_FILTERS`, the first the default). A write that fails, or a diagram closed
+        while the dialog was open, is reported in a message naming the file."""
         title = "Export Diagram"
         if not self._diagram.can_export():
             return
-        filters = [f for f, _fmt, _scale in _EXPORT_FILTERS]
+        filters = {f: Format(f".{fmt}", scale) for f, fmt, scale in _EXPORT_FILTERS}
         name = _export_name(self._diagram_leg or "",
                             "inequality" if self._diagram_whole else self._diagram_term)
-        path, chosen = QFileDialog.getSaveFileName(self, title, f"{name}.png",
-                                                   ";;".join(filters), filters[0])
-        if not path:
+        typed, chosen = QFileDialog.getSaveFileName(
+            self, title, os.path.join(last_folder("timing"), f"{name}.png"),
+            ";;".join(filters), _EXPORT_FILTERS[0][0])
+        if not typed:
             return
-        _f, fmt, scale = next((f for f in _EXPORT_FILTERS if f[0] == chosen),
-                              _EXPORT_FILTERS[0])
-        path = suffixed_save_path(self, path, f".{fmt}", title,
-                                  replaced=tuple(f".{x}" for x in EXPORT_FORMATS))
-        if path is None:
-            return
+        remember_folder("timing", typed)
+        path, form = export_target(
+            typed, [Format(f".{x}", 2.0 if x == "png" else 1.0) for x in EXPORT_FORMATS],
+            filters.get(chosen, filters[_EXPORT_FILTERS[0][0]]))
+        if path != typed:
+            confirmed = suffixed_save_path(self, typed, form.suffix, title)
+            if confirmed is None:
+                return
+            path = confirmed
+        fmt, scale = form.suffix[1:], form.scale
         self.flush_recompute()
         if not self._diagram.can_export():
-            QMessageBox.warning(self, title, f"{path} was not written: the diagram closed "
+            plain.warning(self, title, f"{path} was not written: the diagram closed "
                                              "while the file was chosen.")
             return
         try:
             data = self._diagram.export(fmt, scale, light)
             write_whole(path, lambda f: f.write(data))
         except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, title, f"{path} could not be written: {exc}")
+            plain.critical(self, title, f"{path} could not be written: {exc}")
 
     def _sync_row_highlight(self) -> None:
         """Wash the input rows whose parameter is highlighted.
@@ -3276,8 +3404,11 @@ class TimingView(QWidget):
         # A load or reset places the launch rows itself once every value is in.
         if self._loading:
             return
-        # Each clocked launch row keeps its UI fraction; an analog one keeps its value.
-        self._conform_launch_rows(rescale_from=self._launch_fclk)
+        # Each clocked launch row keeps its placement, a typed one placed at the rate it was
+        # typed at first; an analog one keeps its value.
+        for name in self._pending_rows():
+            self._commit_placements(name)
+        self._show_placements()
 
     def _on_fclk_committed(self) -> None:
         """A committed F_CLK (Enter, or focus leaving the box) recomputes where an input
@@ -3295,7 +3426,8 @@ class TimingView(QWidget):
 
     def _snap_launch_rows(self, edited: Optional[str] = None) -> None:
         """Move the editable clocked rows onto a point the selected clock places.
-        `edited` names the row the user just edited (see `_conform_launch_rows`).
+        `edited` names the row the user just edited, every launch row without it
+        (`_commit_placements`).
 
         An off-grid t_ZD or t_DZ describes a Manager that cannot be built with the
         selected clock. Snapped on `editingFinished` so it does not fight the
@@ -3304,7 +3436,8 @@ class TimingView(QWidget):
         """
         if self._loading:
             return
-        self._conform_launch_rows(edited=edited)
+        for name in (edited,) if edited else self._LAUNCH_ROWS:
+            self._commit_placements(name)
         self._recompute()
 
     def _sync_man_tdd_rows(self) -> None:
@@ -3323,13 +3456,13 @@ class TimingView(QWidget):
         while the mode held, the model ignored an analog-range edit.
 
         A path that keeps the user's values (an F_CLK change, a restore, Load
-        Example) uses `_conform_launch_rows` instead.
+        Example) places the rows from what it read (`_read_placements`) instead.
         """
         mode = LaunchMode(self._launch_combo.currentData())
         man_spec = self._man_spec_combo.currentData()
         per_spec = self._per_spec_combo.currentData()
         size = self._size_combo.currentData()
-        self._launch_unclamped.clear()
+        self._placement.clear()
         was, self._loading = self._loading, True    # setValue must not re-enter
         try:
             # Every launch row: leaving a clocked mode, or switching to a spec whose
@@ -3355,85 +3488,160 @@ class TimingView(QWidget):
                         lo = hi = snap_to_launch_grid(
                             float(rng.min), mode, self._fclk.value(), _LAUNCH_DUTY,
                             floor_ns=float(rng.min))
-                    self._min[(side, name)].setValue(lo * sc)
-                    self._max[(side, name)].setValue(hi * sc)
+                        if side == "proposed":
+                            for end in ("min", "max"):
+                                self._placement[(name, end)] = lo / self._launch_ui()
+                            self._placement_rate = self._fclk.value()
+                    for boxes, v in ((self._min, lo), (self._max, hi)):
+                        boxes[(side, name)].setMaximum(max(LAUNCH_MAX_NS, v * sc))
+                        boxes[(side, name)].setValue(v * sc)
         finally:
             self._loading = was
-        self._launch_fclk = self._fclk.value()
         self._update_launch_tooltips()
 
-    def _conform_launch_rows(self, rescale_from: Optional[float] = None,
-                             edited: Optional[str] = None
-                             ) -> List[Tuple[str, str, str, float, float]]:
-        """Keep the Manager output timings the boxes hold, on the launch mode's grid.
+    def _launch_ui(self, f: Optional[float] = None) -> float:
+        """The UI at rate `f` (the selected rate by default), in ns, at the duty the launch
+        grid is placed at."""
+        f = self._fclk.value() if f is None else f
+        return 1000.0 * _LAUNCH_DUTY / f if f > 0 else 0.0
 
-        - The Specification column is always analog and read-only: it is set to its
-          tabulated range.
-        - An analog Example column keeps its values.
-        - A clocked Example column keeps each box's placement. With `rescale_from`
-          (the rate the rows were placed at) each box keeps its UI fraction at the
-          current rate, and a box held at the row's tabulated minimum or at the end of
-          its range remembers that fraction, so a return to the earlier rate restores
-          it; without it each box moves to the nearest placeable point, not below the
-          row's tabulated minimum. A snap without `rescale_from` forgets the remembered
-          fractions: only `edited`'s where it names the row the user edited, every row's
-          otherwise.
+    def _placed(self, name: str) -> bool:
+        """Whether Example launch row `name` is held as a placement (a clocked mode)."""
+        return (name, "min") in self._placement
 
-        Returns (side, row, "min"/"max", old, new) for each box a snap without
-        `rescale_from` moved by more than half its displayed step, for the caller to
-        report. A rescale is a change of rate, not a correction, and is not returned.
-        """
-        mode = LaunchMode(self._launch_combo.currentData())
-        f = self._fclk.value()
-        man_spec = self._man_spec_combo.currentData()
-        per_spec = self._per_spec_combo.currentData()
-        size = self._size_combo.currentData()
-        moved: List[Tuple[str, str, str, float, float]] = []
-        if rescale_from is None and edited is None:
-            self._launch_unclamped.clear()
-        elif rescale_from is None:
-            for key in [k for k in self._launch_unclamped if k[1] == edited]:
-                del self._launch_unclamped[key]
+    def _launch_floor(self, name: str) -> float:
+        """The Example launch row's tabulated minimum, below which no placement shows."""
+        return float(self._seed_range("proposed", _ROW_BY_NAME[name],
+                                      self._man_spec_combo.currentData(),
+                                      self._per_spec_combo.currentData(),
+                                      self._size_combo.currentData()).min)
+
+    def _shown_ns(self, name: str, u: float, f: Optional[float] = None) -> float:
+        """Where placement `u` of launch row `name` falls at rate `f` (the selected rate by
+        default): the grid point the launch mode's clock places, not below the row's floor.
+        The model evaluates the same point (`calculator._man_clocked_grid_ns`)."""
+        f = self._fclk.value() if f is None else f
+        return snap_to_launch_grid(u * self._launch_ui(f), LaunchMode(
+            self._launch_combo.currentData()), f, _LAUNCH_DUTY,
+            floor_ns=self._launch_floor(name))
+
+    def _placement_at(self, name: str, ns: float, f: Optional[float] = None) -> float:
+        """The placement a value of `ns` gives launch row `name` at rate `f` (the selected
+        rate by default)."""
+        ui = self._launch_ui(f)
+        return self._shown_ns(name, ns / ui, f) / ui if ui > 0 else 0.0
+
+    def _show_placement(self, name: str) -> None:
+        """Show Example launch row `name`'s placement in its boxes, each box's range grown
+        past `LAUNCH_MAX_NS` where the placement falls past it."""
         was, self._loading = self._loading, True    # setValue must not re-enter
         try:
-            for name in self._LAUNCH_ROWS:
-                row = _ROW_BY_NAME[name]
-                sc = _display_scale(row)
-                half_step = 0.5 * 10 ** -_decimals_for(row) + 1e-9
-                for side in SIDES:
-                    rng = self._seed_range(side, row, man_spec, per_spec, size)
-                    if side == "spec":
-                        self._min[(side, name)].setValue(float(rng.min) * sc)
-                        self._max[(side, name)].setValue(float(rng.max) * sc)
-                        continue
-                    if launch_grid_UI(self._launch_mode_for(side)) is None:
-                        continue
-                    for end, boxes in (("min", self._min), ("max", self._max)):
-                        box = boxes[(side, name)]
-                        key = (side, name, end)
-                        old = box.value()
-                        held = self._launch_unclamped.get(key)
-                        value = (held[1] if held and held[0] == old else old) / sc
-                        if rescale_from is not None and f > 0:
-                            value *= rescale_from / f
-                        snapped = snap_to_launch_grid(value, mode, f, _LAUNCH_DUTY,
-                                                      floor_ns=float(rng.min))
-                        if rescale_from is not None:
-                            box.setValue(snapped * sc)
-                            # The placement the rate gives before the floor and the box's
-                            # range apply is held while the box shows a different value.
-                            free = snap_to_launch_grid(value, mode, f, _LAUNCH_DUTY)
-                            if snapped * sc > box.maximum() or abs(free - snapped) > 1e-9:
-                                self._launch_unclamped[key] = (box.value(), free * sc)
-                            else:
-                                self._launch_unclamped.pop(key, None)
-                        elif abs(snapped * sc - old) > half_step:
-                            box.setValue(snapped * sc)
-                            moved.append((side, name, end, old, box.value()))
+            for end, boxes in (("min", self._min), ("max", self._max)):
+                v = self._shown_ns(name, self._placement[(name, end)])
+                box = boxes[("proposed", name)]
+                box.setMaximum(max(LAUNCH_MAX_NS, v))
+                box.setValue(v)
         finally:
             self._loading = was
-        self._launch_fclk = f
+        self._placement_rate = self._fclk.value()
+
+    def _show_placements(self) -> None:
+        """Show every clocked Example launch row's placement at the selected rate."""
+        for name in self._LAUNCH_ROWS:
+            if self._placed(name):
+                self._show_placement(name)
         self._update_launch_tooltips()
+
+    def _commit_placements(self, name: str) -> List[Tuple[str, str, float, float]]:
+        """Commit launch row `name`'s boxes under a clocked mode: a box that no longer shows
+        its placement was typed, and is placed at the grid point nearest its value. Returns
+        (row, end, typed, shown) for each typed value that moved by more than half a
+        displayed step."""
+        if not self._placed(name):
+            return []
+        half = 0.5 * 10 ** -_decimals_for(_ROW_BY_NAME[name]) + 1e-9
+        moved = []
+        for end, boxes in (("min", self._min), ("max", self._max)):
+            typed = boxes[("proposed", name)].value()
+            u = self._typed_placement(name, end)
+            if u != self._placement[(name, end)]:
+                self._placement[(name, end)] = u
+                at = self._shown_ns(name, u, self._placement_rate)
+                if abs(at - typed) > half:
+                    moved.append((name, end, typed, at))
+        self._show_placement(name)
+        return moved
+
+    def _typed_placement(self, name: str, end: str) -> float:
+        """The placement launch row `name`'s `end` box holds: its placement while it shows
+        it to within half a displayed step, else the grid point nearest the typed value, at
+        the rate the box was last shown at (`_placement_rate`)."""
+        typed = (self._min if end == "min" else self._max)[("proposed", name)].value()
+        u, f = self._placement[(name, end)], self._placement_rate
+        half = 0.5 * 10 ** -_decimals_for(_ROW_BY_NAME[name]) + 1e-9
+        return u if abs(typed - self._shown_ns(name, u, f)) <= half else self._placement_at(
+            name, typed, f)
+
+    def _saved_placements(self, d: dict, unread: List[str], clamped: List[str],
+                          off_grid: List[Tuple[str, float, float]]
+                          ) -> Dict[Tuple[str, str], float]:
+        """The placements `d` saves for the clocked Example launch rows (`::ui` keys), each
+        read with `untrusted.real` over 0..`U_MAX`; one past that range, set to its nearest
+        end, is added to `clamped`, one that is not a number to `unread` and left out. One
+        off the launch mode's grid is read as the nearest grid point, the one its box shows,
+        and added to `off_grid` as (key, value read, grid point)."""
+        grid = launch_grid_UI(LaunchMode(self._launch_combo.currentData()))
+        out: Dict[Tuple[str, str], float] = {}
+        for name in self._LAUNCH_ROWS:
+            for end in ("min", "max"):
+                key = f"proposed::{name}::{end}::ui"
+                if key not in d or not self._placed(name):
+                    continue
+                u, note = untrusted.real(d[key], 0.0, U_MAX)
+                if u is None:
+                    unread.append(f"{key} = {shown(d[key])}")
+                    continue
+                if note:
+                    clamped.append(f"{key} = {shown(d[key])} (read as {u:g})")
+                k = u / grid if grid else 0.0
+                if grid and abs(k - math.floor(k + 0.5)) > 1e-9 * max(1.0, k):
+                    off_grid.append((key, u, math.floor(k + 0.5) * grid))
+                    u = off_grid[-1][2]
+                out[(name, end)] = u
+        return out
+
+    def _reach_launch_boxes(self) -> None:
+        """Grow each clocked Example launch box's range to the most a saved placement reads
+        at the selected rate, `U_MAX` UIs, and at least `LAUNCH_MAX_NS`, so that a saved value
+        in ns past `LAUNCH_MAX_NS` is read as it is."""
+        top = max(LAUNCH_MAX_NS, U_MAX * self._launch_ui())
+        for name in self._LAUNCH_ROWS:
+            if self._placed(name):
+                for boxes in (self._min, self._max):
+                    box = boxes[("proposed", name)]
+                    box.setMaximum(max(box.maximum(), top))
+
+    def _read_placements(self, placed: Dict[Tuple[str, str], float], saved_ns: set
+                         ) -> List[Tuple[str, str, float, float]]:
+        """Place the clocked Example launch rows a restore or a load read: an end in `placed`
+        at its placement; one in `saved_ns`, whose value in ns was read into its box (its
+        range reaching `_reach_launch_boxes`'), at the grid point nearest that value, not
+        below the floor; any other keeps the mode's default. Returns (row, end, read, shown) for each value in
+        ns that moved by more than half a displayed step."""
+        moved = []
+        for name in self._LAUNCH_ROWS:
+            if not self._placed(name):
+                continue
+            half = 0.5 * 10 ** -_decimals_for(_ROW_BY_NAME[name]) + 1e-9
+            for end, boxes in (("min", self._min), ("max", self._max)):
+                if (name, end) in placed:
+                    self._placement[(name, end)] = placed[(name, end)]
+                elif (name, end) in saved_ns:
+                    read = boxes[("proposed", name)].value()
+                    self._placement[(name, end)] = u = self._placement_at(name, read)
+                    if abs(self._shown_ns(name, u) - read) > half:
+                        moved.append((name, end, read, self._shown_ns(name, u)))
+            self._show_placement(name)
         return moved
 
     def _update_launch_tooltips(self) -> None:
@@ -3536,26 +3744,17 @@ class TimingView(QWidget):
                 self._launch_combo.findData(LaunchMode.ANALOG.value))
         self._update_launch_hint()
 
-    @staticmethod
-    def _last_dir() -> str:
-        """The folder the Timing page last wrote or read a settings or results file in, or
-        "" before any."""
-        return QSettings().value(_LAST_DIR_KEY, "", type=str)
-
-    @staticmethod
-    def _remember_dir(path: str) -> None:
-        QSettings().setValue(_LAST_DIR_KEY, os.path.dirname(os.path.abspath(path)))
-
     def _save_proposed(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Example Settings", os.path.join(self._last_dir(), "example.json"),
+            self, "Save Example Settings", os.path.join(last_folder("timing"), "example.json"),
             "JSON (*.json)")
         if not path:
             return
         path = suffixed_save_path(self, path, ".json", "Save Example Settings")
         if path is None:
             return
-        self._remember_dir(path)
+        remember_folder("timing", path)
+        self.commit_pending()
         payload = self._serialize_side("proposed")
         # Written whole or not at all (fsutil.write_whole): a failed write leaves the
         # target's earlier content as it was and no other file of the user's is touched.
@@ -3563,28 +3762,26 @@ class TimingView(QWidget):
             write_whole(path, lambda f: json.dump(payload, f, indent=2, sort_keys=True),
                         mode="w", encoding="utf-8")
         except OSError as exc:
-            QMessageBox.critical(self, "Save Example Settings", str(exc))
+            plain.critical(self, "Save Example Settings", str(exc))
 
     def _load_proposed(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Example Settings", self._last_dir(),
+            self, "Load Example Settings", last_folder("timing"),
             ("Config (*.json *.yaml *.yml);;All files (*)" if _HAVE_YAML
              else "JSON (*.json);;All files (*)"))
         if not path:
             return
-        self._remember_dir(path)
+        remember_folder("timing", path)
+        name = import_notes.source_name(path)
         try:
-            with open(path, "rb") as f:
-                data = f.read(_MAX_EXAMPLE_BYTES + 1)
-            if len(data) > _MAX_EXAMPLE_BYTES:
-                raise ValueError(f"the file is larger than {_MAX_EXAMPLE_BYTES >> 10} KiB")
-            text = data.decode("utf-8-sig")
+            text, read_notes = untrusted.read_text_file(path, _MAX_EXAMPLE_BYTES, source=name,
+                                                        what="Example settings")
             try:
-                payload = json.loads(text)
+                payload, _ = untrusted.loads(text, source=name, max_chars=_MAX_EXAMPLE_BYTES)
             except ValueError as exc:
                 if not _HAVE_YAML:
-                    raise ValueError(f"the file is not valid JSON ({exc}), and reading YAML "
-                                     f"needs PyYAML, which is not installed") from None
+                    raise ValueError(f"{exc}; reading YAML needs PyYAML, which is not "
+                                     f"installed") from None
                 payload = yaml.load(text, Loader=_ExampleLoader)
             if payload is None:
                 payload = {}
@@ -3592,17 +3789,20 @@ class TimingView(QWidget):
                 raise ValueError('the file must hold a mapping of row name to '
                                  '{"min": ..., "max": ...}')
             with import_notes.collect() as notes:
-                self._deserialize_side("proposed", payload,
-                                       source=import_notes.source_name(path))
-                # Loaded launch rows are kept, moved onto a clocked mode's grid.
-                moved = self._conform_launch_rows()
+                for msg in read_notes:
+                    import_notes.warn(name, msg)
+                self._deserialize_side("proposed", payload, source=name)
+                # Loaded launch rows are placed on a clocked mode's grid.
+                moved = self._read_placements(
+                    {}, {(n, e) for n in self._LAUNCH_ROWS if isinstance(payload.get(n), dict)
+                         for e in ("min", "max") if e in payload[n]})
                 if moved:
-                    import_notes.warn(import_notes.source_name(path), _snapped_note(
+                    import_notes.warn(name, _snapped_note(
                         self._launch_combo.currentData(),
-                        [(f"{name} {end}", old, new) for _s, name, end, old, new in moved]))
-        except Exception as exc:  # noqa: BLE001
+                        [(f"{n} {end}", old, new) for n, end, old, new in moved]))
+        except _EXAMPLE_ERRORS as exc:
             self._recompute()                # the boxes a part-way load set
-            QMessageBox.critical(self, "Load Example Settings", f"Load failed: {exc}")
+            plain.critical(self, "Load Example Settings", f"Load failed: {exc}")
             return
         self._show_default_diagram()
         self._recompute()
@@ -3707,23 +3907,23 @@ class TimingView(QWidget):
         is reported in a message naming the file."""
         title = "Export Results"
         path, _ = QFileDialog.getSaveFileName(
-            self, title, os.path.join(self._last_dir(), "timing_results.csv"), "CSV (*.csv)")
+            self, title, os.path.join(last_folder("timing"), "timing_results.csv"), "CSV (*.csv)")
         if not path:
             return
         path = suffixed_save_path(self, path, ".csv", title)
         if path is None:
             return
-        self._remember_dir(path)
+        remember_folder("timing", path)
         try:
             rows = self.results_rows()
         except ValueError as exc:
-            QMessageBox.warning(self, title, f"{path} was not written: {exc}")
+            plain.warning(self, title, f"{path} was not written: {exc}")
             return
         try:
             write_whole(path, lambda f: csv.writer(f).writerows(rows), mode="w", newline="",
                         encoding="utf-8")
         except OSError as exc:
-            QMessageBox.critical(self, title, f"{path} could not be written: {exc}")
+            plain.critical(self, title, f"{path} could not be written: {exc}")
 
     def _serialize_side(self, side: str) -> dict:
         out: dict = {}
@@ -3747,6 +3947,8 @@ class TimingView(QWidget):
         self._exchange_note = ""
         self._loading = True
         try:
+            if side == "proposed":
+                self._reach_launch_boxes()
             for name, body in payload.items():
                 if (side, name) not in self._min or not isinstance(body, dict):
                     unknown.append(str(name))
@@ -3877,6 +4079,7 @@ class TimingView(QWidget):
         worst: Dict[str, Tuple[Dict[Inequality, CalcResults], Dict[str, Dict[str, str]]]] = result
         self._compute_error = ""
         self._results_notice.setVisible(False)
+        self._tree_hint.say(None)
         (spec_res, spec_picks), (prop_res, prop_picks) = worst["spec"], worst["proposed"]
         spec_w = {i: r.breakdowns[i] for i, r in spec_res.items()}
         prop_w = {i: r.breakdowns[i] for i, r in prop_res.items()}
@@ -3885,9 +4088,11 @@ class TimingView(QWidget):
         self._worst = {"spec": spec_res, "proposed": prop_res}
         self._worst_picks = {"spec": spec_picks, "proposed": prop_picks}
         self._update_launch_hint()
-        self._render_from_last()
-        self._show_diagram()
-        self._end_pending()
+        try:
+            self._render_from_last()
+            self._show_diagram()
+        finally:
+            self._end_pending()
 
     def _recompute_failed(self, exc: BaseException) -> None:
         """A recompute raised: show no margins and name the error, so the page does not stay
@@ -3911,6 +4116,7 @@ class TimingView(QWidget):
         self._refresh_highlight()
         self._end_pending()
         self._set_advisory(f"⚠ No margins. {msg}", msg)
+        self._tree_hint.say(f"No margins. {msg}")
         self._sync_page_visibility()
 
     def _render_from_last(self) -> None:
@@ -3947,7 +4153,7 @@ class TimingView(QWidget):
             f, leg = rate
             text = html.escape(_binding_fmax_text(f))
             if f < fclk:
-                text = f'<span style="color:{VizTheme.SEM_ERROR}">{text}</span>'
+                text = f'<span style="color:{html.escape(VizTheme.SEM_ERROR)}">{text}</span>'
             shown.append(f"{html.escape(lab)}: {text} ({_INEQ_NUMBER[leg]})")
             tips.append(f"{lab}: {_binding_fmax_text(f)}, {_heading_title(leg)}")
         self._binding.setText(f"Binding {FMAX_HTML} — " + " · ".join(shown) if shown else "")

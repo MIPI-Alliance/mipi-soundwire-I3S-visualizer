@@ -15,6 +15,7 @@
 #include <algorithm>   // std::upper_bound (windowed checkpoint lookup), std::any_of,
                        // std::stable_sort / std::min (restart points)
 #include <climits>   // LLONG_MAX (manual-SSP period cap)
+#include <cstdio>    // std::snprintf (the low-rate guess)
 #include <cmath>
 #include <stdexcept>
 
@@ -28,7 +29,10 @@ namespace swi3score {
 // limit is geometry-independent. Below this, a command-sparse audio stretch is healthy,
 // not stale, so we must NOT re-hunt (which would disturb the continuously-anchored
 // payload engine).
-static const long kCommandConfidenceRows = 8192;
+static const std::int64_t kCommandConfidenceRows = 8192;
+// The Manager's Ping interval ({ASW2601}: a Ping at least every 4096 Rows), from the start
+// Row of one command to the next's (mPingWatch).
+static const std::int64_t kPingIntervalRows = 4096;
 
 // UIs buffered to measure the UI rate and auto-detect the column count. Must be
 // large enough to contain >= 2 command phases even when traffic is sparse and
@@ -55,16 +59,16 @@ static const int kDlvDetectWindow = 1024;
 // watchdog won't catch — so re-derive the reported rate every window and adopt it
 // when it drifts >kRateDriftFrac. Small enough to track a change within a few k
 // UIs, large enough to average out per-UI jitter.
-static const long   kRateWindowUis  = 8192;
+static const std::int64_t kRateWindowUis  = 8192;
 static const double kRateDriftFrac  = 0.02;   // 2% change -> adopt the new rate
 
-// Bus rows between payload-engine transport-phase checkpoints (see bitSamplesInWindow).
-// A windowed re-decode restores the nearest checkpoint <= its window and fast-forwards
-// the schedule at most this many rows, so the cost is bounded regardless of how far the
-// window is from the last commit/SSP. Small enough that the fast-forward is a few
+// Enabled bus rows between payload-engine transport-phase checkpoints (see
+// bitSamplesInWindow). A checkpoint is also taken at every transport event, enabled or
+// not, so a windowed re-decode fast-forwards the schedule at most this many rows
+// regardless of how far the window is from the last commit/SSP. Small enough that the fast-forward is a few
 // hundred k cheap integer clock_ticks; large enough that the checkpoints stay a few MB
 // even on a 300M-UI capture (one snapshot per port is ~15 ints).
-static const long   kCheckpointRows = 4096;
+static const std::int64_t kCheckpointRows = 4096;
 
 // Upper bound on the audio-output capacity run() reserves up front, in bytes. The
 // reservation is one record per bus row capped here; a stream that decodes more grows
@@ -84,7 +88,7 @@ void classifySymbol(const C8b10bDecoder::Symbol& sym, int& kind, int& value)
 
 std::vector<SymbolRec> decodeSymbols(ISampleSource& src, int columnCount,
                                      int maxSymbols, std::uint64_t startUi,
-                                     std::uint64_t rowOriginUi, long rowBase,
+                                     std::uint64_t rowOriginUi, std::int64_t rowBase,
                                      std::uint64_t endUi, bool dlv, int cdsColumn,
                                      const std::vector<int>& hubDepths)
 {
@@ -176,9 +180,9 @@ std::vector<SymbolRec> decodeSymbols(ISampleSource& src, int columnCount,
                 // Signed floor division: on a windowed/seeked re-decode a symbol's
                 // first-bit UI can precede originUi, and that symbol's row is the one
                 // before rowBase it starts in (an unsigned difference would wrap).
-                long dRow = (symUi >= originUi)
-                    ? static_cast<long>((symUi - originUi) / columnCount)
-                    : -static_cast<long>((originUi - symUi + columnCount - 1) / columnCount);
+                std::int64_t dRow = (symUi >= originUi)
+                    ? static_cast<std::int64_t>((symUi - originUi) / columnCount)
+                    : -static_cast<std::int64_t>((originUi - symUi + columnCount - 1) / columnCount);
                 r.row = rowBase + dRow;
                 r.raw = sym.raw;
                 r.aligned = sym.aligned;
@@ -201,6 +205,7 @@ bool Decoder::changesRunningPortControl(const SwI3sCommand& cmd) const
         !cmd.hasAddress || !cmd.DeviceMaskValid())
         return false;
     namespace r = swi3s::reg;
+    const CRegisterModel& regs = sectionRegisters();
     for (std::size_t bi = 0; bi < cmd.data.size(); ++bi) {
         const U32 a = cmd.address + static_cast<U32>(bi);   // a write spans consecutive bytes
         if (!r::InDpBlock(a)) continue;
@@ -211,7 +216,7 @@ bool Decoder::changesRunningPortControl(const SwI3sCommand& cmd) const
         const int dp = r::DpIndexOf(a);
         for (int dev = 0; dev < swi3s::kMaxPeripherals; ++dev) {
             if (!(cmd.deviceMask & (1u << dev))) continue;
-            if (mRegisters.PortRunning(dev, dp) && mRegisters.Current(dev, a) != cmd.data[bi])
+            if (regs.PortRunning(dev, dp) && regs.Current(dev, a) != cmd.data[bi])
                 return true;
         }
     }
@@ -260,7 +265,7 @@ void Decoder::recordSync(std::uint64_t ui)
 
 void Decoder::snapshotCheckpoint(std::uint64_t ui)
 {
-    if (!mEngine.Enabled() || mCurrentEpoch < 0) return;
+    if (mCurrentEpoch < 0) return;
     Checkpoint cp;
     cp.ui = ui;
     cp.epoch = mCurrentEpoch;
@@ -304,36 +309,38 @@ void Decoder::applyTransportEvent(CPayloadEngine& engine, const TransportEvent& 
 std::vector<BitSample> Decoder::bitSamplesInWindow(std::uint64_t startUi, std::uint64_t endUi)
 {
     std::vector<BitSample> out;
-    if (endUi < startUi || mCheckpoints.empty() || !mSrc.CanSeek()) return out;
+    if (endUi < startUi || mTransportEvents.empty() || !mSrc.CanSeek()) return out;
     // A window that starts past the capture's last UI holds no bit.
     if (startUi > std::max<std::uint64_t>(mTotalUis, mProgressUis)) return out;
 
-    // Nearest checkpoint with ui <= startUi (checkpoints are recorded ui-ascending).
+    // The replay starts from the latest checkpoint at or before startUi; with none, from an
+    // idle engine at the first transport event.
+    CPayloadEngine engine;
+    std::uint64_t ui = std::min(startUi, mTransportEvents.front().ui);
+    std::size_t nextEv = 0;
     auto it = std::upper_bound(mCheckpoints.begin(), mCheckpoints.end(), startUi,
         [](std::uint64_t v, const Checkpoint& c) { return v < c.ui; });
-    if (it == mCheckpoints.begin()) return out;   // window precedes any configured port
-    const Checkpoint& cp = *(it - 1);
-    if (cp.epoch < 0 || cp.epoch >= static_cast<int>(mConfigEpochs.size())) return out;
-
-    CPayloadEngine engine;
-    engine.RestoreState(mConfigEpochs[cp.epoch], cp.startColumn, cp.ports, &cp.descramblers);
-    if (!engine.Enabled()) return out;
-
-    std::uint64_t ui = cp.ui;
-    // First transport event strictly after the checkpoint's UI (events at/before it are
-    // already baked into the restored state; a checkpoint is taken right after each
-    // event, so there are normally NO events in (cp.ui, startUi) — but the loops apply
-    // any that appear anyway, so correctness never depends on that).
-    std::size_t nextEv = 0;
-    while (nextEv < mTransportEvents.size() && mTransportEvents[nextEv].ui <= cp.ui) ++nextEv;
+    if (it != mCheckpoints.begin()) {
+        const Checkpoint& cp = *(it - 1);
+        engine.RestoreState(mConfigEpochs[cp.epoch], cp.startColumn, cp.ports, &cp.descramblers);
+        ui = cp.ui;
+        // Events at or before the checkpoint's UI are already in the restored state.
+        while (nextEv < mTransportEvents.size() && mTransportEvents[nextEv].ui <= cp.ui) ++nextEv;
+    }
 
     std::vector<AudioSample> scratch;   // discarded (schedule-only fast-forward)
 
-    // Fast-forward the schedule (no wire read) to the window start.
+    // Fast-forward the schedule (no wire read) to the window start; an idle engine moves
+    // straight to the next transport event.
     while (ui < startUi) {
         while (nextEv < mTransportEvents.size() && mTransportEvents[nextEv].ui == ui) {
             applyTransportEvent(engine, mTransportEvents[nextEv], mConfigEpochs);
             ++nextEv;
+        }
+        if (!engine.Enabled()) {
+            ui = nextEv < mTransportEvents.size() ? std::min(startUi, mTransportEvents[nextEv].ui)
+                                                  : startUi;
+            continue;
         }
         engine.TickScheduleOnly();
         ++ui;
@@ -459,47 +466,116 @@ static bool sameEnabledConfig(const SwI3sConfig& a, const SwI3sConfig& b)
     return true;
 }
 
-bool Decoder::maybeConfigureFromSnoop(int columnCount, int sectionIndex, bool preservePhase,
-                                      bool force, bool atCommit)
+bool Decoder::configureSection(int columnCount, int sectionIndex, bool preservePhase,
+                               bool force, bool atCommit)
 {
-    SwI3sConfig snooped;
-    bool buildOk;
-    const auto& imported = mSettings.importedConfigSections;
-    const bool alone = std::find(imported.begin(), imported.end(), sectionIndex) != imported.end();
-    if (mSettings.registerOverrides.empty() && !alone) {
-        buildOk = mRegisters.BuildConfig(snooped);
+    SwI3sConfig candidate;
+    bool buildOk = false;
+    const ConfigSource source = sourceOf(sectionIndex, columnCount);
+    const CRegisterModel& state = registersOf(source);
+    if (source != ConfigSource::RegionCsv && mSettings.registerOverrides.empty()) {
+        buildOk = state.BuildConfig(candidate);
     } else {
-        // Fold section-scoped what-if overrides into a COPY of the live register
-        // model (never the live one — force-committing it would taint later real
+        // Fold section-scoped what-if overrides into a COPY of the section's register
+        // state (never the live one — force-committing it would taint later real
         // commits). CRegisterModel holds only std::maps, so this is cheap
-        // and only happens at (infrequent) reconfigure points. An imported section
+        // and only happens at (infrequent) reconfigure points. A RegionCsv section
         // starts from an empty model instead (see importedConfigSections).
-        CRegisterModel snoop = alone ? CRegisterModel() : mRegisters;
+        CRegisterModel snoop = source == ConfigSource::RegionCsv ? CRegisterModel() : state;
         applyRegisterOverrides(snoop, sectionIndex);
-        buildOk = snoop.BuildConfig(snooped);
+        buildOk = snoop.BuildConfig(candidate);
+    }
+    if (source == ConfigSource::WholeCsv) {
+        // The manager's own ports are held in no bus register, so they run as the CSV states.
+        for (const SwI3sDpConfig& d : mWholeCsv->dps)
+            if (d.deviceNum < 0 && d.Enabled && d.numChannels() > 0) {
+                candidate.dps.push_back(d);
+                buildOk = true;
+            }
+    }
+    if (source != ConfigSource::Wire) {
+        candidate.markFromConfigCsv();
+        // A whole CSV's state carries the capture's writes: a port whose FlowControl register
+        // the capture writes holds its FlowControlDelay and FCP_ScramblerEn.
+        if (source == ConfigSource::WholeCsv)
+            for (SwI3sDpConfig& d : candidate.dps)
+                if (d.deviceNum >= 0 &&
+                    mRegisters.Written(d.deviceNum, swi3s::reg::DpAddr(d.dpNumber, swi3s::reg::kDpFlowMode)))
+                    d.fcpUnknown = false;
+        nameUncheckedPorts(candidate);
+        const bool csvEnablesNone =
+            source == ConfigSource::WholeCsv ? !mWholeCsv->anyAudioEnabled() : !buildOk;
+        if (csvEnablesNone && !std::any_of(mGuesses.begin(), mGuesses.end(), [](const Guess& g) {
+                return g.site == "csv-enables-no-port"; }))
+            mGuesses.push_back({"csv-enables-no-port", 0, "the config CSV enables no data port",
+                                ""});
     }
     // BuildConfig returns false when NO dataport is enabled. Before the engine is up that
     // just means "nothing to configure yet" — bail. But once ports are running, a false
     // result means the LAST enabled port was just disabled: reconfigure to an EMPTY port
     // set (drop it) rather than keeping the stale config.
-    if (!buildOk && !mEngine.Enabled()) return false;
-    snooped.NumColumns = columnCount - 1;
-    snooped.RowRateKHz = mConfig.RowRateKHz;   // preserve capture-derived rate
+    if (source == ConfigSource::Wire && buildOk) nameUnknownFields(candidate);
+    if (!buildOk && !mEngine.Enabled()) { groundPorts(nullptr, candidate); return false; }
+    candidate.NumColumns = columnCount - 1;
+    candidate.RowRateKHz = mConfig.RowRateKHz;   // preserve capture-derived rate
     // The candidate is compared with the scrambler overrides applied, as mConfig holds
     // them. Skip if the effective config is unchanged — a single-ranked write that rewrote
     // a register with the same value, or a commit that changed no data port, must NOT
     // rebuild the ports or record a config epoch (which would desync the windowed
     // re-decode from the full collect).
     SwI3sConfig previous = std::move(mConfig);
-    mConfig = std::move(snooped);
+    mConfig = std::move(candidate);
     applyScramblerOverrides();
     if (!force && mEngine.Enabled() && sameEnabledConfig(previous, mConfig)) {
         mConfig = std::move(previous);
+        groundPorts(nullptr, mConfig);
         return false;
     }
+    // A config CSV's port of more than one row per interval, configured before any Stream
+    // Sync Point: a candidate for `ssp-phase`, which rowBoundary records if a row runs
+    // before one.
+    if (source != ConfigSource::Wire && !mSspSeen && !mSspPhaseSample &&
+        std::any_of(mConfig.dps.begin(), mConfig.dps.end(), [this](const SwI3sDpConfig& d) {
+            return d.Enabled && d.numChannels() > 0 && mConfig.patternRows(d) > 1; }))
+        mSspPhaseCandidate = mLastFedSample;
     if (preservePhase) mEngine.Reconfigure(mConfig);   // DSCR: keep survivors' timing
     else               mEngine.Configure(mConfig, /*keepDrqHistory=*/atCommit);
+    for (const SwI3sDpConfig& d : mConfig.dps)
+        if (d.Enabled && d.numChannels() > 0)
+            mRanEnabled.emplace(std::make_pair(d.deviceNum, d.dpNumber), mLastFedSample);
+    groundPorts(&previous, mConfig);
     return true;
+}
+
+bool Decoder::importedSection(int section) const
+{
+    const auto& imported = mSettings.importedConfigSections;
+    return std::find(imported.begin(), imported.end(), section) != imported.end();
+}
+
+const CRegisterModel& Decoder::registersOf(ConfigSource source) const
+{
+    return source == ConfigSource::WholeCsv ? mWholeCsvRegisters : mRegisters;
+}
+
+const CRegisterModel& Decoder::sectionRegisters() const
+{
+    return registersOf(sourceOf(static_cast<int>(mSegments.size()) - 1, mColumnCount));
+}
+
+ConfigSource Decoder::sourceOf(int section, int columns) const
+{
+    if (importedSection(section)) return ConfigSource::RegionCsv;
+    if (mWholeCsv && columns == mWholeCsv->columnCount()) return ConfigSource::WholeCsv;
+    return ConfigSource::Wire;
+}
+
+void Decoder::nameUncheckedPorts(const SwI3sConfig& cfg)
+{
+    for (const SwI3sDpConfig& d : cfg.dps)
+        if (d.Enabled && d.numChannels() > 0 && d.drqEnabled() && d.fcpUnknown)
+            nameUnknown(d, "a config CSV cannot carry its FlowControlDelay or FCP_ScramblerEn, so "
+                           "its flow-control handshakes are not checked");
 }
 
 void Decoder::recordCommand(const SwI3sCommand& cmd)
@@ -524,7 +600,10 @@ void Decoder::recordCommand(const SwI3sCommand& cmd)
     r.rowDelay = cmd.rowDelay;
     r.groupMask = cmd.groupMask;
     r.hasPingStatus = cmd.hasPingStatus;
-    for (int i = 0; i < swi3s::kMaxPeripherals; ++i) r.pingStatus[i] = cmd.pingStatus[i];
+    for (int i = 0; i < swi3s::kMaxPeripherals; ++i) {
+        r.pingStatus[i] = cmd.pingStatus[i];
+        if (cmd.crcValid && cmd.hasPingStatus && cmd.pingStatus[i] >= 0) mPinged.insert(i);
+    }
     r.hasReadData = cmd.hasReadData;
     r.readData.assign(cmd.readData.begin(), cmd.readData.end());
     r.readDataCrcValid = cmd.readDataCrcValid;
@@ -538,9 +617,9 @@ void Decoder::recordCommand(const SwI3sCommand& cmd)
     // start_sample matches the comma symbol's start_sample. Remember the bits we
     // pop so we can recover the first bit's sample. Falls back to the completion
     // row / last-bit sample if the start bit isn't in the trail (e.g. after resync).
-    long startRow = static_cast<long>(mRowCounter);
+    std::int64_t startRow = static_cast<std::int64_t>(mRowCounter);
     std::uint64_t startSample = cmd.startSample;
-    std::deque<std::pair<std::uint64_t, long>> popped;       // recent bits before the last
+    std::deque<std::pair<std::uint64_t, std::int64_t>> popped;       // recent bits before the last
     while (!mCdsBitRows.empty() && mCdsBitRows.front().first < cmd.startSample) {
         popped.push_back(mCdsBitRows.front());
         if (static_cast<int>(popped.size()) > swi3s::kSymbolBits) popped.pop_front();
@@ -654,11 +733,17 @@ std::vector<GridCell> layoutGrid(const SwI3sConfig& cfg, int columnCount, int ro
             }
             // Multi-emit: push a cell for EVERY port that drives/samples this UI
             // (so a source + sink sharing the slot both appear). Empty UIs emit
-            // nothing, keeping the grid sparse.
+            // nothing, keeping the grid sparse. Wide-bit occupancy follows direction: a
+            // SOURCE drives every UI of a wide bit, a SINK samples only its last UI, so a
+            // sink's DATA or TX_PRESENT bit has a cell on its sample point alone (as the
+            // DRQ below, and as the visualizer places them).
             for (size_t i = 0; i < ports.size(); ++i) {
                 const DpEmit& e = emits[i];
                 if (e.slot == SwI3sSlot::Empty) continue;
                 if (e.slot == SwI3sSlot::Tail && isSync0(c)) continue;   // the Manager's UI
+                if ((e.slot == SwI3sSlot::Data || e.slot == SwI3sSlot::TxPresent) &&
+                    !e.isSource && !e.sampleHere)
+                    continue;
                 GridCell cell;
                 cell.row = r; cell.col = c;
                 cell.slot = (int)e.slot;
@@ -689,10 +774,8 @@ std::vector<GridCell> layoutGrid(const SwI3sConfig& cfg, int columnCount, int ro
                 FcpEmit fe = fcps[i].clock_tick(skipped[i] != 0);
                 if (fe.slot == SwI3sSlot::Empty) continue;
                 if (fe.slot == SwI3sSlot::Tail && isSync0(c)) continue;  // the Manager's UI
-                // Wide-bit occupancy follows direction (as for data bits): a SOURCE DRQ
-                // DRIVES every UI of the wide bit, but a SINK DRQ SAMPLES only the last
-                // UI — so a sink's earlier (non-sample-point) read UIs are sparse and get
-                // no cell (matches the visualizer). Guard/Tail (source-only) always place.
+                // Wide-bit occupancy follows direction, as for data bits: a sink DRQ has a
+                // cell on its sample point alone. Guard/Tail (source-only) always place.
                 if (fe.slot == SwI3sSlot::Drq && !fe.isSource && !fe.drqSamplePoint)
                     continue;
                 GridCell cell;
@@ -880,14 +963,13 @@ registersFromCommands(const std::vector<CommandReplay>& cmds,
     return regs.Snapshot();
 }
 
-std::vector<GridCell> gridFromCsv(const std::string& csvPath, int rows)
+std::vector<GridCell> gridFromCsvText(const std::string& text, int rows)
 {
     SwI3sConfig cfg;
-    std::string err;
-    if (!cfg.LoadCsv(csvPath, err)) return {};
+    cfg.LoadCsvText(text);
     // Mirror the decode path's frame geometry so an AUTHORED CSV places like a decoded
     // capture: a PHY3 (DLV) config frames S1 at column 0 and the CDS after S1's tail and
-    // handover (SwI3sConfig::CdsHorizontalStart, from LoadCsv), and closes each row with
+    // handover (SwI3sConfig::CdsHorizontalStart, from LoadCsvText), and closes each row with
     // the Manager's S0Width-UI Sync0; FBCSE keeps the CDS at column 0.
     const bool dlv = cfg.PHY3Enabled;
     const int cdsColumn = dlv ? swi3s::kDlvCdsColumn : swi3s::kCdsColumn;
@@ -989,12 +1071,34 @@ std::vector<std::tuple<int, std::uint32_t, int>> registersFromConfig(const SwI3s
     return out;
 }
 
-std::vector<std::tuple<int, std::uint32_t, int>> registersFromCsv(const std::string& csvPath)
+std::vector<std::tuple<int, std::uint32_t, int>> registersFromCsvText(const std::string& text)
 {
     SwI3sConfig cfg;
-    std::string err;
-    if (!cfg.LoadCsv(csvPath, err)) return {};
+    cfg.LoadCsvText(text);
     return registersFromConfig(cfg);
+}
+
+CRegisterModel modelFromConfig(const SwI3sConfig& cfg)
+{
+    std::vector<CommandReplay> cmds;
+    std::uint16_t devices = 0;
+    for (const auto& [dev, addr, value] : registersFromConfig(cfg)) {
+        CommandReplay w;
+        w.isWrite = true;
+        w.deviceMask = static_cast<std::uint16_t>(1u << dev);
+        w.address = addr;
+        w.data = {static_cast<std::uint8_t>(value & 0xFF)};
+        devices |= w.deviceMask;
+        cmds.push_back(std::move(w));
+    }
+    if (!cmds.empty()) {
+        CommandReplay c;
+        c.isCommit = c.commitConfirmed = true;
+        c.groupMask = 0xFF;
+        c.deviceMask = devices;
+        cmds.push_back(c);
+    }
+    return modelFromCommands(cmds);
 }
 
 std::vector<std::tuple<int, std::uint32_t, int>> Decoder::configRegisters() const
@@ -1031,14 +1135,8 @@ bool Decoder::pollHalt()
     return true;
 }
 
-void Decoder::run()
+void Decoder::run(const std::optional<std::string>& configText)
 {
-    // One run per Decoder: the source is consumed and the results (commands, audio,
-    // config epochs) belong to that run. A second call throws std::logic_error.
-    if (mHasRun)
-        throw std::logic_error("Decoder.run() runs once per Decoder; build a new Decoder "
-                               "over a fresh source to decode again");
-    mHasRun = true;
     // Decode progress (see Decoder.h progressUis()/totalUis()): reset the counter and
     // fix the total for THIS run before any feed() call. TotalUiCount() is 0 for a
     // source that can't report one up front (pure streaming) — progress() then reports
@@ -1053,11 +1151,25 @@ void Decoder::run()
     if (pollHalt()) return;
 
     mConfig = SwI3sConfig();
-    mHaveCsv = false;
-    if (!mSettings.configCsvPath.empty()) {
-        std::string err;
-        mHaveCsv = mConfig.LoadCsv(mSettings.configCsvPath, err);
+    mWholeCsv.reset();
+    if (configText) {
+        mWholeCsv.emplace().LoadCsvText(*configText);
+        mConfig.RowRateKHz = mWholeCsv->RowRateKHz;
     }
+    mGuesses.clear();
+    mLeadWithoutEvidence.reset();
+    mFramingUnconfirmed.reset();
+    mUnevidencedFramings.clear();
+    mCommandDecoded = false;
+    mPingWatch.reset();
+    mUnknownFields.clear();
+    mRanEnabled.clear();
+    mUnheldColumnsCommits.clear();
+    mPinged.clear();
+    mSspSeen = false;
+    mSspPhaseSample.reset();
+    mSspPhaseCandidate.reset();
+    mLastFedSample = 0;
     mDecodeAudio = mSettings.decodeAudio;
     mEngine.SetCollectBits(mSettings.collectBitSamples);   // persists across reconfigures
     mEngine.SetBitSampleStart(mSettings.bitSampleStart);   // windowed collection
@@ -1068,11 +1180,6 @@ void Decoder::run()
     mTransportEvents.clear();
     mCheckpoints.clear();
     mCurrentEpoch = -1;
-    if (mDecodeAudio && mHaveCsv && mConfig.anyAudioEnabled()) {
-        // Prepare the config now; the engine itself is Configure()d below once the
-        // Column-0 phase is known, so the payload ports start on the right column.
-        applyScramblerOverrides();
-    }
 
     // Align to Column 0: advance to the first rising clock edge (that UI is the
     // alignment edge; the next UI read is Column 0 of Row 0).
@@ -1101,12 +1208,19 @@ void Decoder::run()
     // The recovered-clock source subdivides each row by the column count, so a pinned
     // width reaches it before the leading window is read, or the DLL frames that window
     // at the seed count while the decoder counts it at the pinned one.
-    if (mSettings.dlv && forcedSec0) mSrc.SetColumns(forcedSec0);
+    // The recovered clock owns the geometry: a pin or forced count reaches it before its
+    // first row (its row period held), with the CDS column it scores a row phase at.
+    if (mSettings.dlv) {
+        const int pushed = forcedSec0 ? forcedSec0 : forcedColumnCount();
+        if (pushed) mSrc.SetColumns(pushed);
+        const int seed = mSrc.Columns() ? mSrc.Columns() : swi3s::kColdStartColumnCount;
+        mSrc.SetCdsColumn(dlvResetCdsColumn(mSettings.cdsHorizontalStart, seed));
+    }
 
     const int kWindow = mSettings.dlv ? kDlvDetectWindow : kDetectWindow;
     std::vector<bool> levels;
     std::vector<std::uint64_t> samples;
-    const Crossing crossing = readWindow(kWindow, levels, samples);
+    Crossing crossing = readWindow(kWindow, levels, samples);
     if (mHalted) return;
     // An empty window that stopped at a restart point is a decode that begins at that
     // bring-up: set up as usual, then take it (below), as resync() does.
@@ -1118,10 +1232,8 @@ void Decoder::run()
     if (mSettings.dlv) {
         // DLV: the DlvSampleSource recovers the clock and aligns Column 0 to Sync1, so
         // trust its phase (no blind column detection — that reads FBCSE edge cadence).
-        // forcedColumnCount seeds the Safe-Lock count; snoop drives the rest.
-        const int forced = forcedColumnCount();
-        mColumnCount = forcedSec0 ? forcedSec0
-                     : forced ? forced : swi3s::kColdStartColumnCount;
+        // The count is the source's: its seed, or the pin or forced count pushed to it.
+        mColumnCount = mSrc.Columns() ? mSrc.Columns() : swi3s::kColdStartColumnCount;
         phaseOffset = 0;
     } else if (forcedSec0 != 0) {
         mColumnCount = forcedSec0;
@@ -1131,17 +1243,33 @@ void Decoder::run()
         // Count is known, but Column 0's phase still must be found (>2 columns
         // put several columns on rising edges) or the CDS decode misaligns.
         phaseOffset = CColumnDetector::BestOffset(levels, mColumnCount, 1, &phaseFound);
-    } else if (mHaveCsv) {
-        mColumnCount = mConfig.columnCount();
-        phaseOffset = CColumnDetector::BestOffset(levels, mColumnCount, 1, &phaseFound);
     } else {
-        int c = CColumnDetector::Detect(levels, &phaseOffset);
-        mColumnCount = (c != 0) ? c : swi3s::kColdStartColumnCount;
+        // The capture's own frames, as without a config CSV. A whole CSV's NumColumns frames
+        // a window holding no CRC-valid command at any count; a window framed at another
+        // count records the disagreement (see ConfigSource).
+        const int c = CColumnDetector::Detect(levels, &phaseOffset);
+        // A count no CRC-valid command evidences (the cold-start count, or a whole CSV's) is
+        // not held: the first resync after it runs the blind detector.
+        if (c == 0 && !samples.empty()) mResyncHeld = true;
+        if (c == 0 && mWholeCsv) {
+            mColumnCount = mWholeCsv->columnCount();
+            phaseOffset = CColumnDetector::BestOffset(levels, mColumnCount, 1, &phaseFound);
+        } else {
+            mColumnCount = (c != 0) ? c : swi3s::kColdStartColumnCount;
+            if (c == 0 && !samples.empty())
+                mLeadWithoutEvidence = std::make_pair(samples.front(), mColumnCount);
+        }
+        if (mDecodeAudio && c != 0 && mWholeCsv && c != mWholeCsv->columnCount())
+            mGuesses.push_back({"csv-geometry", samples.front(),
+                                "the config CSV places its ports in " +
+                                    std::to_string(mWholeCsv->columnCount()) + "-column rows",
+                                std::to_string(c)});
     }
 
     // A window with no UIs (a restart point on the first UI) frames nothing, so it records
     // no guess.
-    if (!phaseFound && !samples.empty()) mGuessedFramingSamples.push_back(samples.front());
+    if (!phaseFound && !samples.empty())
+        guessPhase("leading-detect", samples.front(), mColumnCount);
     if (mConfig.RowRateKHz <= 0.0) updateRowRateFromCapture(mColumnCount);
 
     // Seed the audio-output vector's capacity (mAudio is appended to per decoded sample in
@@ -1169,29 +1297,23 @@ void Decoder::run()
         }
         mParser.SetHubDepths(depths);
     }
-    mRegisters.Reset();
+    // The binding refuses a run whose start state is unset.
+    resetRegisters(mSettings.startsAtColdStart.value_or(false));
     mCdsColumn = mSettings.dlv ? dlvResetCdsColumn(mSettings.cdsHorizontalStart, mColumnCount)
                                : swi3s::kCdsColumn;
     // The engine is first configured here, at the window's Column-0 phase (mColumn), from
-    // the config CSV or from section 0's register overrides: a truncated/mid-stream capture
+    // section 0's configuration source: a truncated/mid-stream capture
     // starts partway into a row (phaseOffset != 0), and the payload is sampled as an
     // absolute level, so the ports share the CDS's Column-0 phase. Every later
-    // configuration happens at a row boundary, where Column 0 is the next UI.
-    if (mDecodeAudio && mHaveCsv && mConfig.anyAudioEnabled()) {
+    // configuration happens at a row boundary, where Column 0 is the next UI. Every later
+    // section is opened by a reconfigure; section 0 has none unless the wire commits a
+    // config inside it, so this is the path by which a config imposed on a capture that
+    // starts after its setup commit reaches the payload engine. The register model was just
+    // reset, so a Wire section with no override of its own configures nothing here.
+    if (mDecodeAudio) {
         mEngine.SetStartColumn(mColumn);
-        mEngine.Configure(mConfig);
-        recordReconfig(segStartUi, mColumn);   // first config epoch (windowed decode)
-    } else if (mDecodeAudio &&
-               std::any_of(mSettings.registerOverrides.begin(), mSettings.registerOverrides.end(),
-                           [](const auto& ov) { return std::get<0>(ov) == 0; })) {
-        // Overrides for section 0 take effect from the start. Every later section is
-        // opened by a reconfigure, which folds its overrides in (maybeConfigureFromSnoop);
-        // section 0 has none unless the wire commits a config inside it, so this is the
-        // path by which a region config imposed on a capture that starts after its setup
-        // commit (a config CSV imported into the first region) reaches the payload engine.
-        mEngine.SetStartColumn(mColumn);
-        if (maybeConfigureFromSnoop(mColumnCount, 0))
-            recordReconfig(segStartUi, mColumn);
+        if (configureSection(mColumnCount, 0))
+            recordReconfig(segStartUi, mColumn);   // first config epoch (windowed decode)
     }
     mRowCounter = 0;
     // Manual SSP: SSPs recur every SSP Interval, so the chosen bus row phases every port
@@ -1208,7 +1330,7 @@ void Decoder::run()
         const long long period =
             mConfig.patternPeriod(row < LLONG_MAX ? row + 1 : LLONG_MAX);
         // sspRow >= 0, so the reduced row is at most sspRow and fits its type.
-        mSspSyncRow = static_cast<long>(row % period);
+        mSspSyncRow = static_cast<std::int64_t>(row % period);
         // A reduced row of 0 is the decode-start row, which AnchorBeforeSsp has phased;
         // the feed() re-anchor fires only on a row wrap (mRowCounter >= 1), so consume it.
         if (mSspSyncRow == 0) mSspSyncRow = -1;
@@ -1224,8 +1346,7 @@ void Decoder::run()
     // framing goes stale for a long run, resync() re-hunts the comma on a fresh window
     // (at the current column count, then with the blind detector), then continues.
     // `srcUi` (the absolute source UI of each fed UI) anchors segment row numbering.
-    for (std::size_t i = 0; i < levels.size(); ++i)
-        feed(levels[i] ? BIT_HIGH : BIT_LOW, samples[i], segStartUi + i);
+    crossing = feedWindow(levels, samples, segStartUi, crossing);
     takeRestarts(crossing);           // the leading window ended at a later bring-up
     // Stream the remainder. Dispatch once to a source-typed drainer: for the concrete
     // TransitionSampleSource (the only source real captures use) this de-virtualizes
@@ -1239,6 +1360,110 @@ void Decoder::run()
     else
         streamRemainder(mSrc);
     refreshTotalUis(mSrc);
+    if (!mHalted) { confirmPingLapse(); confirmUnevidencedFraming(); }
+    // The notes over the whole decode (see ConfigSource): a whole CSV whose NumColumns frames
+    // no section, and a capture with bus traffic (a CRC-valid command) that configures no
+    // data port with no config CSV to supply one. A CSV that enables no port is named where
+    // it is applied (configureSection).
+    if (mDecodeAudio && mSspPhaseSample && mSettings.sspRow < 0)
+        mGuesses.push_back({"ssp-phase", *mSspPhaseSample,
+                            "the capture holds no Stream Sync Point before them", ""});
+    // A recovered clock's row phase taken without a command to confirm it.
+    for (const auto& [sample, basis] : mSrc.LockGuesses())
+        mGuesses.push_back({"dlv-lock", sample, basis, ""});
+    // A leading window that framed no CRC-valid command at any count is a guess only in a bus
+    // capture: one with a CRC-valid command somewhere.
+    const bool anyCommand = std::any_of(mCommands.begin(), mCommands.end(),
+                                        [](const CommandRec& c) { return c.crcValid; });
+    if (anyCommand && mLeadWithoutEvidence)
+        mGuesses.push_back({"leading-detect", mLeadWithoutEvidence->first,
+                            "no CRC-valid command at any count",
+                            std::to_string(mLeadWithoutEvidence->second)});
+    // So is a framing kept with no CRC-valid command decoding after it.
+    if (anyCommand)
+        for (const auto& [sample, columns] : mUnevidencedFramings)
+            guessPhase("resync", sample, columns);
+    const auto framedAt = [this](int columns) {
+        return std::any_of(mSegments.begin(), mSegments.end(),
+                           [columns](const SegmentRec& g) { return g.columnCount == columns; });
+    };
+    if (mDecodeAudio && mWholeCsv && !framedAt(mWholeCsv->columnCount()))
+        mGuesses.push_back({"csv-columns", 0, "the capture frames no row at the config CSV's "
+                            "NumColumns", std::to_string(mWholeCsv->columnCount())});
+    if (mDecodeAudio && !mWholeCsv &&
+        std::all_of(mSegments.begin(), mSegments.end(), [](const SegmentRec& g) {
+            return g.configSource == ConfigSource::Wire; }) &&
+        !mEngine.ConfiguredPort() && anyCommand)
+        mGuesses.push_back({"no-configuration", 0, "the capture configures no data port", ""});
+    std::set<std::pair<int, int>> carried;
+    if (mDecodeAudio)
+        for (const AudioRec& a : mAudio) carried.insert({a.deviceNum, a.dp});
+    if (mDecodeAudio && !mUnknownFields.empty()) {
+        for (const auto& [key, fields] : mUnknownFields) {
+            if (!carried.count(key)) continue;
+            std::string names, values;
+            std::size_t i = 0;
+            for (const auto& [field, value] : fields) {
+                names += (i == 0 ? "" : i + 1 == fields.size() ? " and " : ", ") + field;
+                values += (i == 0 ? "" : ", ") + field + " " + std::to_string(value);
+                ++i;
+            }
+            SwI3sDpConfig port;
+            port.deviceNum = key.first;
+            port.dpNumber = key.second;
+            nameUnknown(port, "the capture does not hold its " + names + ", so the registers it "
+                              "does not write are read at their reset (" + values + "); import "
+                              "the Visualizer config CSV if the port differs",
+                        {fields.begin(), fields.end()});
+        }
+    }
+    if (mDecodeAudio)
+        for (const auto& [key, from] : mRanEnabled) {
+            if (carried.count(key)) continue;
+            // The latest PHY3 commit of an unheld column count at or before the port's run.
+            auto unheld = mUnheldColumnsCommits.upper_bound(from);
+            const std::string cause =
+                unheld == mUnheldColumnsCommits.begin()
+                    ? "the capture may not hold the configuration it runs with (import the "
+                      "Visualizer config CSV)"
+                    : "the PHY3 column count from the commit at sample " +
+                          std::to_string(*std::prev(unheld)) + " is unknown, as the capture "
+                          "does not hold the NumColumns_Next it commits";
+            mGuesses.push_back({"no-audio", from, "no sample of it is decoded: " + cause,
+                                (key.first < 0 ? std::string("Manager")
+                                               : "device " + std::to_string(key.first)) +
+                                    " DP" + std::to_string(key.second)});
+        }
+    // A PHY3 port whose samples' rows average fewer than kSampledUiSamples samples per UI.
+    if (const auto* ds = dynamic_cast<const DlvSampleSource*>(&mSrc); ds && mDecodeAudio) {
+        struct Rate { std::uint64_t first = 0; double sum = 0.0; std::size_t n = 0; };
+        std::map<std::pair<int, int>, Rate> rates;
+        for (const AudioRec& a : mAudio) {
+            const double ui = ds->UiSamplesAt(a.startSample);
+            if (!(ui > 0.0)) continue;
+            Rate& r = rates[{a.deviceNum, a.dp}];
+            if (r.n == 0 || a.startSample < r.first) r.first = a.startSample;
+            r.sum += ui;
+            ++r.n;
+        }
+        for (const auto& [key, r] : rates) {
+            const double mean = r.sum / static_cast<double>(r.n);
+            if (!(mean < DlvSampleSource::kSampledUiSamples)) continue;
+            char at[32];
+            std::snprintf(at, sizeof at, "%.2f", std::floor(mean * 100.0) / 100.0);
+            mGuesses.push_back({"low-rate", r.first, at,
+                                (key.first < 0 ? std::string("Manager")
+                                               : "device " + std::to_string(key.first)) +
+                                    " DP" + std::to_string(key.second)});
+        }
+    }
+    nameUnheldEnables();
+    if (mDecodeAudio)
+        for (const auto& [key, st] : mEngine.settling())
+            mGuesses.push_back({"settling", st.firstSample, std::to_string(st.samples),
+                                "device " + std::to_string(std::get<0>(key)) + " DP" +
+                                    std::to_string(std::get<1>(key)) + " channel " +
+                                    std::to_string(std::get<2>(key))});
 }
 
 // Re-read the source's total UI count (see totalUis()). Never below the UIs already
@@ -1274,6 +1499,21 @@ void Decoder::streamRemainder(Src& src)
             continue;
         }
         feed(dataHigh ? BIT_HIGH : BIT_LOW, sn, src.UiIndex() - 1);
+        if (mRedetectPending) {
+            // The commit's SSP waits for the window after it: the UI just fed, then the next
+            // kDetectWindow UIs, scored (redetect) and then fed.
+            const std::uint64_t next = src.UiIndex();
+            std::vector<bool> levels{dataHigh};
+            std::vector<std::uint64_t> samples{sn};
+            std::vector<bool> ahead;
+            std::vector<std::uint64_t> aheadSamples;
+            Crossing crossing = readWindow(kDetectWindow, ahead, aheadSamples);
+            levels.insert(levels.end(), ahead.begin(), ahead.end());
+            samples.insert(samples.end(), aheadSamples.begin(), aheadSamples.end());
+            redetect(levels, 0, samples.size() > 1 ? samples[1] : sn);
+            crossing = feedWindow(ahead, aheadSamples, next, crossing);
+            takeRestarts(crossing);
+        }
         if (mNeedResync)
             resync();
         if ((mProgressUis & 0xFFFF) == 0) refreshTotalUis(src);
@@ -1289,10 +1529,15 @@ void Decoder::streamRemainder(Src& src)
 // The column count is held first: the first resync re-hunts the comma at the current
 // count only, its Column-0 phase searched there (BestOffset). The blind detector runs only
 // at a resync that follows a hold with no CRC-valid command in between (mResyncHeld, which
-// a CRC-valid command or a restart clears); a different count it detects is adopted and
-// recorded in guessedWidthChanges(). When no CRC-valid command in the window places
-// Column 0 at the count kept, the current phase is kept. A pin on the section a resync
-// would open outranks both, and that section is opened.
+// a CRC-valid command or a restart clears), or one that follows a leading window that
+// framed no CRC-valid command at any count, whose count (the cold-start count, or a whole
+// CSV's) nothing evidences; a different count it detects is adopted and recorded as a
+// `resync` guess. When no CRC-valid command in the window places
+// Column 0 at the count kept, the current phase is kept, and is a `resync` guess unless a
+// CRC-valid command decodes before the watchdog fires again (mFramingUnconfirmed); a resync
+// that moves Column 0 to another count or phase records the stretch before it the same way,
+// except inside the stretch a `leading-detect` guess records. A pin on
+// the section a resync would open outranks both, and that section is opened.
 //
 // At an unchanged count the payload engine keeps its configuration and SSP-anchored
 // interval counter and ticks every UI the re-hunt consumes, so it stays in step with the
@@ -1328,6 +1573,7 @@ void Decoder::resync()
     int c = 0;
     bool keepPhase = false;   // no CRC-valid command placed Column 0: carry on in phase
     bool detected = false;    // the blind detector chose the count
+    bool pinGuessed = false;  // the pinned section's phase is itself a `resync` guess
     const int pin = forcedColumnsForSection(static_cast<int>(mSegments.size()));
     if (pin) {
         // The pinned count's own Column-0 phase is searched, as run() searches a known
@@ -1335,7 +1581,8 @@ void Decoder::resync()
         c = pin;
         bool found = true;
         phaseOffset = CColumnDetector::BestOffset(levels, c, 1, &found);
-        if (!found) mGuessedFramingSamples.push_back(samples.front());
+        pinGuessed = !found;
+        if (pinGuessed) guessPhase("resync", samples.front(), c);
     } else if (!mResyncHeld) {
         c = mColumnCount;
         bool found = true;
@@ -1359,18 +1606,27 @@ void Decoder::resync()
         updateRowRateFromCapture(mColumnCount);
         const int seed = (mColumnCount - phaseOffset % mColumnCount) % mColumnCount;
         mEngine.SetStartColumn(seed);
-        if (maybeConfigureFromSnoop(mColumnCount, static_cast<int>(mSegments.size()))) {
+        if (configureSection(mColumnCount, static_cast<int>(mSegments.size()))) {
             recordReconfig(segStartUi, seed);
             snapshotCheckpoint(segStartUi);
         }
         if (detected) {
             const std::size_t at = static_cast<std::size_t>(phaseOffset % mColumnCount);
-            mGuessedWidthChanges.push_back(
-                {at < samples.size() ? samples[at] : samples.front(), oldCount, c});
+            mGuesses.push_back({"resync", at < samples.size() ? samples[at] : samples.front(),
+                                "no commit sets the column count (it was " +
+                                    std::to_string(oldCount) + ")",
+                                std::to_string(c), {{"before", oldCount}}});
         }
     }
     const int startColumn =
         keepPhase ? inPhase : (mColumnCount - phaseOffset % mColumnCount) % mColumnCount;
+    // A framing kept is unconfirmed from the window on; one moved to another count or phase
+    // was wrong over the stretch before, which is confirmed as kept; one re-placed as it was
+    // is confirmed by the command placing it. A pinned section whose phase no command places
+    // records its own guess there, which covers the stretch before.
+    if (keepPhase) mFramingUnconfirmed = std::make_pair(samples.front(), c);
+    else if (!pinGuessed && (reconfigure || startColumn != inPhase)) confirmUnevidencedFraming();
+    else mFramingUnconfirmed.reset();
 
     if (!pin && !reconfigure && startColumn == inPhase) {
         // The framing carries on: every UI read is fed in order, and no segment opens. A
@@ -1389,8 +1645,7 @@ void Decoder::resync()
         resetFraming(startColumn);
     }
 
-    for (std::size_t i = 0; i < levels.size(); ++i)
-        feed(levels[i] ? BIT_HIGH : BIT_LOW, samples[i], segStartUi + i);
+    crossing = feedWindow(levels, samples, segStartUi, crossing);
     takeRestarts(crossing);
 }
 
@@ -1598,8 +1853,8 @@ Decoder::Crossing Decoder::resumeAt(bool rising)
     // The column the window's first UI takes if the bus carried on in phase, and the one
     // the wire says. A short window cannot tell them apart: it decodes on. The column
     // count is detected afresh, as at the start of a capture that begins mid-stream; a pin
-    // on the section a re-frame would open outranks it and a config CSV, which otherwise
-    // keeps its count. A window it cannot read keeps the current count, and a window with
+    // on the section a re-frame would open outranks it. A window it cannot read keeps the
+    // current count, and a window with
     // no CRC-valid command at the current count keeps the current phase.
     int cols = mColumnCount;
     const int inPhase =
@@ -1609,8 +1864,7 @@ Decoder::Crossing Decoder::resumeAt(bool rising)
         int phaseOffset = 0;
         const int pin = forcedColumnsForSection(static_cast<int>(mSegments.size()));
         const int c = pin ? pin : CColumnDetector::Detect(levels, &phaseOffset);
-        if (c >= swi3s::kMinColumnCount && c <= swi3s::kMaxColumnCount && (pin || !mHaveCsv))
-            cols = c;
+        if (c >= swi3s::kMinColumnCount && c <= swi3s::kMaxColumnCount) cols = c;
         // Detect's phase belongs to the count it detected; any other count (a pin, or the
         // current one) has its own Column-0 phase searched.
         bool found = true;
@@ -1618,12 +1872,15 @@ Decoder::Crossing Decoder::resumeAt(bool rising)
             phaseOffset = CColumnDetector::BestOffset(levels, cols, 1, &found);
         if (found || cols != mColumnCount)
             startColumn = (cols - phaseOffset % cols) % cols;
-        if (!found && cols != mColumnCount) mGuessedFramingSamples.push_back(samples.front());
+        if (!found && cols != mColumnCount) guessPhase("resume", samples.front(), cols);
     }
     if (cols == mColumnCount && startColumn == inPhase) {
         for (std::size_t i = 0; i < lead.size(); ++i)
             feed(lead[i] ? BIT_HIGH : BIT_LOW, leadSamples[i], leadUi + i);
     } else {
+        // A framing unconfirmed up to the pause is confirmed as kept, as at a resync that
+        // moves Column 0.
+        confirmUnevidencedFraming();
         measureUiRate(samples);
         const int section = static_cast<int>(mSegments.size());   // the segment this opens
         if (cols != mColumnCount) {
@@ -1632,23 +1889,14 @@ Decoder::Crossing Decoder::resumeAt(bool rising)
         }
         if (mDecodeAudio) {
             mEngine.SetStartColumn(startColumn);
-            bool configured = false;
-            if (mHaveCsv) {
-                configured = mConfig.anyAudioEnabled();
-                if (configured) mEngine.Configure(mConfig);
-            } else {
-                configured = maybeConfigureFromSnoop(cols, section, false, /*force=*/true);
-            }
-            if (configured) {
+            if (configureSection(cols, section, false, /*force=*/true)) {
                 recordReconfig(segStartUi, startColumn);
                 snapshotCheckpoint(segStartUi);
             }
         }
         resetFraming(startColumn);
     }
-    for (std::size_t i = 0; i < levels.size(); ++i)
-        feed(levels[i] ? BIT_HIGH : BIT_LOW, samples[i], segStartUi + i);
-    return crossing;
+    return feedWindow(levels, samples, segStartUi, crossing);
 }
 
 // A later link bring-up: the bus restarts, so the decode does what run() does at the start
@@ -1657,13 +1905,19 @@ Decoder::Crossing Decoder::resumeAt(bool rising)
 // again at the bring-up's first Row Sync, which opens Column 0), and a new segment begins.
 // A Cold Start resets the bus, so the register model goes back to its reset values and the
 // payload engine is reconfigured from them, which stops every port the old configuration
-// ran; a Warm Start keeps the registers, and its ports resume on the new phase. A config
-// CSV keeps its ports across both, and on FBCSE its column count. Bus rows stay
-// continuous, as across a resync.
+// ran; a Warm Start keeps the registers, and its ports resume on the new phase. The
+// section the restart opens takes its ports from its configuration source (ConfigSource).
+// Bus rows stay continuous, as across a resync.
 Decoder::Crossing Decoder::restartAt(const Restart& r, bool rising)
 {
+    // The bring-up frames afresh: a framing unconfirmed up to it is confirmed as kept, and so
+    // is a lapse of the Ping interval before it.
+    confirmUnevidencedFraming();
+    confirmPingLapse();
+    // The SSCR that entered Sleeping takes effect at the stop, in the restart's first row.
+    if (!r.cold && mPendingSspCommit) applyCommit(static_cast<std::int64_t>(mRowCounter) + (mColumn != 0));
     if (r.cold) {
-        mRegisters.Reset();
+        resetRegisters(true);
         if (!mSettings.dlv) mCdsColumn = swi3s::kCdsColumn;   // DLV: once the count is settled
         mParser.SetShortProtocolSpacer(mRegisters.ShortProtocolSpacer());
         mSegmentColdStart = true;
@@ -1671,11 +1925,20 @@ Decoder::Crossing Decoder::restartAt(const Restart& r, bool rising)
     mSegmentRestart = true;
     mRateWinUiCount = 0;              // the clock rate is measured afresh from here
     const int section = static_cast<int>(mSegments.size());   // the segment this opens
+    const Columns columns = restartColumns(r, section);
+    if (columns.guessed)
+        mGuesses.push_back({"warm-start", r.sample, "the capture holds no committed NumColumns",
+                            std::to_string(columns.count)});
+    // A Cold Start sets the bus count whether or not its window holds a UI, so a restart that
+    // follows within it frames from that count.
+    if (r.cold && !mSettings.dlv) mColumnCount = columns.count;
     // A recovered clock locks again at the bring-up's first Row Sync, framing its geometry
     // from there, so the count is settled first; the next UI is that row's alignment edge.
     if (mSettings.dlv) {
-        mColumnCount = restartColumns(r, section);
+        mColumnCount = columns.count;
         if (r.cold) mCdsColumn = dlvResetCdsColumn(mSettings.cdsHorizontalStart, mColumnCount);
+        else mCdsColumn = committedCdsColumn(mColumnCount);
+        mSrc.SetCdsColumn(mCdsColumn);
         mSrc.Reacquire(r.sample, mColumnCount);
         rising = false;
     }
@@ -1696,11 +1959,11 @@ Decoder::Crossing Decoder::restartAt(const Restart& r, bool rising)
     measureUiRate(samples);
 
     // DLV's Column 0 is the row the source locked on, as in run().
-    if (!mSettings.dlv) mColumnCount = restartColumns(r, section);
+    if (!mSettings.dlv) mColumnCount = columns.count;
     bool phaseFound = true;
     const int phaseOffset =
         mSettings.dlv ? 0 : CColumnDetector::BestOffset(levels, mColumnCount, 1, &phaseFound);
-    if (!phaseFound) mGuessedFramingSamples.push_back(samples.front());
+    if (!phaseFound) guessPhase("restart", samples.front(), mColumnCount);
     const int startColumn = (mColumnCount - phaseOffset % mColumnCount) % mColumnCount;
     updateRowRateFromCapture(mColumnCount);
     // A row the stop cut short keeps its number and the restart's first whole row opens
@@ -1713,34 +1976,199 @@ Decoder::Crossing Decoder::restartAt(const Restart& r, bool rising)
     // Configure, even of a config that did not change (a Warm Start's).
     if (mDecodeAudio) {
         mEngine.SetStartColumn(startColumn);
-        bool configured = false;
-        if (mHaveCsv) {
-            configured = mConfig.anyAudioEnabled();
-            if (configured) mEngine.Configure(mConfig);
-        } else {
-            configured = maybeConfigureFromSnoop(mColumnCount, section, false, /*force=*/true);
-        }
-        if (configured) {
+        if (configureSection(mColumnCount, section, false, /*force=*/true)) {
             recordReconfig(segStartUi, startColumn);
             snapshotCheckpoint(segStartUi);
         }
     }
 
     resetFraming(startColumn);
-    for (std::size_t i = 0; i < levels.size(); ++i)
-        feed(levels[i] ? BIT_HIGH : BIT_LOW, samples[i], segStartUi + i);
-    return crossing;
+    // The Ping interval is watched from the bring-up's first row: commands that fail to decode
+    // over it record the bring-up's framing, which a phase no command places records already.
+    if (mCommandDecoded && phaseFound)
+        mPingWatch = PingWatch{static_cast<std::int64_t>(mRowCounter),
+                               std::make_pair(samples.front(), mColumnCount), {}};
+    return feedWindow(levels, samples, segStartUi, crossing);
 }
 
-int Decoder::restartColumns(const Restart& r, int section) const
+Decoder::Columns Decoder::restartColumns(const Restart& r, int section) const
+{
+    if (!r.cold)
+        return committedColumns(section);
+    const bool selected = r.columns >= swi3s::kMinColumnCount && r.columns <= swi3s::kMaxColumnCount;
+    return pinnedColumns(section, {selected ? r.columns : swi3s::kColdStartColumnCount, false});
+}
+
+Decoder::Columns Decoder::committedColumns(int section) const
+{
+    const int committed = mRegisters.ColumnCount();
+    if (committed >= swi3s::kMinColumnCount && committed <= swi3s::kMaxColumnCount)
+        return pinnedColumns(section, {committed, false});
+    return pinnedColumns(section, {mColumnCount, true});
+}
+
+Decoder::Columns Decoder::pinnedColumns(int section, Columns wire) const
 {
     if (int pin = forcedColumnsForSection(section))
-        return pin;
-    if (mHaveCsv && !mSettings.dlv)
-        return mConfig.columnCount();
-    if (r.columns >= swi3s::kMinColumnCount && r.columns <= swi3s::kMaxColumnCount)
-        return r.columns;
-    return r.cold ? swi3s::kColdStartColumnCount : mColumnCount;
+        return {pin, false};
+    return wire;
+}
+
+int Decoder::committedCdsColumn(int columns) const
+{
+    SwI3sConfig at;
+    at.CdsHorizontalStart = mRegisters.CdsHorizontalStart();
+    return at.cdsColumn(columns, mCdsColumn);
+}
+
+void Decoder::applyCommit(std::int64_t row)
+{
+    if (mPendingSspCmdIndex >= 0 && mPendingSspCmdIndex < static_cast<std::int64_t>(mCommands.size()))
+        mCommands[mPendingSspCmdIndex].effectiveRow = row;
+    // Under a whole CSV a Commit Group 0 commit takes the CSV's NumColumns_Next for a device
+    // whose write the capture does not hold, as the CSV is the state the capture starts from.
+    if (mWholeCsv && (mPendingSspGroup & 0x1) != 0)
+        for (int dev = 0; dev < swi3s::kMaxPeripherals; ++dev) {
+            if (!(mPendingSspDevices & (1u << dev))) continue;
+            if (mRegisters.KnownNext(dev, swi3s::reg::kNumColumns_Next)) continue;
+            if (auto csv = mWholeCsvRegisters.HeldNext(dev, swi3s::reg::kNumColumns_Next))
+                mRegisters.Infer(dev, swi3s::reg::kNumColumns_Next, *csv);
+        }
+    mRegisters.Commit(mPendingSspGroup, mPendingSspDevices);
+    mWholeCsvRegisters.Commit(mPendingSspGroup, mPendingSspDevices);
+    mParser.SetShortProtocolSpacer(mRegisters.ShortProtocolSpacer());
+}
+
+void Decoder::guessPhase(const char* site, std::uint64_t sample, int columns)
+{
+    mGuesses.push_back({site, sample, "no CRC-valid command places Column 0",
+                        std::to_string(columns)});
+}
+
+void Decoder::confirmUnevidencedFraming()
+{
+    // A stretch with no CRC-valid command before it, in a decode whose leading window framed
+    // none at any count, lies in the stretch `leading-detect` records: it is dropped.
+    if (mFramingUnconfirmed && (mCommandDecoded || !mLeadWithoutEvidence))
+        mUnevidencedFramings.push_back(*mFramingUnconfirmed);
+    mFramingUnconfirmed.reset();
+}
+
+void Decoder::confirmPingLapse()
+{
+    if (mPingWatch && mPingWatch->lapse) mUnevidencedFramings.push_back(*mPingWatch->lapse);
+    mPingWatch.reset();
+}
+
+void Decoder::resetRegisters(bool atColdStart)
+{
+    if (atColdStart) nameUnheldEnables();
+    mRegisters.Reset(atColdStart);
+    if (mWholeCsv) mWholeCsvRegisters = modelFromConfig(*mWholeCsv);
+    mPortsKnown.clear();
+    mAllPortsKnown = atColdStart;
+}
+
+void Decoder::groundPorts(const SwI3sConfig* configuredFrom, const SwI3sConfig& cfg)
+{
+    const auto runs = [](const SwI3sConfig& c, int dev, int dp) {
+        return std::any_of(c.dps.begin(), c.dps.end(), [&](const SwI3sDpConfig& d) {
+            return d.deviceNum == dev && d.dpNumber == dp && d.Enabled && d.numChannels() > 0;
+        });
+    };
+    for (const SwI3sDpConfig& d : cfg.dps) {
+        if (!d.Enabled || d.numChannels() == 0) continue;
+        const std::pair<int, int> port{d.deviceNum, d.dpNumber};
+        if (configuredFrom && !mAllPortsKnown && !mPortsKnown.count(port) &&
+            !runs(*configuredFrom, d.deviceNum, d.dpNumber))
+            mEngine.MarkJoinedRunning(d.deviceNum, d.dpNumber);
+        mPortsKnown.insert(port);
+    }
+    for (int dev = 0; dev < swi3s::kMaxPeripherals; ++dev)
+        for (int dp = 0; dp < swi3s::reg::kMaxDataPorts; ++dp)
+            if (mRegisters.Written(dev, swi3s::reg::DpAddr(dp, swi3s::reg::kDpEnableCh0HCount_N)))
+                mPortsKnown.insert({dev, dp});
+}
+
+void Decoder::nameUnknown(const SwI3sDpConfig& d, const std::string& basis,
+                          std::map<std::string, long long> values)
+{
+    const std::string port =
+        (d.deviceNum < 0 ? std::string("Manager") : "device " + std::to_string(d.deviceNum)) +
+        " DP" + std::to_string(d.dpNumber);
+    const bool named = std::any_of(mGuesses.begin(), mGuesses.end(), [&](const Guess& g) {
+        return g.site == "unknown-field" && g.what == port && g.basis == basis;
+    });
+    if (!named) mGuesses.push_back({"unknown-field", 0, basis, port, std::move(values)});
+}
+
+void Decoder::nameUnheldEnables()
+{
+    if (!mDecodeAudio || mSegments.empty() || mSegments.back().configSource != ConfigSource::Wire)
+        return;
+    for (int dev = 0; dev < swi3s::kMaxPeripherals; ++dev) {
+        if (!mRegisters.AnyRegister(dev) && !mPinged.count(dev)) continue;
+        std::vector<int> held;
+        for (int dp = 0; dp < swi3s::reg::kMaxDataPorts; ++dp)
+            if (mRegisters.EnableKnown(dev, dp) || mRanEnabled.count({dev, dp})) held.push_back(dp);
+        if (static_cast<int>(held.size()) == swi3s::reg::kMaxDataPorts) continue;
+        // "DP0, DP1 and DP4 to DP31": a run of three or more ports is written as a range.
+        std::vector<std::string> runs;
+        for (std::size_t i = 0; i < held.size();) {
+            std::size_t j = i;
+            while (j + 1 < held.size() && held[j + 1] == held[j] + 1) ++j;
+            if (j >= i + 2) {
+                runs.push_back("DP" + std::to_string(held[i]) + " to DP" + std::to_string(held[j]));
+                i = j + 1;
+            } else {
+                runs.push_back("DP" + std::to_string(held[i]));
+                ++i;
+            }
+        }
+        std::string names;
+        for (std::size_t i = 0; i < runs.size(); ++i)
+            names += (i == 0 ? "" : i + 1 == runs.size() ? " and " : ", ") + runs[i];
+        const std::string what = "device " + std::to_string(dev);
+        const std::string basis =
+            (held.empty() ? std::string("no data port is run by the decode or has its EnableCh "
+                                        "in the capture; any port")
+                          : "only " + names +
+                                (held.size() == 1 ? " is run by the decode or has its"
+                                                  : " are run by the decode or have their") +
+                                " EnableCh in the capture; any other port") +
+            " may run unseen and is not decoded; import the Visualizer config CSV if one runs";
+        const bool named = std::any_of(mGuesses.begin(), mGuesses.end(), [&](const Guess& g) {
+            return g.site == "unknown-field" && g.what == what && g.basis == basis;
+        });
+        if (!named) mGuesses.push_back({"unknown-field", 0, basis, what});
+    }
+}
+
+void Decoder::nameUnknownFields(const SwI3sConfig& cfg)
+{
+    for (const SwI3sDpConfig& d : cfg.dps) {
+        if (!d.Enabled || d.numChannels() == 0 || d.deviceNum < 0) continue;
+        // Held by the capture, or set by a what-if register override.
+        const auto known = [&](int dev, U32 addr) {
+            return mRegisters.Known(dev, addr) ||
+                   std::any_of(mSettings.registerOverrides.begin(),
+                               mSettings.registerOverrides.end(),
+                               [&](const std::tuple<int, int, std::uint32_t, int>& o) {
+                                   return std::get<1>(o) == dev && std::get<2>(o) == addr;
+                               });
+        };
+        const bool scramblerSet = std::any_of(
+            mSettings.scramblerOverrides.begin(), mSettings.scramblerOverrides.end(),
+            [&](const std::tuple<int, int, int>& o) {
+                return std::get<0>(o) == d.deviceNum && std::get<1>(o) == d.dpNumber;
+            });
+        for (const CRegisterModel::FieldRead& f : mRegisters.PortFieldReads(d.deviceNum, d.dpNumber)) {
+            if (scramblerSet && f.name == "ScramblerEn") continue;
+            if (!std::all_of(f.addrs.begin(), f.addrs.end(),
+                             [&](U32 a) { return known(f.dev, a); }))
+                mUnknownFields[{d.deviceNum, d.dpNumber}].emplace(f.name, f.value);
+        }
+    }
 }
 
 void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t srcUi)
@@ -1748,6 +2176,7 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
     // Decode progress (see Decoder.h progressUis()): one UI, one increment of a relaxed
     // single-writer counter.
     ++mProgressUis;
+    mLastFedSample = sampleNumber;
 
     // DLV: record every Column-0 UI's sample as a Row Sync Point, from the decoder's
     // OWN framing (mColumn is re-aligned on resync), so the recovered-clock RSP marks
@@ -1787,8 +2216,9 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
         // Column-0 bit makes that exact regardless of the phase-offset alignment.
         if (mSegmentPending) {
             mSegments.push_back({srcUi, sampleNumber, mColumnCount,
-                                 static_cast<long>(mRowCounter), mSegmentRestart,
-                                 mSegmentColdStart, mCdsColumn});
+                                 static_cast<std::int64_t>(mRowCounter), mSegmentRestart,
+                                 mSegmentColdStart, mCdsColumn,
+                                 sourceOf(static_cast<int>(mSegments.size()), mColumnCount)});
             mSegmentPending = false;
             mSegmentRestart = false;
             mSegmentColdStart = false;
@@ -1797,7 +2227,7 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
         // its starting comma's row (see recordCommand). Bounded: the interior +
         // spacer bits are popped as each command resolves, but cap it anyway so a
         // command that never completes (garbled stretch) can't grow it forever.
-        mCdsBitRows.emplace_back(sampleNumber, static_cast<long>(mRowCounter));
+        mCdsBitRows.emplace_back(sampleNumber, static_cast<std::int64_t>(mRowCounter));
         if (mCdsBitRows.size() > 1u << 20) mCdsBitRows.pop_front();
         if (mParser.PushCdsBit(bit, sampleNumber)) {
             const SwI3sCommand& cmd = mParser.Command();
@@ -1816,8 +2246,18 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
             if (cmd.crcValid) {
                 mRowsSinceCommand = 0;
                 mResyncHeld = false;
+                mFramingUnconfirmed.reset();
+                mCommandDecoded = true;
+                // A lapse stands when this command started after the interval; one that
+                // started inside it was in flight where the interval ran out.
+                const std::int64_t row = mCommands.back().busRow;
+                if (mPingWatch && row - mPingWatch->fromRow > kPingIntervalRows)
+                    confirmPingLapse();
+                mPingWatch.reset();
+                if (mSettings.dlv && forcedColumnCount() != 0) mPingWatch = PingWatch{row, {}, {}};
                 const bool runningWrite = changesRunningPortControl(cmd);
                 mRegisters.OnCommand(cmd);
+                mWholeCsvRegisters.OnCommand(cmd);
                 if (runningWrite) mCommands.back().runningPortWriteError = true;
                 if (writesReadOnly(cmd)) mCommands.back().readOnlyWriteError = true;
 
@@ -1863,7 +2303,7 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
                         U32 off = swi3s::reg::DpOffsetOf(a);
                         if (!swi3s::reg::IsEnableChCurrOffset(off)) continue;
                         int dp = swi3s::reg::DpIndexOf(a);
-                        if (mRegisters.CurrentInterval(dev, dp) != 0) {
+                        if (sectionRegisters().CurrentInterval(dev, dp) != 0) {
                             mCommands.back().enablechCurrError = true;
                             break;   // flagged; no need to scan the rest of the write
                         }
@@ -1887,11 +2327,10 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
                 if ((willCommit || sspaReanchor) && !rowDelayValid)
                     mCommands.back().rowDelayError = true;
                 if ((willCommit || sspaReanchor) && rowDelayValid) {
-                    int spo = mHaveCsv ? swi3s::kSspDefaultSyncPointOffset
-                                       : mRegisters.SyncPointOffset(firstSelectedDevice(cmd.deviceMask));
+                    int spo = mRegisters.SyncPointOffset(firstSelectedDevice(cmd.deviceMask));
                     int delay = static_cast<int>(cmd.rowDelay) - spo;
                     if (delay < 0) delay = 0;
-                    mPendingSspRow = static_cast<long>(mRowCounter) + 1 + delay;
+                    mPendingSspRow = static_cast<std::int64_t>(mRowCounter) + 1 + delay;
                     mPendingSspCommit = willCommit;
                     mPendingSspSyncPoint = cmd.hasSyncPoint;   // DSCR (false) commits but no re-anchor
                     mPendingSspGroup = cmd.groupMask;
@@ -1901,7 +2340,7 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
                     // the commit branch below); either kind uses it to carry an
                     // unexpected-SSP flag, so an SSPA needs the marker too. recordCommand
                     // just appended it, so it's the last element.
-                    mPendingSspCmdIndex = static_cast<long>(mCommands.size()) - 1;
+                    mPendingSspCmdIndex = static_cast<std::int64_t>(mCommands.size()) - 1;
                 }
             }
         }
@@ -1913,6 +2352,7 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
         bool payloadBit = (level == BIT_HIGH);
         // Append decoded samples straight into mAudio (Tick appends, never clears) —
         // no per-sample scratch→AudioRec copy.
+        mEngine.SetBusRow(static_cast<long long>(mRowCounter));
         mEngine.Tick(payloadBit, sampleNumber, mAudio);
     }
 
@@ -1921,144 +2361,237 @@ void Decoder::feed(BitState level, std::uint64_t sampleNumber, std::uint64_t src
         ++mRowCounter;
         // Framing health for auto re-sync (see header). Command confidence is lost after
         // kCommandConfidenceRows Rows with no CRC-valid command, so count Rows here (reset
-        // on a good command below). Auto mode only: forced/CSV column counts are
-        // authoritative and must not be overridden.
-        if (forcedColumnCount() == 0 && !mHaveCsv &&
-            ++mRowsSinceCommand > kCommandConfidenceRows)
-            mNeedResync = true;
+        // on a good command below). Auto mode only: a forced column count is authoritative
+        // and must not be overridden. A DLV decode at a forced count keeps its framing over
+        // each such stretch, as the resync it does not run. The Ping interval lapses at the
+        // first Row more than kPingIntervalRows after the Row it is watched from.
+        if (mPingWatch && !mPingWatch->lapse &&
+            static_cast<std::int64_t>(mRowCounter) - mPingWatch->fromRow > kPingIntervalRows)
+            mPingWatch->lapse =
+                mPingWatch->framing.value_or(std::make_pair(sampleNumber, mColumnCount));
+        const bool watched = forcedColumnCount() == 0 || mSettings.dlv;
+        if (watched && ++mRowsSinceCommand > kCommandConfidenceRows) {
+            if (mRowsSinceCommand == kCommandConfidenceRows + 1) {
+                // The framing is kept from here until the resync runs, and after it if the
+                // capture ends first.
+                confirmUnevidencedFraming();
+                mFramingUnconfirmed = std::make_pair(sampleNumber, mColumnCount);
+            }
+            if (forcedColumnCount() == 0) mNeedResync = true;
+            else mRowsSinceCommand = 0;
+        }
         // Absolute source UI of Column 0 of the row we're entering — the UI at which a
         // re-anchor/reconfigure done here takes effect on the payload engine (the next
         // tick). Used to key the windowed-decode transport events + checkpoints.
         const std::uint64_t evUi = srcUi + 1;
-        // Manual SSP: re-anchor the payload engine at the chosen row (reduced to the
-        // first congruent row near the start). This row becomes row_in_interval == 0.
-        if (mSspSyncRow >= 0 && static_cast<long>(mRowCounter) == mSspSyncRow) {
-            if (mEngine.Enabled()) { mEngine.SyncToSSP(); recordSync(evUi); snapshotCheckpoint(evUi); }
-            mSspSyncRow = -1;                 // once (the phase then holds for the capture)
+        // A commit whose NumColumns_Next the capture does not hold waits for the UIs after
+        // it (redetect); every other row boundary is taken now.
+        if (needsRedetect()) {
+            mRedetectPending = true;
+            mRedetectEvUi = evUi;
+            return;
         }
-        if (mPendingSspRow >= 0 && static_cast<long>(mRowCounter) >= mPendingSspRow) {
-            // Where the SSP lands for the ports running when it arrives, before the commit
-            // it carries rebuilds them.
-            const CPayloadEngine::SspCheck sspAtArrival =
-                (mPendingSspSyncPoint && mEngine.Enabled()) ? mEngine.CheckSsp()
-                                                            : CPayloadEngine::SspCheck{};
-            if (mPendingSspCommit) {
-                // The commit takes effect NOW, at the SSP row. Record it on the command
-                // as the authoritative commit point (the UI reads this instead of
-                // re-estimating the SSP and drifting from the decode).
-                if (mPendingSspCmdIndex >= 0 &&
-                    mPendingSspCmdIndex < static_cast<long>(mCommands.size()))
-                    mCommands[mPendingSspCmdIndex].effectiveRow = mPendingSspRow;
-                mRegisters.Commit(mPendingSspGroup, mPendingSspDevices);
-                mParser.SetShortProtocolSpacer(mRegisters.ShortProtocolSpacer());
-                // The frame geometry follows a committed NumColumns with or without audio
-                // decode; only the payload engine below needs decode_audio.
-                if (!mHaveCsv) {
-                    int newCols = mRegisters.ColumnCount();
-                    // A region-scoped pin on the section this commit opens outranks the
-                    // snooped width (the wire may never have carried the real geometry).
-                    // Resolve it against the index the new section will take, which is
-                    // what the width change itself decides — so compute the candidate
-                    // width first, then the index, then let a pin override.
-                    bool willOpenSection = (newCols >= swi3s::kMinColumnCount &&
-                                            newCols != mColumnCount);
-                    int pin = forcedColumnsForSection(
-                        willOpenSection ? static_cast<int>(mSegments.size())
-                                        : std::max(0, static_cast<int>(mSegments.size()) - 1));
-                    if (pin != 0) newCols = pin;
-                    bool colsChanged = (newCols >= swi3s::kMinColumnCount &&
-                                        newCols != mColumnCount);
-                    if (colsChanged) {
-                        // A reconfiguration (e.g. Safe-Lock-2 → 8 columns) changes
-                        // the bus geometry: anchor a NEW segment at the next
-                        // Column-0 bit so the grid/timeline see the width-over-time
-                        // (the old width applied before this commit, the new one
-                        // after).
-                        mColumnCount = newCols;
-                        mSegmentPending = true;
-                        // DLV: the recovered-clock source subdivides each row by the
-                        // column count, so push the new count (fires at a row boundary,
-                        // where mColumn just wrapped). No-op for the forwarded-clock source.
-                        mSrc.SetColumns(newCols);
-                    }
-                    // PHY3: from this row the CDS is read at the committed
-                    // CDS_HorizontalStart (between Sync1 and Sync0); a move opens a new
-                    // segment, as a width change does.
-                    if (mSettings.dlv) {
-                        SwI3sConfig at;
-                        at.CdsHorizontalStart = mRegisters.CdsHorizontalStart();
-                        const int cds = at.cdsColumn(mColumnCount, mCdsColumn);
-                        if (cds != mCdsColumn) {
-                            mCdsColumn = cds;
-                            mSegmentPending = true;
-                        }
-                    }
-                    updateRowRateFromCapture(mColumnCount);
-                    // Section index being (re)configured: the pending new segment
-                    // (width changed) takes the next index; otherwise it's the
-                    // current segment (a same-width DP-config commit).
-                    int sectionIndex = mSegmentPending
-                        ? static_cast<int>(mSegments.size())
-                        : static_cast<int>(mSegments.size()) - 1;
-                    if (sectionIndex < 0) sectionIndex = 0;
-                    // This reconfigure fires at a row boundary (mColumn just wrapped
-                    // to 0), so the new ports start exactly on Column 0. A DSCR (no SSP,
-                    // same geometry) preserves surviving ports' phase; anything that
-                    // re-anchors or changes the column grid does a full (re)build.
-                    if (mDecodeAudio) {
-                        mEngine.SetStartColumn(0);
-                        bool preservePhase = !mPendingSspSyncPoint && !colsChanged;
-                        if (maybeConfigureFromSnoop(mColumnCount, sectionIndex, preservePhase,
-                                                    /*force=*/false, /*atCommit=*/true))
-                            recordReconfig(evUi, 0, preservePhase);   // new config epoch (windowed decode)
-                    }
-                    mPendingImmediateReconfig = false;   // this commit already reconciled
-                }
-            }
-            // Re-anchor the ports' interval timing only for events that generate an SSP
-            // (SSCR / SSPA). A DSCR is synced but must NOT reset the SSP, so it skips this.
-            if (mEngine.Enabled() && mPendingSspSyncPoint) {
-                mEngine.SyncToSSP();
-                recordSync(evUi);
-                // Flag an unexpected SSP on the command that generated it
-                // (CommandRec::unexpectedSspError).
-                if (sspAtArrival.unexpected() && mPendingSspCmdIndex >= 0 &&
-                    mPendingSspCmdIndex < static_cast<long>(mCommands.size())) {
-                    CommandRec& rec = mCommands[mPendingSspCmdIndex];
-                    rec.unexpectedSspError = true;
-                    rec.unexpectedSspMidInterval = sspAtArrival.midInterval;
-                }
-            }
-            // Checkpoint the post-re-anchor phase so a windowed re-decode can restore it
-            // (every commit/SSP gets one, bounding fast-forward regardless of spacing).
-            if (mEngine.Enabled()) snapshotCheckpoint(evUi);
-            mPendingSspRow = -1;
-            mPendingSspCommit = false;
-            mPendingSspSyncPoint = false;
-            mPendingSspCmdIndex = -1;
-        }
-        // Immediate (single-ranked) config write: reflect it in the engine now, phase-
-        // preserving (no SSP re-anchor), so the register state drives the decode however
-        // it was set. A commit firing this row already rebuilt and cleared the flag.
-        if (mPendingImmediateReconfig) {
-            mPendingImmediateReconfig = false;
-            if (!mHaveCsv) updateRowRateFromCapture(mColumnCount);
-            if (!mHaveCsv && mDecodeAudio) {
-                int sectionIndex = static_cast<int>(mSegments.size()) - 1;
-                if (sectionIndex < 0) sectionIndex = 0;
-                mEngine.SetStartColumn(0);
-                if (maybeConfigureFromSnoop(mColumnCount, sectionIndex, /*preservePhase=*/true)) {
-                    recordReconfig(evUi, 0, /*preservePhase=*/true);
-                    if (mEngine.Enabled()) snapshotCheckpoint(evUi);
-                }
-            }
-        }
-        // Periodic transport-phase checkpoint so a windowed re-decode never fast-forwards
-        // more than kCheckpointRows rows even across a long commit/SSP-free stretch. Taken
-        // AFTER any re-anchor above so it reflects the post-event phase.
-        if (mEngine.Enabled() && (mRowCounter % kCheckpointRows) == 0)
-            snapshotCheckpoint(evUi);
+        rowBoundary(evUi);
     }
+}
+
+bool Decoder::needsRedetect() const
+{
+    return !mSettings.dlv && forcedColumnCount() == 0 && commitColumnsUnheld();
+}
+
+bool Decoder::commitColumnsUnheld() const
+{
+    if (mPendingSspRow < 0 || static_cast<std::int64_t>(mRowCounter) < mPendingSspRow) return false;
+    if (!mPendingSspCommit || (mPendingSspGroup & 0x1) == 0 || mPendingSspDevices == 0)
+        return false;
+    if (forcedColumnsForSection(static_cast<int>(mSegments.size())) != 0) return false;
+    const int dev = firstSelectedDevice(mPendingSspDevices);
+    return !mRegisters.KnownNext(dev, swi3s::reg::kNumColumns_Next) &&
+           !(mWholeCsv && mWholeCsvRegisters.HeldNext(dev, swi3s::reg::kNumColumns_Next));
+}
+
+void Decoder::redetect(const std::vector<bool>& levels, std::size_t from, std::uint64_t sample)
+{
+    // levels[from] is the last UI fed (the NRZS reference); Column 0 of the SSP row is the
+    // next, index 1 of the scored window.
+    const std::size_t end = std::min(levels.size(), from + 1 + static_cast<std::size_t>(kDetectWindow));
+    const std::vector<bool> window(levels.begin() + static_cast<std::ptrdiff_t>(from),
+                                   levels.begin() + static_cast<std::ptrdiff_t>(end));
+    int best = 0;
+    int bestPhases = 0;
+    for (int c = swi3s::kMinColumnCount; c <= swi3s::kMaxColumnCount; c += 2) {
+        const int n = CColumnDetector::Score(window, c, 1);
+        if (n > bestPhases) { best = c; bestPhases = n; }
+    }
+    const std::string basis = "the commit's NumColumns_Next is not in the capture";
+    if (bestPhases >= 2) {
+        for (int dev = 0; dev < swi3s::kMaxPeripherals; ++dev) {
+            if (!(mPendingSspDevices & (1u << dev))) continue;
+            mRegisters.Infer(dev, swi3s::reg::kNumColumns_Next, static_cast<U8>(best - 1));
+            mWholeCsvRegisters.Infer(dev, swi3s::reg::kNumColumns_Next, static_cast<U8>(best - 1));
+        }
+        mGuesses.push_back({"re-detect", sample, basis, std::to_string(best)});
+    } else {
+        mGuesses.push_back({"re-detect", sample,
+                            basis + " and no CRC-valid command after it frames a count",
+                            std::to_string(mColumnCount)});
+    }
+    mRedetectPending = false;
+    rowBoundary(mRedetectEvUi);
+}
+
+Decoder::Crossing Decoder::feedWindow(std::vector<bool>& levels, std::vector<std::uint64_t>& samples,
+                                      std::uint64_t firstUi, Crossing crossing)
+{
+    for (std::size_t i = 0; i < levels.size(); ++i) {
+        feed(levels[i] ? BIT_HIGH : BIT_LOW, samples[i], firstUi + i);
+        if (!mRedetectPending) continue;
+        const std::size_t ahead = levels.size() - i - 1;
+        if (crossing == Crossing::None && !mHalted &&
+            ahead < static_cast<std::size_t>(kDetectWindow)) {
+            std::vector<bool> more;
+            std::vector<std::uint64_t> moreSamples;
+            crossing = readWindow(kDetectWindow - static_cast<int>(ahead), more, moreSamples);
+            levels.insert(levels.end(), more.begin(), more.end());
+            samples.insert(samples.end(), moreSamples.begin(), moreSamples.end());
+        }
+        redetect(levels, i, i + 1 < samples.size() ? samples[i + 1] : samples[i]);
+    }
+    return crossing;
+}
+
+void Decoder::rowBoundary(std::uint64_t evUi)
+{
+    // A row ended since a config CSV's port was configured unphased (configureSection): it
+    // ran at the decode's phase unless an SSP re-anchored it in the row boundary where it was
+    // configured, as a commit's own SSP does.
+    if (mSspPhaseCandidate) {
+        if (!mSspSeen && !mSspPhaseSample) mSspPhaseSample = mSspPhaseCandidate;
+        mSspPhaseCandidate.reset();
+    }
+    // Manual SSP: re-anchor the payload engine at the chosen row (reduced to the
+    // first congruent row near the start). This row becomes row_in_interval == 0.
+    if (mSspSyncRow >= 0 && static_cast<std::int64_t>(mRowCounter) == mSspSyncRow) {
+        if (mEngine.Enabled()) { mEngine.SyncToSSP(); recordSync(evUi); snapshotCheckpoint(evUi); }
+        mSspSyncRow = -1;                 // once (the phase then holds for the capture)
+    }
+    if (mPendingSspRow >= 0 && static_cast<std::int64_t>(mRowCounter) >= mPendingSspRow) {
+        // Where the SSP lands for the ports running when it arrives, before the commit
+        // it carries rebuilds them.
+        const CPayloadEngine::SspCheck sspAtArrival =
+            (mPendingSspSyncPoint && mEngine.Enabled()) ? mEngine.CheckSsp()
+                                                        : CPayloadEngine::SspCheck{};
+        if (mPendingSspCommit) {
+            // A PHY3 commit whose NumColumns_Next is not held keeps the framing it had.
+            if (mSettings.dlv && commitColumnsUnheld())
+                mUnheldColumnsCommits.insert(
+                    (mPendingSspCmdIndex >= 0 &&
+                     mPendingSspCmdIndex < static_cast<std::int64_t>(mCommands.size()))
+                        ? mCommands[mPendingSspCmdIndex].startSample : mLastFedSample);
+            // The commit takes effect at the SSP row, which the command records as its
+            // effectiveRow (the UI reads this rather than re-estimating the SSP).
+            applyCommit(mPendingSspRow);
+            // The frame geometry follows a committed NumColumns, with a config CSV or
+            // without, and with or without audio decode; only the payload engine below
+            // needs decode_audio. A pin outranks the committed width on the section the commit opens:
+            // the index a width change would give it, else the current section.
+            const int committed = mRegisters.ColumnCount();
+            const bool willOpenSection = (committed >= swi3s::kMinColumnCount &&
+                                          committed <= swi3s::kMaxColumnCount &&
+                                          committed != mColumnCount);
+            const int newCols = committedColumns(
+                willOpenSection ? static_cast<int>(mSegments.size())
+                                : std::max(0, static_cast<int>(mSegments.size()) - 1)).count;
+            const bool colsChanged = newCols != mColumnCount;
+            if (colsChanged) {
+                // A reconfiguration (e.g. Safe-Lock-2 → 8 columns) changes
+                // the bus geometry: anchor a NEW segment at the next
+                // Column-0 bit so the grid/timeline see the width-over-time
+                // (the old width applied before this commit, the new one
+                // after).
+                mColumnCount = newCols;
+                mSegmentPending = true;
+                // DLV: the recovered-clock source subdivides each row by the
+                // column count, so push the new count (fires at a row boundary,
+                // where mColumn just wrapped). No-op for the forwarded-clock source.
+                mSrc.SetColumns(newCols);
+            }
+            // PHY3: from this row the CDS is read at the committed
+            // CDS_HorizontalStart (between Sync1 and Sync0); a move opens a new
+            // segment, as a width change does.
+            if (mSettings.dlv) {
+                const int cds = committedCdsColumn(mColumnCount);
+                if (cds != mCdsColumn) {
+                    mCdsColumn = cds;
+                    mSegmentPending = true;
+                }
+            }
+            updateRowRateFromCapture(mColumnCount);
+            // Section index being (re)configured: the pending new segment
+            // (width changed) takes the next index; otherwise it's the
+            // current segment (a same-width DP-config commit).
+            int sectionIndex = mSegmentPending
+                ? static_cast<int>(mSegments.size())
+                : static_cast<int>(mSegments.size()) - 1;
+            if (sectionIndex < 0) sectionIndex = 0;
+            // This reconfigure fires at a row boundary (mColumn just wrapped
+            // to 0), so the new ports start exactly on Column 0. A DSCR (no SSP,
+            // same geometry) preserves surviving ports' phase; anything that
+            // re-anchors or changes the column grid does a full (re)build.
+            if (mDecodeAudio) {
+                mEngine.SetStartColumn(0);
+                bool preservePhase = !mPendingSspSyncPoint && !colsChanged;
+                if (configureSection(mColumnCount, sectionIndex, preservePhase,
+                                     /*force=*/false, /*atCommit=*/true))
+                    recordReconfig(evUi, 0, preservePhase);   // new config epoch (windowed decode)
+            }
+            mPendingImmediateReconfig = false;   // this commit already reconciled
+        }
+        // Re-anchor the ports' interval timing only for events that generate an SSP
+        // (SSCR / SSPA). A DSCR is synced but must NOT reset the SSP, so it skips this.
+        if (mEngine.Enabled() && mPendingSspSyncPoint) {
+            mEngine.SyncToSSP();
+            mSspSeen = true;
+            recordSync(evUi);
+            // Flag an unexpected SSP on the command that generated it
+            // (CommandRec::unexpectedSspError).
+            if (sspAtArrival.unexpected() && mPendingSspCmdIndex >= 0 &&
+                mPendingSspCmdIndex < static_cast<std::int64_t>(mCommands.size())) {
+                CommandRec& rec = mCommands[mPendingSspCmdIndex];
+                rec.unexpectedSspError = true;
+                rec.unexpectedSspMidInterval = sspAtArrival.midInterval;
+            }
+        }
+        // Checkpoint the post-re-anchor phase so a windowed re-decode can restore it
+        // (every commit/SSP gets one, bounding fast-forward regardless of spacing).
+        snapshotCheckpoint(evUi);
+        mPendingSspRow = -1;
+        mPendingSspCommit = false;
+        mPendingSspSyncPoint = false;
+        mPendingSspCmdIndex = -1;
+    }
+    // Immediate (single-ranked) config write: reflect it in the engine now, phase-
+    // preserving (no SSP re-anchor), so the register state drives the decode however
+    // it was set. A commit firing this row already rebuilt and cleared the flag.
+    if (mPendingImmediateReconfig) {
+        mPendingImmediateReconfig = false;
+        updateRowRateFromCapture(mColumnCount);
+        if (mDecodeAudio) {
+            int sectionIndex = static_cast<int>(mSegments.size()) - 1;
+            if (sectionIndex < 0) sectionIndex = 0;
+            mEngine.SetStartColumn(0);
+            if (configureSection(mColumnCount, sectionIndex, /*preservePhase=*/true)) {
+                recordReconfig(evUi, 0, /*preservePhase=*/true);
+                snapshotCheckpoint(evUi);
+            }
+        }
+    }
+    // Periodic transport-phase checkpoint so a windowed re-decode never fast-forwards
+    // more than kCheckpointRows rows even across a long commit/SSP-free stretch. Taken
+    // AFTER any re-anchor above so it reflects the post-event phase.
+    if (mEngine.Enabled() && (mRowCounter % kCheckpointRows) == 0)
+        snapshotCheckpoint(evUi);
 }
 
 } // namespace swi3score

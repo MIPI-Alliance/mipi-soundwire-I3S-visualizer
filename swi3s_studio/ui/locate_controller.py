@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox, QProgressDialog
 from .. import import_notes
 from ..ingest import saleae_binary
 from ..session import Session
+from . import plain
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -55,9 +56,10 @@ def reference_capture(pr, req):
         cap = vcd.load_capture(pr.paths[0], link.clock, link.data,
                                auto_clock=link.auto_clock)
     elif k == "digital_csv":
-        cap = digital_csv.load_capture(pr.paths[0], link.clock, link.data)
+        cap = digital_csv.load_capture(pr.paths[0], link.clock, link.data,
+                                       req.sample_rate_hz or None)
     elif k == "saleae_binary":
-        cap = saleae_binary.load_capture(link.clock, link.data, rate)
+        cap = saleae_binary.load_capture(link.clock, link.data, req.sample_rate_hz or None)
     elif k == "analog_csv":
         parsed = analog_csv.read_analog_csv(pr.paths[0])
         cap = analog.capture_from_analog(
@@ -178,12 +180,12 @@ class LocateController(QObject):
         try:
             pr = self._win._probe_files(paths)
         except Exception as exc:  # noqa: BLE001 - surface a file that is not a capture
-            QMessageBox.warning(self._win, "Locate Sub-Capture", str(exc))
+            plain.warning(self._win, "Locate Sub-Capture", str(exc))
             return
         if pr is None:
             return                          # the window began closing while it was read
         if len(pr.channels) < 2:
-            QMessageBox.warning(self._win, "Locate Sub-Capture",
+            plain.warning(self._win, "Locate Sub-Capture",
                                 f"{pr.name}: fewer than two channels to use as clock and data.")
             return
         pick = OpenCaptureDialog(pr, parent=self._win, reference=True)
@@ -279,7 +281,7 @@ class LocateController(QObject):
                 self._win._bookmarks_ctl.push()
                 placed = ("\n\nA cursor was placed at the best candidate so you "
                           "can inspect it.")
-            QMessageBox.information(
+            plain.information(
                 self._win, title,
                 f"No occurrences of {os.path.basename(path)} found{where}.\n\n"
                 f"Best candidate scored {best * 100:.1f}% (needs "
@@ -309,10 +311,12 @@ class LocateController(QObject):
         box.setWindowTitle(title)
         box.setIcon(QMessageBox.Icon.NoIcon)
         if diag.get("truncated"):
-            box.setText(f"Found {found} are marked{where}; cursors placed at each marked "
-                        f"start sample. More matches exist than the list holds.")
+            box.setText(plain.literal(
+                f"Found {found} are marked{where}; cursors placed at each marked "
+                f"start sample. More matches exist than the list holds."))
         else:
-            box.setText(f"Found {found}{where}; cursors placed at each start sample.")
+            box.setText(plain.literal(
+                f"Found {found}{where}; cursors placed at each start sample."))
         box.exec()
 
     def _on_failed(self, message: str) -> None:
@@ -325,7 +329,7 @@ class LocateController(QObject):
         self.teardown()
         self.session = None                 # a failed search keeps no capture alive
         self._win.show_import_warnings(notes)
-        QMessageBox.critical(self._win, "Locate failed", message)
+        plain.critical(self._win, "Locate failed", message)
 
     def teardown(self) -> None:
         # Idempotent: the modal progress dialog's setValue() re-enters the event loop, so

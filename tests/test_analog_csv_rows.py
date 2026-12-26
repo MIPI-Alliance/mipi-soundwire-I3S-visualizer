@@ -101,3 +101,10 @@ def test_a_row_with_no_time_cell_is_reported_as_such_not_as_short(tmp_path):
     assert out["time"].size == 20
     assert [n.message for n in notes] == [
         "1 row with no TIME value was skipped (first: row 21 after the TIME header)"]
+
+
+def test_one_data_row_after_the_header_is_refused_by_file_name(tmp_path):
+    path = _write(tmp_path, PRE + "TIME,CH1,CH2\n0,1.5,2.5\n")
+    with pytest.raises(ValueError, match=r"scope\.csv: not enough data rows after the TIME "
+                                         r"header"):
+        analog_csv.read_analog_csv(path)

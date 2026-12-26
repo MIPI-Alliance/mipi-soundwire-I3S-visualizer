@@ -455,8 +455,9 @@ def test_every_span_label_shows_its_term_and_its_length(monkeypatch, request, na
                             else f"{chain_label(sp.label, _subscript)} {abs(n):.2f} ns")
                     assert want in drawn, (leg, want)
             assert not any("overlap" in h or "short" in h for h in drawn), (leg, drawn)
-            assert "margin" in pn.caption and "overlap" not in pn.caption \
-                and "short" not in pn.caption, (leg, pn.caption)
+            head = d._heading(pn)
+            assert "margin" in head and "overlap" not in head \
+                and "short" not in head, (leg, head)
             if leg.startswith("PP"):
                 assert any("MP,A" in h for h in drawn) and any("MP,B" in h for h in drawn)
             # A crossing's lane word is in its subscript (`crossing_label`).
@@ -492,9 +493,8 @@ def test_a_crossing_label_puts_its_lane_word_in_the_subscript(monkeypatch):
 def test_a_columns_numbers_add_up_to_its_margin():
     """Each column's heading numbers, a term of the wrong sign in parentheses, add up to the
     margin it ends in, within the rounding of the numbers printed."""
-    import re
 
-    from swi3s_studio.ui.inequality_diagram import caption
+    from swi3s_studio.ui.inequality_diagram import caption, margin_text
     seen = set()
     for _, spec, example in (*_CASES, ("negative", CalcInputs(Man_t_IH_max_ns=-3.0),
                                        CalcInputs(Per_t_IS_max_ns=-1.0))):
@@ -502,7 +502,7 @@ def test_a_columns_numbers_add_up_to_its_margin():
             res = compute(inp).breakdowns
             for leg in _legs(inp):
                 terms = res[leg].terms
-                text = re.sub(r"<[^>]+>", "", caption(terms, res[leg].margin_ns))
+                text = f"{caption(terms)} = {margin_text(res[leg].margin_ns)}"
                 left, _, right = text.partition(" = ")
                 seen.add("(" in left)
                 got = eval(left.replace("−", "-"))      # noqa: S307 - digits and operators

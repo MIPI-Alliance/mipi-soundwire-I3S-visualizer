@@ -54,15 +54,9 @@ def match_timeline_label(line, font, scale: float = 1.0) -> None:
             f.setPointSizeF(f.pointSizeF() * scale)
         elif f.pixelSize() > 0:
             f.setPixelSize(max(1, int(round(f.pixelSize() * scale))))
-    try:
-        lbl.textItem.setFont(f)
-    except Exception:                      # noqa: BLE001 — never break marker creation
-        return
-    for refresh in ("updateText", "updatePosition"):
+    lbl.textItem.setFont(f)
+    for refresh in ("updateText", "updatePosition"):     # pyqtgraph versions differ
         fn = getattr(lbl, refresh, None)
         if callable(fn):
-            try:
-                fn()
-            except Exception:              # noqa: BLE001
-                pass
+            fn()
 

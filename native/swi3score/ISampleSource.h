@@ -14,8 +14,11 @@
 #define SWI3SCORE_ISAMPLESOURCE_H
 
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
+
+#include "Guard.h"
 
 namespace swi3score {
 
@@ -23,6 +26,12 @@ class ISampleSource
 {
 public:
     virtual ~ISampleSource() = default;
+
+    mutable Guarded guard;   // the binding's state claim (Guard.h)
+
+    // Fixes the values a decode recovered (a recovered clock's row syncs and UI) once the
+    // decode has finished; later window reads leave them unchanged.
+    virtual void Freeze() {}
 
     // Advance one UI. 'rising' = the mark that bounds this UI is rising (a forwarded-clock
     // rising edge; for a recovered clock, Column 0); 'dataHigh' = data-line level for this
@@ -42,6 +51,15 @@ public:
     // forwarded-clock source ignores it (the decoder round-robins columns itself); a
     // recovered-clock source (DLV) needs it to subdivide each row into the right UI count.
     virtual void SetColumns(int /*columnCount*/) {}
+    // The column count a recovered-clock source subdivides its rows by (its seed until the
+    // decoder pushes one); 0 for a forwarded-clock source, which has none.
+    virtual int Columns() const { return 0; }
+    // The CDS column a recovered-clock source scores a row phase by (DlvSampleSource);
+    // ignored by a forwarded-clock source. Set before the first NextUi().
+    virtual void SetCdsColumn(int /*column*/) {}
+    // Decisions the source took without evidence: (sample, basis) of each row phase a
+    // recovered clock locked to with no CRC-valid command to confirm it.
+    virtual std::vector<std::pair<std::uint64_t, std::string>> LockGuesses() const { return {}; }
 
     // A later link bring-up (DecoderSettings::restartPoints): a recovered-clock source
     // (DLV) re-acquires its clock at the first row edge at or after `sample`, framing

@@ -340,19 +340,19 @@ def test_the_shortcuts_help_spells_modifiers_for_the_platform(win, monkeypatch):
         assert want in shown[-1] and never not in shown[-1]
 
 
-def test_the_user_guide_is_found_in_an_installed_layout(win, monkeypatch, tmp_path):
-    """With no bundle or checkout copy, the guide is read from
-    <prefix>/share/swi3s-studio/docs/USER_GUIDE.md."""
-    import sys
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    prefix = tmp_path / "prefix"
-    guide = prefix / "share" / "swi3s-studio" / "docs" / "USER_GUIDE.md"
-    guide.parent.mkdir(parents=True)
-    guide.write_text("# Installed guide marker\n", encoding="utf-8")
-    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
-    monkeypatch.setattr(sys, "prefix", str(prefix))
+@pytest.mark.parametrize("layout", ["posix_user", "nt", "osx_framework_user", "frozen", "none"])
+def test_the_user_guide_is_found_where_the_data_is(win, monkeypatch, tmp_path, layout):
+    """The guide is read from the layout the running package came from, and a layout holding
+    none says so."""
+    from path_forms import lay_out
+    lay_out(monkeypatch, tmp_path, "posix_user" if layout == "none" else layout,
+            {"docs/USER_GUIDE.md": b"# Installed guide marker\n"} if layout != "none" else {})
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: shown.append(a[2]))
     win.show_user_guide()
+    if layout == "none":
+        assert shown and "not where the app was installed" in shown[0]
+        return
     assert win._guide.isVisible() and "Installed guide marker" in win._guide.toPlainText()
     win._guide.close()
 

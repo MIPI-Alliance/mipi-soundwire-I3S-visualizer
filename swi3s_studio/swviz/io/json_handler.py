@@ -10,8 +10,12 @@ import math
 import os
 from typing import Dict, List, Optional
 
+from ... import untrusted
 from ...fsutil import write_whole
 from ..models.bus_model import BusModel, BusModelJSONEncoder
+
+# The most characters a bus model JSON is read up to.
+MAX_BUS_MODEL_CHARS = 256 << 20
 
 logger = logging.getLogger('swi3s_visualizer.io')
 
@@ -72,11 +76,9 @@ def _port_list(warnings_data: dict, key: str) -> list:
 
 
 def _write_text_whole(path: str, text: str, newline: Optional[str] = None) -> None:
-    """Write `text` (UTF-8) to `path` through `fsutil.write_whole`: a new file beside `path`
-    moved onto it once complete, so a failed write leaves an existing `path` as it was and
-    no partial file behind. `newline` is the text-mode argument of `open` ('' writes line
-    endings as they are). The new file takes an existing target's mode. A folder that
-    cannot hold a second file is written to `path` directly."""
+    """Write `text` (UTF-8) to `path` with `fsutil.write_whole`, under its rules for a failed
+    or interrupted write. `newline` is the text-mode argument of `open` ('' writes line
+    endings as they are)."""
     write_whole(path, lambda fh: fh.write(text), mode='w', encoding='utf-8', newline=newline)
 
 
@@ -136,7 +138,9 @@ class JSONHandler:
         """
         try:
             with open(filename, 'r', encoding='utf-8') as fh:
-                data = json.load(fh)
+                text = fh.read(MAX_BUS_MODEL_CHARS + 1)
+            data, _repeats = untrusted.loads(text, source=os.path.basename(str(filename)),
+                                             max_chars=MAX_BUS_MODEL_CHARS)
 
             # Validate required fields
             if not isinstance(data, dict):

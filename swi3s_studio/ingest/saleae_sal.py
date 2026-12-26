@@ -5,7 +5,7 @@ digital channel (and analog files). ``meta.json`` gives the digital sample rate
 and the channel <-> file mapping. Each ``digital-N.bin`` begins with the
 ``<SALEAE>`` header; we decode both **version 0** (the documented export layout,
 absolute transition times) and **versions 3 and 4** (Logic 2's compressed internal
-format, per-block sample deltas — see ``saleae_binary.parse_channel_v3``; 4 is the
+format, per-block sample deltas — see ``saleae_v3``; 4 is the
 same format with only the version field bumped). Other versions raise
 UnsupportedSaleaeVersion with guidance to export Binary/CSV.
 """
@@ -15,28 +15,32 @@ import contextlib
 import json
 import logging
 import math
+import struct
 import sys
 import zipfile
 import zlib
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
 from .. import import_notes
 from ..nputil import searchsorted
-from . import saleae_binary
-from .capture import Capture
+from . import saleae_binary, saleae_v3
+from .capture import Capture, hold_edges
 from .timebase import (
     MAX_RATE_HZ,
+    OPEN_CAPTURE,
+    Declared,
+    Precision,
     TimeRangeError,
     check_rate,
+    declared_rate,
     drop_nonfinite,
     repeats,
     require_distinct,
-    require_finite,
     same_sample_note,
-    to_samples,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,13 +48,23 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class SalInfo:
+    # the declared rate (`timebase.declared_rate`): meta.json's and the channels' headers',
+    # decided
     sample_rate_hz: int
     # device-channel -> "digital-N.bin" name
     digital_files: Dict[int, str] = field(default_factory=dict)
     # device-channel numbers of enabled digital channels, in order
     channels: List[int] = field(default_factory=list)
-    # what reading meta.json passed over or assumed, as import warning texts
+    # what reading meta.json and the headers passed over or assumed, as import warning texts
     notes: List[str] = field(default_factory=list)
+    # what the rates meta.json and the headers declare gave, as import warning texts: each
+    # declared rate that is not used; a typed rate replaces these and the decision
+    rate_notes: List[str] = field(default_factory=list)
+    # the decision's notes (`timebase.declared_rate`), without the members' times
+    decided: List[str] = field(default_factory=list)
+    # meta.json's rate (0: none) and each channel's header rate, as read
+    meta_rate_hz: int = 0
+    header_rates: Dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -79,10 +93,10 @@ class SalCost:
 
         THE EDGE TERM CARRIES THE DECODE TRANSIENT (`_WHOLE_FILE_TRANSIENT`) and the
         blob term does not: the inflated blob is one flat allocation. A whole-channel
-        decode validates the chain a block at a time and decodes each block straight into
-        the one uint64 output (saleae_binary.parse_channel_v3), so what is live is the
-        output plus ONE block's int64 run, and a block can be the whole channel. A
-        windowed open is priced by :meth:`window_peak_bytes` instead.
+        decode counts the transitions, then decodes `saleae_v3.STREAM_CHUNK` bytes of run
+        at a time straight into the one output (saleae_v3.read_bytes), so what is live is
+        the output plus one chunk's decode. A windowed open is priced by
+        :meth:`window_peak_bytes` instead.
         """
         return int(self.uncompressed_bytes + self.est_edge_bytes * _WHOLE_FILE_TRANSIENT)
 
@@ -426,23 +440,16 @@ _STREAM_TRANSIENT = 2.0
 _WHOLE_FILE_TRANSIENT = 2.0
 # Delta-run bytes a streaming decode inflates and decodes at a time, whatever the
 # block's size: a block can be the whole channel.
-_STREAM_CHUNK = 1 << 18
+_STREAM_CHUNK = saleae_v3.STREAM_CHUNK
 # Peak working set of decoding one chunk, per byte of delta run in it: the int64 deltas,
-# their positions and masks, and the over-long-code scan. An upper bound for each decoder
-# (the NumPy one holds more int64 and boolean temporaries), enforced by
+# their positions and the code-boundary masks. An upper bound, enforced by
 # test_a_window_of_a_one_block_channel_peaks_within_the_guard. A constant whatever the
 # window.
-_STREAM_DECODE_BYTES_PER_BYTE_NATIVE = 24
-_STREAM_DECODE_BYTES_PER_BYTE_NUMPY = 100
+_STREAM_DECODE_BYTES_PER_BYTE = 24
 # Fixed working set of a streaming decode whatever the window: the zip member's reader
 # and inflater, one block header at a time and the small per-call arrays. An upper bound,
 # enforced by test_a_window_of_a_one_block_channel_peaks_within_the_guard.
 _STREAM_FIXED_BYTES = 1 << 20
-
-
-def _stream_decode_bytes_per_byte() -> int:
-    return (_STREAM_DECODE_BYTES_PER_BYTE_NATIVE if saleae_binary._native_v3 is not None
-            else _STREAM_DECODE_BYTES_PER_BYTE_NUMPY)
 
 
 def window_peak_bytes(edge_bytes: int, max_block_bytes: int = _STREAM_CHUNK) -> int:
@@ -453,87 +460,14 @@ def window_peak_bytes(edge_bytes: int, max_block_bytes: int = _STREAM_CHUNK) -> 
     :meth:`SalWindowModel.edge_bytes`."""
     chunk = min(max(0, int(max_block_bytes)), _STREAM_CHUNK)
     return (int(max(0, int(edge_bytes)) * _STREAM_TRANSIENT)
-            + chunk * _stream_decode_bytes_per_byte() + _STREAM_FIXED_BYTES)
-
-
-def whole_channel_peak_bytes(blob_bytes: int) -> int:
-    """Rough peak of reading one v3 channel's blob whole: the inflated blob plus its
-    edges, at most one per byte, times `_WHOLE_FILE_TRANSIENT`. The per-channel term
-    of :attr:`SalCost.est_peak_bytes`."""
-    blob = max(0, int(blob_bytes))
-    return int(blob + int(blob / _V3_BYTES_PER_TRANSITION) * _EDGE_BYTES
-               * _WHOLE_FILE_TRANSIENT)
-
-
-# Buckets a channel's block index keeps: on reaching twice this, adjacent buckets are
-# merged in pairs, so an index is under 2 x 4096 buckets of 16 bytes whatever the chain's
-# length.
-_INDEX_BUCKETS = 1 << 12
-
-
-class _BlockIndex:
-    """A channel's v3 block chain as consecutive buckets of whole blocks: bucket `i`
-    covers samples ``[ends[i-1], ends[i]]``, bucket 0 from sample 0, and holds
-    ``cum[i] - cum[i-1]`` delta-run bytes. Built one block header at a time
-    (:meth:`add`); a bucket merges blocks, so the bytes it charges a window are never
-    fewer than the blocks it covers."""
-
-    __slots__ = ("ends", "cum", "_e", "_b", "_per", "_n", "_acc", "_end")
-
-    def __init__(self) -> None:
-        self._e: List[int] = []
-        self._b: List[int] = []
-        self._per = 1                     # blocks per bucket
-        self._n = 0                       # blocks in the open bucket
-        self._acc = 0
-        self._end = 0
-        self.ends = np.zeros(0, dtype=np.uint64)
-        self.cum = np.zeros(0, dtype=np.int64)
-
-    def add(self, b_end: int, nbytes: int) -> None:
-        self._acc += int(nbytes)
-        self._end = int(b_end)
-        self._n += 1
-        if self._n == self._per:
-            self._close()
-
-    def _close(self) -> None:
-        self._e.append(self._end)
-        self._b.append(self._acc)
-        self._n = self._acc = 0
-        if len(self._e) >= 2 * _INDEX_BUCKETS:
-            self._e = self._e[1::2]
-            self._b = [x + y for x, y in zip(self._b[0::2], self._b[1::2])]
-            self._per *= 2
-
-    def finish(self) -> "_BlockIndex":
-        if self._n:
-            self._close()
-        self.ends = np.asarray(self._e, dtype=np.uint64)
-        self.cum = np.cumsum(np.asarray(self._b, dtype=np.int64))
-        self._e, self._b = [], []
-        return self
-
-    def bytes_overlapping(self, s0: int, s1: int) -> int:
-        """Delta-run bytes of the buckets a window decode reads for ``[s0, s1)``: every
-        one ending after `s0` and starting before `s1`, as
-        :func:`_decode_v3_window_streaming` skips and stops."""
-        if self.ends.size == 0 or s1 <= s0:
-            return 0
-        first = int(np.searchsorted(self.ends, np.uint64(max(0, s0)), side="right"))
-        # Bucket j starts at ends[j-1] (bucket 0 at 0), so buckets [0, stop) start
-        # before s1.
-        stop = 1 + int(np.searchsorted(self.ends[:-1], np.uint64(s1), side="left"))
-        if stop <= first:
-            return 0
-        return int(self.cum[stop - 1]) - (int(self.cum[first - 1]) if first else 0)
+            + chunk * _STREAM_DECODE_BYTES_PER_BYTE + _STREAM_FIXED_BYTES)
 
 
 @dataclass
 class SalWindowModel:
     """What a windowed open of a .sal costs, from one header walk of each channel:
     the capture's length in samples, the largest block's delta-run bytes, and each
-    channel's :class:`_BlockIndex`.
+    channel's :class:`saleae_v3.BlockIndex`.
 
     A window is priced by the blocks it decodes, not by its share of the capture: a
     v3 transition is at least one byte of delta run and at least one sample, so a
@@ -541,14 +475,16 @@ class SalWindowModel:
     the window)`` transitions in it. Shared by the loader's guard and the Open Capture
     probe.
 
-    A channel whose blob does not walk as a block chain (damaged, not v3, or empty) is
-    read whole by a windowed load: `whole_channels` maps it to its blob's bytes, and
-    :meth:`peak_bytes` charges it :func:`whole_channel_peak_bytes` whatever the window."""
+    A channel the header walk refuses is named in `notes`, and a load of it is refused; a
+    version-0 channel has no block chain, and a window of a capture holding one is read
+    whole (:attr:`SalCost.streamable`)."""
     span_samples: int = 0
     max_block_bytes: int = 0
-    channels: Dict[int, _BlockIndex] = field(default_factory=dict)
-    whole_channels: Dict[int, int] = field(default_factory=dict)
+    channels: Dict[int, saleae_v3.BlockIndex] = field(default_factory=dict)
     block_bytes: Dict[int, int] = field(default_factory=dict)   # each streamed channel's largest
+    # The import warnings the chains' headers give (saleae_v3.Chain.notes, saleae_v3.ends_note);
+    # a model taken by `of` carries none.
+    notes: List[str] = field(default_factory=list)
 
     def edge_bytes(self, s0: int, s1: int) -> int:
         """Upper bound on the in-window edge arrays of ``[s0, s1)``, summed over the
@@ -570,202 +506,20 @@ class SalWindowModel:
         return SalWindowModel(span_samples=self.span_samples,
                               max_block_bytes=max(big.values(), default=0),
                               channels=idx,
-                              whole_channels={ch: b for ch, b in self.whole_channels.items()
-                                              if ch in keep},
                               block_bytes=big)
 
     def peak_bytes(self, s0: int, s1: int) -> int:
-        """Rough peak of a windowed decode of ``[s0, s1)``: the streamed channels'
-        :func:`window_peak_bytes` plus :func:`whole_channel_peak_bytes` of each channel
-        in `whole_channels`."""
-        return (window_peak_bytes(self.edge_bytes(s0, s1), self.max_block_bytes)
-                + sum(whole_channel_peak_bytes(b) for b in self.whole_channels.values()))
+        """Rough peak of a windowed decode of ``[s0, s1)``: :func:`window_peak_bytes` of
+        the channels' edges in it."""
+        return window_peak_bytes(self.edge_bytes(s0, s1), self.max_block_bytes)
 
-
-# What reading an inflating zip member raises when its stream is damaged.
-_STREAM_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, OSError)
-
-
-def _stream_reason(exc: BaseException) -> str:
-    """The import-note wording for a zip member read that failed with `exc`."""
-    return f"the archive member cannot be read ({type(exc).__name__}: {exc})"
-
-
-def _read_head(fh, n: int, step: int = 1 << 12):
-    """``(bytes, exc)``: up to `n` bytes from the start of `fh`, read `step` bytes at a
-    time, and the stream error that ended the read early (None when it did not)."""
-    parts: List[bytes] = []
-    got = 0
-    try:
-        while got < n:
-            chunk = fh.read(min(step, n - got))
-            if not chunk:
-                break
-            parts.append(chunk)
-            got += len(chunk)
-    except _STREAM_ERRORS as exc:
-        return b"".join(parts), exc
-    return b"".join(parts), None
-
-
-def _v3_span_streaming(fh, size: int, want_start: bool = False,
-                       want_max_block: bool = False, want_index: bool = False,
-                       unreadable: Optional[list] = None):
-    """Last ``B_end`` of a v3 block chain, read by streaming the headers only.
-
-    Walks the chain from the start of the stream, seeking past each block's delta
-    payload instead of decoding (or even holding) it, so peak memory is one block
-    header and one candidate search step regardless of blob size, so it can measure a
-    file too big to open.
-
-    Returns 0 if no self-consistent chain tiles the stream exactly. The candidate
-    first-block offsets are the zero qwords inside the first
-    `saleae_binary.V3_CHAIN_START_SCAN` bytes, then those in the rest of the stream,
-    read `saleae_binary.V3_CANDIDATE_STEP` bytes at a time, and a candidate is accepted
-    by the same header checks as :func:`saleae_binary._find_v3_chain_start`, so the two
-    accept the same chains. With
-    ``want_start`` returns ``(chain_end, start_offset)`` instead — a caller that
-    then decodes needs the VALIDATED offset, because a real Logic 2 metadata header
-    contains several zero qwords that each look like a candidate first block and
-    only the full walk tells them apart. With ``want_max_block`` as well, returns
-    ``(chain_end, start_offset, largest block's delta-run bytes)``; with
-    ``want_index``, ``(chain_end, start_offset, largest block's delta-run bytes,
-    _BlockIndex)``.
-
-    `unreadable`, when a list, lets a stream that cannot be read to its end (a deflate
-    or CRC failure) end the chain rather than the walk. When no candidate tiles the
-    stream and the stream fails to read to its end, the candidate that walked the most
-    block headers before its chain broke is the chain: its end is its last header's
-    ``B_end``, and ``(readable_end, reason)`` is appended to `unreadable`, where
-    `readable_end` is that last block's ``A_start`` (the blocks ending by then were read
-    and passed the header checks). A chain that breaks in a stream that reads whole is
-    no chain. Without `unreadable` a stream error propagates.
-    """
-    fail = ((0, -1, 0, _BlockIndex().finish()) if want_index
-            else (0, -1, 0) if want_max_block else ((0, -1) if want_start else 0))
-    if unreadable is None:
-        head, head_exc = fh.read(saleae_binary.V3_CHAIN_START_SCAN), None
-    else:
-        head, head_exc = _read_head(fh, saleae_binary.V3_CHAIN_START_SCAN)
-    if len(head) < 16 or head[:8] != saleae_binary.SALEAE_MAGIC:
-        return fail
-    if int.from_bytes(head[8:12], "little") not in saleae_binary.V3_LIKE_VERSIONS:
-        return fail
-    hdr_len = saleae_binary._V3_BLOCK_HEADER
-    bc_off = saleae_binary._V3_BYTECOUNT_OFF
-
-    def result(o0, chain_end, big, index):
-        if index is not None:
-            return int(chain_end), o0, int(big), index.finish()
-        if want_max_block:
-            return int(chain_end), o0, int(big)
-        return (int(chain_end), o0) if want_start else int(chain_end)
-
-    # With `unreadable`: the walk that read the most blocks before its chain broke, as
-    # (blocks, readable_end, start, last B_end, largest run, index).
-    best: list = []
-
-    def broke(o0, n, prev_a, prev_b, big, index):
-        if unreadable is not None and n and (not best or n > best[0]):
-            best[:] = [n, int(prev_a), o0, prev_b, big, index]
-
-    def walk(o0, buf, base):
-        """The result for a chain starting at `o0`, or None; `buf` holds the stream's
-        bytes from `base`, and a header outside it is read from the stream."""
-        pos, prev_a, prev_b, big, n = o0, 0, None, 0, 0
-        index = _BlockIndex() if want_index else None
-        while pos + hdr_len <= size:
-            r = pos - base
-            if r + hdr_len > len(buf):                          # need more bytes
-                try:
-                    fh.seek(pos)
-                    chunk = fh.read(hdr_len)
-                except _STREAM_ERRORS:
-                    if unreadable is None:
-                        raise
-                    broke(o0, n, prev_a, prev_b, big, index)
-                    return None
-                if len(chunk) < hdr_len:
-                    broke(o0, n, prev_a, prev_b, big, index)
-                    return None
-                r, hdr = 0, chunk
-            else:
-                hdr = buf
-            a = int.from_bytes(hdr[r:r + 8], "little")
-            b = int.from_bytes(hdr[r + 8:r + 16], "little")
-            cnt = int.from_bytes(hdr[r + bc_off:r + bc_off + 8], "little")
-            body = pos + hdr_len
-            if b < a or body + cnt > size or (prev_b is None and a != 0) or \
-               (prev_b is not None and a != prev_b):
-                broke(o0, n, prev_a, prev_b, big, index)
-                return None
-            if prev_b is None and b == a and body + cnt != size:
-                return None
-            prev_a, prev_b, pos, big, n = a, b, body + cnt, max(big, cnt), n + 1
-            if index is not None:
-                index.add(b, cnt)
-        if pos != size or prev_b is None:
-            broke(o0, n, prev_a, prev_b, big, index)
-            return None
-        return result(o0, prev_b, big, index)
-
-    def damaged():
-        """The longest broken walk when the stream cannot be read to its end, else
-        `fail`: a chain that breaks in a stream that reads whole is malformed."""
-        exc = head_exc
-        if exc is None and best:
-            try:
-                fh.seek(0)
-                while fh.read(1 << 20):
-                    pass
-            except _STREAM_ERRORS as e:
-                exc = e
-        if exc is None or not best:
-            if exc is not None and unreadable is None:
-                raise exc
-            return fail
-        assert unreadable is not None
-        _n, readable_end, o0, chain_end, big, index = best
-        unreadable.append((readable_end, _stream_reason(exc)))
-        return result(o0, chain_end, big, index)
-
-    split = len(head) - hdr_len + 1
-    if head_exc is not None:
-        fh.seek(0)                          # a header past `head` is read afresh
-    for o0 in saleae_binary.v3_zero_qwords(head, 16, split):
-        got = walk(o0, head, 0)
-        if got is not None:
-            return got
-    if head_exc is not None:
-        return damaged()
-    step = saleae_binary.V3_CANDIDATE_STEP
-    pos = max(16, split)
-    while pos + hdr_len <= size:                     # past the prefix, a step at a time
-        try:
-            fh.seek(pos)
-            chunk = fh.read(step + hdr_len - 1)
-        except _STREAM_ERRORS:
-            if unreadable is None:
-                raise
-            return damaged()
-        if len(chunk) < hdr_len:
-            break
-        for o in saleae_binary.v3_zero_qwords(chunk, 0, min(step, len(chunk) - hdr_len + 1)):
-            got = walk(pos + o, chunk, pos)
-            if got is not None:
-                return got
-        pos += step
-    return damaged() if unreadable is not None else fail
 
 def _v3_chains(path: str, info: "SalInfo", channels: Sequence[int]) -> Dict[int, tuple]:
-    """``{channel: (chain_end, start_offset, largest block's run bytes, _BlockIndex,
-    blob bytes, unreadable)}`` from one header walk of each channel's blob
-    (:func:`_v3_span_streaming`); ``(0, -1, 0, empty index, blob bytes, None)`` for a
-    blob that is not a v3 chain or cannot be read, with blob bytes 0 when its size cannot
-    be read either. `unreadable` is None, or ``(readable_end, reason)`` for a member whose
-    stream cannot be read past sample `readable_end`; its chain ends at the last block
-    header read. A windowed load walks each channel once and hands the result to both
-    the guard and the decode."""
+    """``{channel: (chain, blob bytes)}`` from one header walk of each channel's blob
+    (:func:`saleae_v3.walk_headers`). Where the walk raises, the chain is its exception
+    (:func:`_version_0` tells a version-0 blob, which has none), with blob bytes 0 when the
+    blob's size cannot be read either. A windowed load walks each channel once and hands the
+    result to both the guard and the decode."""
     out: Dict[int, tuple] = {}
     with zipfile.ZipFile(path) as z:
         for ch in channels:
@@ -773,30 +527,61 @@ def _v3_chains(path: str, info: "SalInfo", channels: Sequence[int]) -> Dict[int,
             try:
                 name = info.digital_files[ch]
                 size = int(z.getinfo(name).file_size)
-                cut: List[tuple] = []
                 with z.open(name) as fh:
-                    walked = tuple(_v3_span_streaming(fh, size, want_start=True,
-                                                      want_index=True, unreadable=cut))
-                out[ch] = walked + (size, cut[0] if cut else None)
-            except Exception:
-                out[ch] = (0, -1, 0, _BlockIndex().finish(), size, None)
+                    out[ch] = (saleae_v3.walk_headers(saleae_v3.StreamSource(fh, size),
+                                                      f"digital ch{ch}"), size)
+            except (ValueError, KeyError, RuntimeError, NotImplementedError,
+                    saleae_binary.UnsupportedSaleaeVersion, *saleae_v3.STREAM_ERRORS) as exc:
+                out[ch] = (exc, size)
     return out
 
 
-def _streams(chain: tuple) -> bool:
-    """True when :func:`_decode_v3_window_streaming` decodes the channel from its
-    walked `chain`; otherwise a windowed load reads its blob whole."""
-    return chain[0] > 0 and chain[1] >= 0
+def _version_0(walked) -> bool:
+    """Whether a header walk's outcome (`walked`, a chain or the walk's exception) is a
+    version-0 blob, which has no block chain and is read whole."""
+    return (type(walked) is saleae_binary.UnsupportedSaleaeVersion
+            and walked.version == 0)
+
+
+def _refusal(ch: int, walked: BaseException) -> str:
+    """The import warning for channel `ch`, whose header walk raised `walked`."""
+    if isinstance(walked, (ValueError, saleae_binary.UnsupportedSaleaeVersion)):
+        return str(walked)
+    return f"digital ch{ch}: {saleae_v3.stream_reason(walked)}"
 
 
 def _model_from_chains(chains: Dict[int, tuple]) -> SalWindowModel:
-    walked = {ch: c for ch, c in chains.items() if _streams(c)}
-    return SalWindowModel(span_samples=max((c[0] for c in chains.values()), default=0),
-                          max_block_bytes=max((c[2] for c in walked.values()), default=0),
-                          channels={ch: c[3] for ch, c in walked.items()},
-                          whole_channels={ch: int(c[4]) for ch, c in chains.items()
-                                          if not _streams(c)},
-                          block_bytes={ch: int(c[2]) for ch, c in walked.items()})
+    walked = {ch: c for ch, (c, _size) in sorted(chains.items())
+              if isinstance(c, saleae_v3.Chain)}
+    notes = [_refusal(ch, c) for ch, (c, _size) in sorted(chains.items())
+             if isinstance(c, BaseException) and not _version_0(c)]
+    notes += [n for ch, c in walked.items() for n in c.notes(f"digital ch{ch}")]
+    end = saleae_v3.ends_note([(f"digital ch{ch}", c.end_sample) for ch, c in walked.items()])
+    return SalWindowModel(span_samples=max((c.end_sample for c in walked.values()), default=0),
+                          max_block_bytes=max((c.largest_run for c in walked.values()),
+                                              default=0),
+                          channels={ch: c.index for ch, c in walked.items()},
+                          block_bytes={ch: int(c.largest_run) for ch, c in walked.items()},
+                          notes=notes + ([end] if end else []))
+
+
+def v0_spans(path: str, info: "SalInfo") -> Dict[int, tuple]:
+    """``{channel: saleae_binary.stored_span of its blob}`` for each version-0 digital
+    channel of `path` (`info` from :func:`read_info`), read from the member's header and its
+    first and last stored times. Raises as stored_span does, and ValueError for an archive
+    that cannot be read."""
+    out: Dict[int, tuple] = {}
+    with _zip_errors(path), zipfile.ZipFile(path) as z:
+        for ch, name in sorted(info.digital_files.items()):
+            with z.open(name) as fh:
+                head = fh.read(12)
+                if (len(head) < 12 or head[:8] != saleae_binary.SALEAE_MAGIC
+                        or head[8:12] != bytes(4)):
+                    continue
+                fh.seek(0)
+                out[ch] = saleae_binary.stored_span(fh, z.getinfo(name).file_size,
+                                                    f"digital ch{ch}")
+    return out
 
 
 def window_model(path: str, channels: Optional[Sequence[int]] = None) -> SalWindowModel:
@@ -847,41 +632,91 @@ def _whole_number(value) -> Optional[int]:
 def _zip_errors(path: str, what: str = "a .sal capture"):
     """Raise ValueError naming `path` for what a damaged zip, blob or meta.json raises
     (a bad archive, a corrupt deflate stream, a missing entry, an unreadable or too deeply
-    nested meta.json, a read error), so the caller sees the file and not the codec. A
-    path that is missing or cannot be opened (FileNotFoundError, PermissionError,
-    IsADirectoryError) and a ValueError pass through."""
+    nested meta.json, a read error), so the caller sees the file and not the codec. An
+    OSError naming a file (the path cannot be opened: missing, a directory, no permission,
+    a link loop, a name too long, a path through a file) and a ValueError pass through."""
     try:
         yield
-    except (FileNotFoundError, PermissionError, IsADirectoryError):
-        raise
-    except (zipfile.BadZipFile, zlib.error, OSError, EOFError, KeyError, RuntimeError,
+    except OSError as e:
+        if e.filename is not None:
+            raise
+        raise ValueError(f"{path}: cannot read as {what} ({type(e).__name__}: {e})") from None
+    except (zipfile.BadZipFile, zlib.error, EOFError, KeyError, RuntimeError,
             NotImplementedError, OverflowError) as e:     # RuntimeError: encrypted, too deep
         reason = e.args[0] if isinstance(e, KeyError) and e.args else e
         raise ValueError(f"{path}: cannot read as {what} "
                          f"({type(e).__name__}: {reason})") from None
 
 
+# The fixed prefix of a Logic-written version-3/4 digital blob, through its sample rate:
+# magic, version (8), type (12), the metadata flag (16, 1) and the f64 rate (17).
+_RATE_PREFIX = struct.Struct("<8sIIBd")
+
+
+def _header_rate(prefix: bytes) -> tuple:
+    """``(rate, note)`` a digital member's first `_RATE_PREFIX.size` bytes declare. A
+    prefix of the Logic layout (version 3 or 4, digital type, flag 1) gives its rate when
+    that is a whole number of hertz from 1 to `MAX_RATE_HZ`, else a note and no rate; any
+    other prefix (version 0, a blob with no metadata) declares no rate."""
+    if len(prefix) < _RATE_PREFIX.size:
+        return None, None
+    magic, version, ctype, flag, rate = _RATE_PREFIX.unpack_from(prefix)
+    if (magic != saleae_binary.SALEAE_MAGIC or version not in saleae_binary.V3_LIKE_VERSIONS
+            or ctype != saleae_binary.V3_TYPE_DIGITAL or flag != 1):
+        return None, None
+    whole = _whole_number(rate)
+    if whole is None or not 1 <= whole <= MAX_RATE_HZ:
+        return None, (f"its header's sample rate {rate!r} is not a whole number of hertz "
+                      f"from 1 to {MAX_RATE_HZ:,.0f}")
+    return whole, None
+
+
 def read_info(path: str) -> SalInfo:
-    """The sample rate, digital channels and import notes of a .sal's meta.json. A file
-    that is not a readable zip with a JSON meta.json raises ValueError naming it."""
+    """The declared sample rate (`timebase.declared_rate`), digital channels and import notes
+    of a .sal, from its meta.json and the fixed prefix of each digital member
+    (:func:`_header_rate`). A file that is not a readable zip with a JSON meta.json raises
+    ValueError naming it; a member whose prefix cannot be read is noted and declares no
+    rate."""
     with _zip_errors(path):
         with zipfile.ZipFile(path) as z:
             with z.open("meta.json") as fh:
                 raw = fh.read(_META_MAX_BYTES + 1)
             names = set(z.namelist())
-        if len(raw) > _META_MAX_BYTES:
-            raise ValueError(f"{path}: meta.json is larger than {_META_MAX_BYTES:,} bytes")
-        try:
-            meta = json.loads(raw)
-        except ValueError as e:                    # not JSON, not UTF-8, a huge integer
-            raise ValueError(f"{path}: meta.json is not readable JSON ({e})") from None
-        del raw
+            info = _read_meta(path, raw, names)
+            del raw
+            for ch in info.channels:
+                try:
+                    with z.open(info.digital_files[ch]) as fh:
+                        prefix = fh.read(_RATE_PREFIX.size)
+                except saleae_v3.STREAM_ERRORS + (RuntimeError, NotImplementedError) as e:
+                    info.notes.append(f"digital ch{ch}: {saleae_v3.stream_reason(e)}; its "
+                                      f"header gives no rate")
+                    continue
+                rate, note = _header_rate(prefix)
+                if note:
+                    info.rate_notes.append(f"digital ch{ch}: {note}")
+                if rate is not None:
+                    info.header_rates[ch] = rate
+    info.sample_rate_hz, info.decided = declared_rate(info.meta_rate_hz, info.header_rates)
+    return info
+
+
+def _read_meta(path: str, raw: bytes, names: set) -> SalInfo:
+    """The SalInfo meta.json gives (`raw`, of an archive holding `names`), its rate
+    meta.json's alone, with a rate note for a rate field that is no rate."""
+    if len(raw) > _META_MAX_BYTES:
+        raise ValueError(f"{path}: meta.json is larger than {_META_MAX_BYTES:,} bytes")
+    try:
+        meta = json.loads(raw)
+    except ValueError as e:                        # not JSON, not UTF-8, a huge integer
+        raise ValueError(f"{path}: meta.json is not readable JSON ({e})") from None
     notes: List[str] = []
+    rate_notes: List[str] = []
     rate_raw = _dig(meta, "data", "legacySettings", "sampleRate", "digital", default=0)
     sample_rate = _whole_number(rate_raw or 0)
     if sample_rate is None or not 0 <= sample_rate <= MAX_RATE_HZ:
-        notes.append(f"meta.json sampleRate {rate_raw!r:.60} is not a whole number of hertz "
-                     f"from 1 to {MAX_RATE_HZ:,.0f}; the file gives no sample rate")
+        rate_notes.append(f"meta.json sampleRate {rate_raw!r:.60} is not a whole number of "
+                          f"hertz from 1 to {MAX_RATE_HZ:,.0f}")
         sample_rate = 0
     # binData[i] maps a per-channel file to its device channel & type. It mixes
     # Digital and Analog entries (and the file name isn't positional), so key off
@@ -930,375 +765,36 @@ def read_info(path: str) -> SalInfo:
                          "numbers are taken from the digital-N.bin file names")
     channels = sorted(digital_files)
     return SalInfo(sample_rate_hz=sample_rate, digital_files=digital_files, channels=channels,
-                   notes=notes)
-
-
-# Offset of the first transition block in a MINIMAL v3 blob: `<SALEAE>` + version + type
-# and nothing else (saleae_binary.build_channel_v3). Every Logic-shaped writer puts a
-# metadata header before the chain, so a first-block offset past this one is the signal
-# that the blob's per-block `level` fields were actually filled in — 51 bytes for
-# build_logic2_channel_v3. See _decode_v3_window_streaming.
-_V3_MINIMAL_FIRST_BLOCK = len(saleae_binary.SALEAE_MAGIC) + 8
-
-
-class _UnstampedBlockLevels(Exception):
-    """A v3 blob whose per-block `level` fields can't be trusted, so a window's opening
-    line level has to come from the decoded parity of every preceding block instead.
-
-    Raised by :func:`_decode_v3_window_streaming` under ``trust_levels=True`` when the
-    skipped blocks show no evidence of being stamped. The caller retries the same window
-    with ``trust_levels=False``. See that function for the fast path."""
-
-
-def _decode_v3_window_streaming(fh, size: int, s0: int, s1: int, label: str,
-                                trust_levels: bool = True, chain=None,
-                                bad_after: Optional[list] = None):
-    """Decode a v3 window straight from the zip stream, never holding the blob.
-
-    Unlike :func:`saleae_binary.parse_channel_v3_window`, which needs the whole
-    inflated blob in memory, the entry is inflated sequentially and each block is either
-    **skipped** as it streams past or decoded when it overlaps the window, a
-    `_STREAM_CHUNK` of its delta run at a time. Peak memory is therefore one chunk's
-    decode plus the window's own edges, whatever the block size. Inflating is
-    sequential, so the time taken grows with the window's END, not its length, and with
-    the whole blob when `bad_after` is given.
-
-    A skipped block contributes only the LINE LEVEL at the window's start. With
-    ``trust_levels`` that bit comes from the block headers: each header carries `level`,
-    the line state at that block's START, and the block containing s0 is decoded anyway
-    because it overlaps the window, so its own transitions give the level at s0 and no
-    earlier block is decoded. Cost then scales with the window, not its start offset.
-    A skipped block's transitions are counted by decoding its run
-    (:func:`_count_and_discard`).
-
-    ``trust_levels=False`` derives the level from the decoded parity of every preceding
-    block, O(start offset). Levels are trusted only when a METADATA HEADER precedes the
-    chain: :func:`saleae_binary.build_channel_v3` — the minimal internal test writer —
-    stamps 0 for every non-first block and puts its first block at offset
-    ``_V3_MINIMAL_FIRST_BLOCK`` (magic + version + type, nothing else), while every
-    Logic-shaped blob carries the header Logic needs first — 51 bytes for
-    :func:`saleae_binary.build_logic2_channel_v3`. The level VALUES cannot be the
-    signal: with an even block size and a low initial state every block legitimately
-    starts at 0. An unrecognised blob raises :class:`_UnstampedBlockLevels` and the
-    caller retries by parity.
-
-    Every block that is decoded is checked as the whole-file reader checks it (no delta
-    code too long for int64, deltas summing to the header's span) and raises
-    :class:`saleae_binary.MalformedSaleaeV3` if it fails. A block that overlaps the
-    window is decoded to its end, past the window's end too. A block skipped on the
-    strength of its header is not decoded, so it is not checked.
-
-    `bad_after`, when a list, has the blocks after the window checked the same way, one
-    at a time (:func:`_check_blocks_after`): each that fails appends
-    ``(A_start, B_end, reason)`` to it rather than raising. Without it, decoding stops
-    at the first block past the window.
-
-    `chain` is ``(chain_end, start_offset)`` from :func:`_v3_span_streaming` when the
-    caller has walked the chain already; otherwise this walks it, then seeks back to 0.
-
-    Returns ``(initial_state_at_s0, transition_samples)`` on the ORIGINAL timeline,
-    matching parse_channel_v3_window; ``None`` if the blob isn't a v3 chain (the
-    caller then falls back to the in-memory path).
-    """
-    hdr_len = saleae_binary._V3_BLOCK_HEADER
-    bc_off = saleae_binary._V3_BYTECOUNT_OFF
-    lvl_off = saleae_binary._V3_LEVEL_OFF
-    # Take the VALIDATED chain start from the header walk: a real Logic 2 metadata
-    # header holds several zero qwords that look like a first block.
-    if chain is None:
-        chain = _v3_span_streaming(fh, size, want_start=True)
-        fh.seek(0)
-    chain_end, start = chain[0], chain[1]
-    if chain_end <= 0 or start < 0:
-        return None
-    # A metadata header before the chain means a Logic-shaped writer, which stamps every
-    # block's level. Nothing else here may assume the levels are real.
-    stamped = start > _V3_MINIMAL_FIRST_BLOCK
-    limit = min(int(s1), chain_end)
-    _skip(fh, start)                                  # discard the metadata header
-    pos, parity = start, 0
-    kept: List[np.ndarray] = []           # in-window positions, int64, per decoded chunk
-    initial = None          # line level at capture start, from the first block's header
-    level = None            # line level AT s0, from the header of the block containing it
-    skipped = 0             # blocks that ended at or before s0
-    after = None            # (A_start, B_end, byte count) of a header read past the window
-    prev_b = 0              # B_end of the last block read
-    while pos + hdr_len <= size:
-        try:
-            h = fh.read(hdr_len)
-        except _STREAM_ERRORS as exc:
-            # The previous block's run was read whole: a header past the window that
-            # cannot be read is reported with the bad blocks, one inside it is refused.
-            if bad_after is None or prev_b < limit:
-                raise
-            bad_after.append((prev_b, prev_b, _stream_reason(exc)))
-            pos = size
-            break
-        if len(h) < hdr_len:
-            break
-        a = int.from_bytes(h[0:8], "little")
-        b = int.from_bytes(h[8:16], "little")
-        lvl = int.from_bytes(h[lvl_off:lvl_off + 2], "little") & 1
-        cnt = int.from_bytes(h[bc_off:bc_off + 8], "little")
-        if initial is None:
-            initial = lvl
-        body = pos + hdr_len
-        if b < a or body + cnt > size:
-            pos = size                                # nothing after it is a block
-            break
-        if b <= s0:
-            skipped += 1
-            if trust_levels and stamped:
-                _skip(fh, cnt)                        # no decode: the level is in a header
-            else:
-                parity ^= _count_and_discard(fh, cnt, drop_last=(b >= chain_end),
-                                             span=(a, b), label=label) & 1
-        elif a >= limit:
-            after = (a, b, cnt)                       # the first block past the window
-            break
-        else:
-            crossed = _decode_overlap(fh, cnt, a, b, s0, limit, label, kept)
-            parity ^= crossed
-            if level is None and trust_levels and stamped:
-                # This block spans s0, so its own header level plus the transitions it
-                # holds before s0 give the level at s0 -- no earlier block involved.
-                level = lvl ^ crossed
-        pos, prev_b = body + cnt, b
-    if trust_levels and not stamped and skipped:
-        # No metadata header, so the per-block levels may be zeros the writer never filled
-        # in. Guessing would invert the line level silently; hand it to the parity walk.
-        raise _UnstampedBlockLevels(label)
-    if level is None:
-        # Either the parity walk ran (its accumulated bit IS the answer), or no block
-        # overlapped the window at all -- it sits past the last transition. In the latter
-        # case the fast path has no bit to offer, so ask for the walk.
-        if trust_levels and stamped and skipped:
-            raise _UnstampedBlockLevels(label)
-        level = (initial or 0) ^ parity
-    if bad_after is not None and pos < size:
-        _check_blocks_after(fh, size, pos, after, label, bad_after, prev_b)
-    samples = (np.concatenate(kept) if len(kept) > 1
-               else (kept[0] if kept else np.zeros(0, dtype=np.int64)))
-    kept.clear()
-    # Every kept position is > s0 >= 0, so the int64 bits ARE the uint64 value: a view,
-    # not a copy.
-    return bool(level), np.ascontiguousarray(samples).view(np.uint64)
-
-
-def _skip(fh, n: int, chunk: int = 1 << 20) -> None:
-    """Consume `n` bytes from a (possibly non-seekable) stream without keeping them."""
-    while n > 0:
-        got = fh.read(min(n, chunk))
-        if not got:
-            return
-        n -= len(got)
-
-
-def _stream_deltas(fh, nbytes: int, label: str):
-    """Yield the next `nbytes` of delta run as ``(int64 deltas, last)`` pairs, one per
-    `_STREAM_CHUNK` read, so the working set is one chunk whatever the block's size;
-    `last` is True on the pair that ends the run.
-
-    Each chunk is cut at a code boundary and the rest carried into the next. With the
-    native decoder the cut follows the chunk's last byte below 0x40, which always ends
-    a code (a single-byte code or a terminal digit); a chunk with no such byte, and
-    every chunk without the native decoder, goes through
-    :func:`saleae_binary._v3_decode_block_np`, which finds the last complete code
-    itself. A chunk holding a code too long for int64 raises
-    :class:`saleae_binary.MalformedSaleaeV3`, as does a stream that ends before
-    `nbytes`. The carry holds the start of an unfinished code, so a run of interior
-    bytes that crosses a chunk boundary is seen whole.
-    """
-    native = saleae_binary._native_v3
-    left = int(nbytes)
-    carry = b""
-    while left > 0 or carry:
-        take = min(left, _STREAM_CHUNK)
-        got = fh.read(take) if take else b""
-        if len(got) < take:
-            raise saleae_binary.MalformedSaleaeV3(label, "the delta run ends early")
-        left -= take
-        chunk = carry + got if carry else got
-        bb = np.frombuffer(chunk, np.uint8)
-        if saleae_binary._v3_has_overlong_code(bb):
-            raise saleae_binary.MalformedSaleaeV3(
-                label, "a delta code too long for int64")
-        used = bb.size
-        if native is not None and left:
-            ends = bb < 0x40
-            used = bb.size - int(np.argmax(ends[::-1])) if ends.any() else 0
-            del ends
-        if native is not None and used:
-            deltas = native(bb, 0, used)
-        else:
-            deltas, used = saleae_binary._v3_decode_block_np(bb, left == 0)
-        carry = chunk[used:]
-        if deltas.size:
-            yield deltas, (left == 0 and not carry)
-
-
-def _decode_overlap(fh, cnt: int, a: int, b: int, s0: int, limit: int, label: str,
-                    kept: list) -> int:
-    """Decode a block that overlaps the window to its end, appending its in-window
-    positions (int64, strictly between s0 and `limit`) to `kept`.
-
-    Returns the parity of its transitions at or before s0. The block must sum to its
-    header's span, and positions never pass `b`; either failure raises
-    :class:`saleae_binary.MalformedSaleaeV3`. The block's last delta may be the gap to
-    capture end (the chain's phantom edge at `b`), which `limit` excludes."""
-    base = int(a)
-    crossed = 0
-    for deltas, _last in _stream_deltas(fh, cnt, label):
-        p = np.cumsum(deltas)
-        del deltas
-        p += base
-        base = int(p[-1])
-        if base > b:
-            raise saleae_binary.MalformedSaleaeV3(
-                label, f"a block decodes past its header's end sample {b}")
-        crossed ^= int(np.count_nonzero(p <= s0)) & 1
-        if int(p[0]) < limit:
-            sel = p[(p > s0) & (p < limit)]
-            if sel.size:
-                kept.append(sel)
-        del p
-    if base != b:
-        raise saleae_binary.MalformedSaleaeV3(
-            label, f"a block decodes to {base - a} samples, its header says {b - a}")
-    return crossed
-
-
-class _CountingReader:
-    """`fh` with `count`, the bytes read through it since `count` was last set."""
-
-    __slots__ = ("_fh", "count")
-
-    def __init__(self, fh) -> None:
-        self._fh = fh
-        self.count = 0
-
-    def read(self, n: int) -> bytes:
-        got = self._fh.read(n)
-        self.count += len(got)
-        return got
-
-
-def _check_blocks_after(fh, size: int, pos: int, first, label: str, bad: list,
-                        prev_b: int = 0) -> None:
-    """Check each block from offset `pos` to the end of the blob as the whole-file reader
-    does, one block's run at a time, a `_STREAM_CHUNK` of it in memory
-    (:func:`_count_and_discard`). `first` is ``(A_start, B_end, byte count)`` when the
-    header at `pos` has already been read, else None; `prev_b` is the ``B_end`` of the
-    block before `pos`. A block that fails appends ``(A_start, B_end, reason)`` to `bad`
-    and the check goes on with the next block; a header whose run passes the blob's end
-    ends it, and so does a stream that cannot be read further, appending the block it
-    was reading."""
-    hdr_len = saleae_binary._V3_BLOCK_HEADER
-    bc_off = saleae_binary._V3_BYTECOUNT_OFF
-    reader = _CountingReader(fh)
-    a = b = prev_b
-    try:
-        while True:
-            if first is None:
-                if pos + hdr_len > size:
-                    return
-                a = b = prev_b
-                h = fh.read(hdr_len)
-                if len(h) < hdr_len:
-                    return
-                a = int.from_bytes(h[0:8], "little")
-                b = int.from_bytes(h[8:16], "little")
-                cnt = int.from_bytes(h[bc_off:bc_off + 8], "little")
-            else:
-                (a, b, cnt), first = first, None
-            body = pos + hdr_len
-            if b < a or body + cnt > size:
-                return
-            reader.count = 0
-            try:
-                _count_and_discard(reader, cnt, drop_last=False, span=(a, b), label=label)
-            except saleae_binary.MalformedSaleaeV3 as exc:
-                bad.append((a, b, exc.detail))
-                _skip(fh, cnt - reader.count)
-            pos, prev_b = body + cnt, b
-    except _STREAM_ERRORS as exc:
-        bad.append((a, b, _stream_reason(exc)))
-
-
-def _count_and_discard(fh, nbytes: int, drop_last: bool, span=None, label: str = "") -> int:
-    """Number of transitions in the next `nbytes` of delta run, discarding the bytes.
-
-    A skipped block contributes only its level PARITY, so only the delta count is
-    needed. It is the decoded count, a `_STREAM_CHUNK` at a time (`_stream_deltas`): a
-    code's last byte is not the only byte below 0x80 (encode_v3_delta(65) ==
-    b"\\x40\\x40").
-
-    `drop_last` excludes the chain's trailing gap-to-capture-end delta, which is not a
-    real transition. `span` is the block header's ``(A_start, B_end)``: when given, the
-    deltas must sum to ``B_end - A_start`` or :class:`saleae_binary.MalformedSaleaeV3`
-    is raised."""
-    n = 0
-    total = 0
-    for deltas, _last in _stream_deltas(fh, nbytes, label):
-        n += int(deltas.size)
-        total += int(deltas.sum())
-    if span is not None and total != int(span[1]) - int(span[0]):
-        raise saleae_binary.MalformedSaleaeV3(
-            label, f"a block decodes to {total} samples, its header says "
-                   f"{int(span[1]) - int(span[0])}")
-    return n - 1 if (drop_last and n) else n
+                   notes=notes, rate_notes=rate_notes, meta_rate_hz=sample_rate)
 
 
 def _decode_channel(data: bytes, label: str, window=None, src: str = ""):
-    """Decode one digital-N blob to (initial_state, times_s, samples, begin_time).
+    """Decode one digital-N blob to (initial_state, times_s, samples, begin_time, end).
 
-    For version 0 `times_s` is the transition times in seconds and `begin_time` is
-    the recorded capture-start time (`samples` is None); for version 3 `samples` is
-    the transition sample numbers, already measured from capture start (`times_s` is
-    None, `begin_time` 0.0). The v0 seconds→samples conversion is deferred to
-    load_capture so v0 and v3 channels can share ONE capture-start origin: a v3
-    channel's sample 0 IS the v0 begin_time, and pre-trigger begin_times are negative
-    and would wrap through the uint64 cast. Raises UnsupportedSaleaeVersion for any
-    other version. With `src`, a v0 blob holding bytes past the transitions its header
-    counts is an import warning of `src`, as for a .bin pair.
-
-    `window` is an optional (start_sample, end_sample) pair. On v3 it is pushed down
-    into the block-chain walk so only overlapping blocks are decoded (see
-    saleae_binary.parse_channel_v3_window). v0 is a flat table with no block
-    index, so it decodes fully and slices after; that path
-    is bounded by the f64 table itself, which is already in memory."""
+    For version 0 `times_s` is the transition times in seconds, `begin_time` is the
+    recorded capture-start time and `end` the header's end time in seconds (None when it is
+    no bound; `samples` is None); for version 3 `end` is the chain's end sample and
+    `samples` is the transition sample numbers from capture start, strictly inside
+    `window` when one is given, and the initial state is the level at the window's start
+    (`times_s` is None, `begin_time` 0.0). The v0 seconds→samples conversion is deferred to
+    load_capture so v0 and v3 channels share ONE capture-start origin: a v3 channel's
+    sample 0 IS the v0 begin_time. Raises UnsupportedSaleaeVersion for any other version.
+    With `src`, the import warnings of the blob are warnings of `src`: a v0 blob holding
+    bytes past the transitions its header counts, and every note of the v3 decode."""
     version = saleae_binary.peek_version(data, label)
     if version == 0:
-        ch = saleae_binary.parse_channel(data, label)
+        ch = saleae_binary.parse_channel(data, f"{src}: {label}" if src else label)
         note = saleae_binary.trailing_bytes_note(len(data), ch.times_s.size)
-        if note and src:
-            import_notes.warn(src, f"{label}: {note}")
+        for text in (ch.notes + ([note] if note else [])) if src else ():
+            import_notes.warn(src, f"{label}: {text}")
         times = np.asarray(ch.times_s, dtype=np.float64)
-        return ch.initial_state, times, None, float(ch.begin_time)
+        return ch.initial_state, times, None, float(ch.begin_time), ch.end_time
     if version in saleae_binary.V3_LIKE_VERSIONS:
-        if window is not None:
-            samples = saleae_binary.parse_channel_v3_window(data, window[0], window[1], label)
-        else:
-            samples = saleae_binary.parse_channel_v3(data, label)
-        return samples.initial_state, None, samples.transition_samples, 0.0
+        got = saleae_v3.read_bytes(data, window=window, label=label)
+        for note in got.notes if src else ():
+            import_notes.warn(src, note)
+        return got.level_at_start, None, got.samples, 0.0, got.read.chain.end_sample
     raise saleae_binary.UnsupportedSaleaeVersion(version, label)
-
-
-_EDGE_CHUNK = 1 << 23      # v0 seconds->samples conversion block (~8M edges -> 64 MiB float64)
-
-
-def _times_to_edges(times: np.ndarray, origin: float, rate: float,
-                    step: int = _EDGE_CHUNK) -> np.ndarray:
-    """Convert v0 transition times (seconds) to uint64 edge samples in chunks.
-
-    Converting a block at a time keeps the float64 transient to one chunk while the
-    result is written straight into the uint64 output. Each chunk goes through
-    `timebase.to_samples`: ``round((times - origin) * rate)``, with `TimeRangeError`
-    raised for a time that is not a sample index at the rate."""
-    out = np.empty(times.size, dtype=np.uint64)
-    for i in range(0, times.size, step):
-        out[i:i + step] = to_samples(times[i:i + step], origin, rate)
-    return out
 
 
 def _gb(n: int) -> str:
@@ -1313,23 +809,18 @@ class SalTooLargeError(MemoryError):
     size: `peak` is the figure that was compared with `available`, the whole-file
     peak or, when `window` (start, end samples) was asked for, the window's.
     `streamed` is False when a window was asked for but the channels are read whole
-    whatever the window (a v0 blob, or no block chain that could be walked).
-    `whole_channels` lists the channels of a streamed window whose blob does not walk
-    as a block chain, so they are read whole and `peak` includes them. `cause` is the
-    failure that sent a streamed window read to the whole-channel read, when one did.
+    whatever the window (a v0 blob).
     """
 
     def __init__(self, path: str, cost: "SalCost", available: int,
                  peak: Optional[int] = None, window: Optional[tuple] = None,
-                 streamed: bool = True, whole_channels: Sequence[int] = (),
-                 cause: str = ""):
+                 streamed: bool = True):
         self.path = path
         self.cost = cost
         self.available = int(available)
         self.peak = int(cost.est_peak_bytes if peak is None else peak)
         self.window = None if window is None else (int(window[0]), int(window[1]))
         self.streamed = bool(streamed)
-        self.whole_channels = tuple(int(c) for c in whole_channels)
         if self.window is None:
             text = (f"{path}: {cost.summary()}, but only "
                     f"{available / 1e9:.1f} GB is available for one load. Open it again "
@@ -1340,17 +831,6 @@ class SalTooLargeError(MemoryError):
                     f"{available / 1e9:.1f} GB is available for one load, and these "
                     f"channels are read whole whatever the window. Free memory / use a "
                     f"machine with more RAM, or export a shorter capture.")
-            if cause:
-                text += f" (The streamed read of the window failed: {cause}.)"
-        elif self.whole_channels:
-            s0, s1 = self.window
-            names = ", ".join(str(c) for c in self.whole_channels)
-            text = (f"{path}: the window from sample {s0:,} to {s1:,} is estimated to "
-                    f"peak at ~{_gb(self.peak)}, but only {available / 1e9:.1f} GB is "
-                    f"available for one load. Channel {names} is read whole whatever "
-                    f"the window: its data does not walk as a block chain (the file "
-                    f"may be damaged). Export the capture again, or free memory / use "
-                    f"a machine with more RAM.")
         else:
             s0, s1 = self.window
             text = (f"{path}: the window from sample {s0:,} to {s1:,} is estimated to "
@@ -1435,11 +915,10 @@ def _check_window(src: str, window: tuple, span: int, rate: int) -> None:
 
 def _v0_clean(src: str, label: str, begin: float, times: Optional[np.ndarray]):
     """(begin time, transition times) of a decoded channel with the times that are not
-    finite dropped, each noted under `src`. A v0 channel's begin time that is not finite
-    raises ValueError naming the channel; a v3 channel (`times` None) is returned as is."""
+    finite dropped, each noted under `src`; a v3 channel (`times` None) is returned as
+    is."""
     if times is None:
         return begin, times
-    begin = require_finite(begin, f"{src}: {label}", "the header's begin time")
     times, gone, first = drop_nonfinite(times)
     if gone:
         import_notes.warn(src, f"{label}: {saleae_binary.skipped_times_note(gone, first)}")
@@ -1457,23 +936,26 @@ def _v0_ordered(src: str, label: str, times: Optional[np.ndarray]) -> Optional[n
     return times
 
 
-def _bad_after_note(label: str, bad: List[tuple], rate: int) -> str:
-    """The import warning for the blocks after a window that failed their check: `bad` is
-    what :func:`_check_blocks_after` appended."""
-    n, (a, _b, reason) = len(bad), bad[0]
-    return (f"{label}: {n:,} block{'s' if n != 1 else ''} after the window "
-            f"do{'' if n != 1 else 'es'} not decode{', the first' if n != 1 else ''} "
-            f"starting at sample {a:,} ({_seconds(a, rate):.9g} s): {reason}. The window "
-            f"decodes and is read; the capture after it is damaged")
+def rate_undecided(info: SalInfo) -> bool:
+    """Whether a .sal's declared rates give no rate that its times could decide: meta.json
+    gives none, the channels' headers disagree, and every digital channel's header gives a
+    rate (no version-0 member's times weigh them)."""
+    return (not info.sample_rate_hz and len(set(info.header_rates.values())) > 1
+            and all(ch in info.header_rates for ch in info.channels))
 
 
-def _unreadable_after_note(label: str, cut: tuple, rate: int) -> str:
-    """The import warning for an archive member that cannot be read past the window:
-    `cut` is the ``(readable_end, reason)`` of :func:`_v3_chains`."""
-    end, reason = cut
-    return (f"{label}: the capture cannot be read past sample {end:,} "
-            f"({_seconds(end, rate):.9g} s), after the window: {reason}. The window "
-            f"decodes and is read")
+def _refuse_rate(path: str, src: str, info: SalInfo) -> None:
+    """Warn the declared rates' notes, then raise ValueError: the file gives no rate. When
+    the channels' headers disagree, the error names each header's rate and Open Capture."""
+    for note in info.rate_notes + info.decided:
+        import_notes.warn(src, note)
+    if len(set(info.header_rates.values())) > 1:
+        named = ", ".join(f"digital ch{ch} {r:,} Hz" for ch, r in sorted(info.header_rates.items()))
+        raise ValueError(f"{path}: no digital sample rate in meta.json or in the channels' "
+                         f"headers, which disagree ({named}); set the sample rate in "
+                         f"{OPEN_CAPTURE}")
+    raise ValueError(f"{path}: no digital sample rate in meta.json or in the channels' "
+                     f"headers")
 
 
 def load_capture(path: str, clock_channel: int, data_channel: int,
@@ -1496,12 +978,15 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
     inside it are kept — on v3 the block chain is streamed, so memory scales with the
     window rather than the capture — and the returned Capture is REBASED so the window
     starts at sample 0 (matching Capture.subcapture, so every downstream sample number
-    is window-relative). A streamed v3 channel's blocks after the window are checked one
-    at a time as the whole-file reader checks them, so the time taken grows with the
-    file; a block that fails is an import warning, not a refusal, and so is an archive
-    member that cannot be read past the window (a deflate or CRC failure). A member that
-    cannot be read to the window's end raises ValueError naming the channel and the
-    sample its stream can be read to.
+    is window-relative). Every block of a v3 channel is decoded and checked, whole or by
+    window, before, inside and after it (saleae_v3), so a window's time grows with the
+    file: a block that fails outside the window is an import warning naming it, and so
+    is an archive member that cannot be read past the window (a deflate or CRC failure);
+    one inside it raises MalformedSaleaeV3. A member that cannot be read to the window's
+    end raises ValueError naming the channel and the sample its stream can be read to. A
+    block level that contradicts the transitions before it, a chain longer or shorter
+    than its header's block count, and two channels whose chains end at different
+    samples are import warnings.
 
     ``max_bytes`` caps the predicted peak memory. When the estimate exceeds it,
     :class:`SalTooLargeError` is raised before any blob is inflated. Pass 0 to
@@ -1510,6 +995,12 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
     decoded (:meth:`SalCost.window_peak_bytes`: the blocks the window overlaps), not
     the file size.
 
+    The rate is `sample_rate_hz` when given, else the declared rate (`read_info`,
+    `timebase.declared_rate`, its version-0 members' times weighing the declared rates),
+    whose notes are import warnings; with neither, ValueError. Version-0 times are read at
+    that rate through `timebase.infer_rate` (`saleae_binary.rate_reading`), which counts
+    every time off its grid and names the rate the times give when most of a channel is
+    off it.
     A v0 channel whose begin time is not finite raises ValueError naming the channel,
     and so does a time more than 2**63 samples from the capture start. Import warnings
     (import_notes) report meta.json channel entries that were skipped, v0 transition
@@ -1517,9 +1008,7 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
     grid or landing on one sample, v0 channels with different begin times, and a window
     that starts before the capture (read from sample 0) or runs past its end. A window
     whose end is not past its start raises ValueError, and so does a `sample_rate_hz` below
-    1 Hz, above `timebase.MAX_RATE_HZ` or not a number. A streamed window read that fails
-    unexpectedly is logged and the channel is read whole, after the memory guard has priced
-    that read.
+    1 Hz, above `timebase.MAX_RATE_HZ` or not a number.
     """
     info = read_info(path)
     src = import_notes.source_name(path)
@@ -1528,8 +1017,13 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
     if sample_rate_hz:
         check_rate(sample_rate_hz, path)
     rate = int(sample_rate_hz or info.sample_rate_hz)
-    if rate <= 0:
-        raise ValueError(f"{path}: no digital sample rate in meta.json")
+    # headers that disagree, with no meta.json rate, are decided by version-0 times or not at
+    # all; until the times are read, the windows are read at the highest header rate
+    undecided = rate <= 0 and len(set(info.header_rates.values())) > 1
+    if rate <= 0 and not undecided:
+        _refuse_rate(path, src, info)
+    if undecided:
+        rate = max(info.header_rates.values())
     for ch, role in ((clock_channel, "clock"), (data_channel, "data")):
         if ch not in info.digital_files:
             raise ValueError(f"{path}: {role} channel {ch} not in capture "
@@ -1542,14 +1036,17 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
     chains = (_v3_chains(path, info, [clock_channel, data_channel])
               if window is not None else {})
     if window is not None:
-        for ch, c in sorted(chains.items()):
-            cut = c[5]
+        for ch, (c, _size) in sorted(chains.items()):
+            if isinstance(c, BaseException) and not _version_0(c):
+                with _zip_errors(path):
+                    raise c
+            cut = c.unreadable if isinstance(c, saleae_v3.Chain) else None
             if cut is not None and int(window[1]) > cut[0]:
                 raise ValueError(
                     f"{path}: digital ch{ch} cannot be read past sample {cut[0]:,} "
                     f"({_seconds(cut[0], rate):.9g} s), inside the window: {cut[1]}. "
                     f"A window that ends by then opens")
-        _check_window(src, window, max((c[0] for c in chains.values()), default=0), rate)
+        _check_window(src, window, _model_from_chains(chains).span_samples, rate)
     # --- pre-flight memory guard -------------------------------------------------
     # Estimate from the zip directory (no inflation) and refuse when over budget. A
     # windowed v3 load streams the blob past instead of holding it, so its cost is
@@ -1560,68 +1057,41 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
         budget = memory_budget(max_bytes)
         peak = cost.est_peak_bytes
         streamed = False
-        unwalked: List[int] = []
         if window is not None:
             model = _model_from_chains(chains)
             streamed = cost.streamable and model.span_samples > 0
             if streamed:
                 peak = cost.window_peak_bytes(model, window)
-                unwalked = sorted(ch for ch, c in chains.items() if c[1] < 0)
         if budget > 0 and peak > budget:
             raise SalTooLargeError(path, cost, budget, peak=peak, window=window,
-                                   streamed=streamed, whole_channels=unwalked)
+                                   streamed=streamed)
     with _zip_errors(path), zipfile.ZipFile(path) as z:
         def read_channel(ch: int):
-            """Decode one channel, streaming when a window makes it possible.
-
-            The streaming path never materialises the inflated blob, so a window of
-            a huge capture costs the window — not the file. It only applies to v3
-            (the block chain is what makes seeking possible); v0 and any blob whose
-            chain can't be validated fall back to the in-memory decode.
-
-            Two streaming attempts, not one: the first trusts each block header's `level`
-            field, which makes the cost the WINDOW rather than its start offset. A blob
-            whose headers aren't stamped raises _UnstampedBlockLevels, and the retry
-            derives the level from the decoded parity of every preceding block instead —
-            correct, and O(start offset). See _decode_v3_window_streaming."""
+            """Decode one channel. A window of a walked v3 chain streams from the member,
+            every block decoded and checked, the blob never held; a whole read, or a window
+            of a version-0 channel, reads the blob whole."""
             name = info.digital_files[ch]
             label = f"digital ch{ch}"
-            if window is not None:
-                for trust in (True, False):
-                    try:
-                        size = z.getinfo(name).file_size
-                        bad: List[tuple] = []
-                        with z.open(name) as fh:
-                            got = _decode_v3_window_streaming(
-                                fh, size, int(window[0]), int(window[1]), label,
-                                trust_levels=trust, chain=chains.get(ch), bad_after=bad)
-                        if got is not None:
-                            cut = chains[ch][5]
-                            if cut is not None:
-                                bad = [x for x in bad if x[2] != cut[1]]
-                                import_notes.warn(src, _unreadable_after_note(label, cut,
-                                                                              rate))
-                            if bad:
-                                import_notes.warn(src, _bad_after_note(label, bad, rate))
-                            return got[0], None, got[1], 0.0
-                        break                      # not a v3 chain: the retry won't help
-                    except _UnstampedBlockLevels:
-                        continue                   # re-stream, deriving the level by parity
-                    except (saleae_binary.MalformedSaleaeV3, MemoryError):
-                        raise                      # a corrupt block, or no memory: not retried
-                    except Exception as exc:       # noqa: BLE001 - read whole, but priced
-                        logger.warning("%s: the streamed window read of %s failed; "
-                                       "reading the channel whole", src, label,
-                                       exc_info=True)
-                        if max_bytes != 0 and budget > 0 and cost.est_peak_bytes > budget:
-                            raise SalTooLargeError(
-                                path, cost, budget, window=window, streamed=False,
-                                cause=f"{type(exc).__name__}: {exc}") from None
-                        break
-            return _decode_channel(z.read(name), label, window=window, src=src)
+            chain, size = chains.get(ch, (None, 0))
+            if window is None or not isinstance(chain, saleae_v3.Chain):
+                return _decode_channel(z.read(name), label, window=window, src=src)
+            with z.open(name) as fh:
+                got = saleae_v3.read_stream(saleae_v3.StreamSource(fh, size), window=window,
+                                            chain=chain, label=label)
+            for note in got.notes:
+                import_notes.warn(src, note)
+            return got.level_at_start, None, got.samples, 0.0, chain.end_sample
 
-        clk_init, clk_times, clk_samp, clk_begin = read_channel(clock_channel)
-        dat_init, dat_times, dat_samp, dat_begin = read_channel(data_channel)
+        clk_init, clk_times, clk_samp, clk_begin, clk_end = read_channel(clock_channel)
+        dat_init, dat_times, dat_samp, dat_begin, dat_end = read_channel(data_channel)
+    # The channels' stated ends: v3 chains' end samples, v0 headers' end times.
+    both = ((clock_channel, clk_end, clk_times), (data_channel, dat_end, dat_times))
+    for ends in (saleae_v3.ends_note([(f"digital ch{ch}", e) for ch, e, t in both
+                                      if t is None and e is not None]),
+                 saleae_binary.v0_ends_note([(f"digital ch{ch}", e) for ch, e, t in both
+                                             if t is not None])):
+        if ends:
+            import_notes.warn(src, ends)
     clk_begin, clk_times = _v0_clean(src, f"digital ch{clock_channel}", clk_begin, clk_times)
     dat_begin, dat_times = _v0_clean(src, f"digital ch{data_channel}", dat_begin, dat_times)
     clk_times = _v0_ordered(src, f"digital ch{clock_channel}", clk_times)
@@ -1639,13 +1109,23 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
     begins = [b for b, t in ((clk_begin, clk_times), (dat_begin, dat_times)) if t is not None]
     firsts = [float(t[0]) for t in (clk_times, dat_times) if t is not None and t.size]
     origin = min(begins + firsts) if (begins or firsts) else 0.0
-    # The version-0 checks of the .bin loader: times off the sample grid, two begin times,
-    # and (after the conversion) transitions on one sample.
-    for ch, times in ((clock_channel, clk_times), (data_channel, dat_times)):
-        if times is not None:
-            note = saleae_binary.grid_note(times, rate, origin)
-            if note:
-                import_notes.warn(src, f"digital ch{ch}: {note}")
+    # The version-0 times weigh the declared rates, and are read at the rate decided
+    # through the rate engine, as the .bin loader reads its pair.
+    v0 = {f"digital ch{ch}": t for ch, t in ((clock_channel, clk_times),
+                                             (data_channel, dat_times)) if t is not None}
+    if v0 and not sample_rate_hz:
+        rate, info.decided = declared_rate(
+            info.meta_rate_hz, info.header_rates, v0,
+            {k: Precision("float", origin=origin) for k in v0})
+    if not sample_rate_hz and (rate <= 0 or undecided and not v0):
+        _refuse_rate(path, src, info)
+    for note in [] if sample_rate_hz else info.rate_notes + info.decided:
+        import_notes.warn(src, note)
+    reading = (saleae_binary.rate_reading(
+        v0, begins, [Declared(Fraction(rate), "typed" if sample_rate_hz else "the file")],
+        " + ".join(v0)) if v0 else None)
+    for note in reading.notes if reading is not None else ():
+        import_notes.warn(src, f"{' + '.join(v0)}: {note}")
     if clk_times is not None and dat_times is not None:
         note = saleae_binary.begin_times_note(clk_begin, dat_begin, rate)
         if note:
@@ -1653,10 +1133,10 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
                                    f"{note}")
 
     def to_edges(ch, times, samp):
-        if times is None:
+        if times is None or reading is None:
             return samp
         try:
-            edges = _times_to_edges(times, origin, rate)
+            edges = reading.samples(times)
         except TimeRangeError as e:
             raise ValueError(f"{path}: {e}") from None
         same = repeats(edges)
@@ -1665,7 +1145,7 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
         return edges
 
     clk_edges = to_edges(clock_channel, clk_times, clk_samp)
-    clk_times = clk_samp = None            # drop the v0 view (frees the blob bytes it aliases)
+    clk_times = clk_samp = None            # drop the v0 times once they are edges
     dat_edges = to_edges(data_channel, dat_times, dat_samp)
     dat_times = dat_samp = None
     # The forwarded clock toggles every UI, so it has the most transitions; when the
@@ -1690,10 +1170,14 @@ def load_capture(path: str, clock_channel: int, data_channel: int,
 
         clk_edges, clk_init = clip(clk_edges, clk_init)
         dat_edges, dat_init = clip(dat_edges, dat_init)
+    # Each line is held as checked edges before the next is, so the copy's peak is one line.
+    clk_edges = hold_edges(clk_edges, f"{path}: clock_edges")
+    dat_edges = hold_edges(dat_edges, f"{path}: data_edges")
     return Capture(
         clock_edges=clk_edges,
         data_edges=dat_edges,
         initial_clock=clk_init,
         initial_data=dat_init,
         sample_rate_hz=rate,
+        source=str(path),
     )

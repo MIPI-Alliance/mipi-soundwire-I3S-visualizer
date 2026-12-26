@@ -56,8 +56,8 @@ def test_unknown_keys_choices_and_out_of_range_numbers_are_reported():
     assert text[0] == "1 setting(s) this version does not read, ignored: color_scheme"
     assert text[1].startswith("'man_spec' 'NO_SUCH_PHY' is not one of the choices offered;")
     assert text[2].startswith("2 value(s) outside their field's range set to the nearest end: "
-                              "fclk_target = 1e+09 (read as ")
-    assert f"{row_key} = 1e+12" in text[2]
+                              "fclk_target = 1000000000.0 (read as ")
+    assert f"{row_key} = 1000000000000.0" in text[2]
 
 
 @pytest.mark.parametrize("key", ["man_spec", "per_spec"])
@@ -123,7 +123,7 @@ def test_open_timing_settings_reads_a_bom_and_reports_an_unreadable_file(tmp_pat
     path.write_bytes(b" " * (_MAX_EXAMPLE_BYTES + 1))
     win.open_timing_settings()
     assert len(told) == 2 and all(t.startswith("Couldn't read that file: ") for t in told)
-    assert "larger than" in told[1]
+    assert "too large" in told[1]
 
 
 def test_load_example_reports_rows_it_does_not_have(tmp_path, monkeypatch):
@@ -143,7 +143,8 @@ def test_load_example_reports_rows_it_does_not_have(tmp_path, monkeypatch):
     assert ("example.json: 1 row(s) this version does not have or cannot read, ignored: "
             "NoSuchRow") in lines
     assert any(line.startswith(f"example.json: 1 value(s) outside their field's range set to "
-                               f"the nearest end: {name} max = 1e+12") for line in lines)
+                               f"the nearest end: {name} max = 1000000000000.0")
+               for line in lines)
 
 
 def test_load_example_of_a_saved_example_reports_nothing(tmp_path, monkeypatch):

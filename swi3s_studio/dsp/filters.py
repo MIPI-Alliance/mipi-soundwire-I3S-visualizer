@@ -17,6 +17,8 @@ from typing import Optional
 
 import numpy as np
 
+from ..nputil import assemble, blockwise
+
 ORDER = 4                   # the high-pass offered in the UI: 4th-order Butterworth
 MIN_CUTOFF_HZ = 1.0
 # The DC blocker (Filter & Gain ▸ DC blocker): a fixed, gentler zero-phase high-pass ahead
@@ -88,7 +90,11 @@ def _padlen(sos: np.ndarray) -> int:
     return 3 * ntaps
 
 
-def sosfiltfilt(sos: np.ndarray, x: np.ndarray, padlen: Optional[int] = None) -> np.ndarray:
+_BLOCK = 1 << 20                    # samples a filter pass holds at a time
+
+
+
+def sosfiltfilt(sos: np.ndarray, x, padlen: Optional[int] = None, put=None) -> np.ndarray:
     """Forward-backward filtering with scipy.sosfiltfilt's edge handling: the signal is
     extended at each end by its odd reflection (`padlen` samples, by default `3 * ntaps`),
     each pass starts from the steady state of its first sample, and the extension is cut
@@ -96,18 +102,43 @@ def sosfiltfilt(sos: np.ndarray, x: np.ndarray, padlen: Optional[int] = None) ->
 
     SciPy refuses a signal no longer than the extension; here the extension shrinks to fit
     instead, so a very short stream is still filtered, and one of fewer than two samples
-    comes back unchanged."""
-    x = np.asarray(x, dtype=np.float64)
-    n = x.shape[0]
+    comes back unchanged.
+
+    `x` is read _BLOCK samples at a time (an array or a read-only map). Each pass carries
+    the filter state from block to block, the forward pass into an array made by
+    `put(name, dtype, n, blocks)` (store.arrays.Arrays.put; in memory by default) and the
+    backward one from the end into the result, made the same way; the result equals one pass
+    over the whole signal, sample for sample."""
+    n = len(x)
     if n < 2:
-        return x.copy()
+        return np.array(x, dtype=np.float64)
+    put = put or assemble
     edge = min(_padlen(sos) if padlen is None else int(padlen), n - 1)
-    ext = np.concatenate((2.0 * x[0] - x[edge:0:-1], x,
-                          2.0 * x[-1] - x[-2:-(edge + 2):-1]))
+    head = np.asarray(x[:edge + 1], dtype=np.float64)
+    tail = np.asarray(x[n - edge - 1:], dtype=np.float64)
+    front = 2.0 * head[0] - head[edge:0:-1]
+    back = 2.0 * tail[-1] - tail[-2::-1]
     zi = sosfilt_zi(sos)
-    y, _ = sosfilt(sos, ext, zi * ext[0])
-    y, _ = sosfilt(sos, y[::-1], zi * y[-1])
-    return y[::-1][edge:-edge] if edge else y[::-1]
+    state = [zi * (front[0] if edge else head[0])]
+    if edge:
+        state[0] = sosfilt(sos, front, state[0])[1]
+    spans = list(blockwise(n, _BLOCK))
+
+    def forward():
+        for sl in spans:
+            y, state[0] = sosfilt(sos, np.asarray(x[sl], dtype=np.float64), state[0])
+            yield sl.start, y
+    fwd = put("forward", np.float64, n, forward())
+    tail_y = sosfilt(sos, back, state[0])[0] if edge else fwd[n - 1:]
+    state[0] = zi * tail_y[-1]
+    if edge:
+        state[0] = sosfilt(sos, tail_y[::-1], state[0])[1]
+
+    def backward():
+        for sl in reversed(spans):
+            y, state[0] = sosfilt(sos, np.asarray(fwd[sl], dtype=np.float64)[::-1], state[0])
+            yield sl.start, y[::-1]
+    return put("filtered", np.float64, n, backward())
 
 
 def highpass_padlen(sos: np.ndarray, cutoff_hz: float, rate_hz: float) -> int:
@@ -116,16 +147,18 @@ def highpass_padlen(sos: np.ndarray, cutoff_hz: float, rate_hz: float) -> int:
     return max(_padlen(sos), int(np.ceil(3.0 * float(rate_hz) / float(cutoff_hz))))
 
 
-def highpass(x: np.ndarray, cutoff_hz: float, rate_hz: float, order: int = ORDER) -> np.ndarray:
-    """`x` through the zero-phase Butterworth high-pass of `order` at `cutoff_hz`."""
+def highpass(x, cutoff_hz: float, rate_hz: float, order: int = ORDER,
+             put=None) -> np.ndarray:
+    """`x` through the zero-phase Butterworth high-pass of `order` at `cutoff_hz`
+    (`sosfiltfilt`, which reads `x` and makes the result by `put` a block at a time)."""
     sos = butter_highpass_sos(cutoff_hz, rate_hz, order)
-    return sosfiltfilt(sos, x, padlen=highpass_padlen(sos, cutoff_hz, rate_hz))
+    return sosfiltfilt(sos, x, padlen=highpass_padlen(sos, cutoff_hz, rate_hz), put=put)
 
 
-def dc_block(x: np.ndarray, rate_hz: float) -> np.ndarray:
+def dc_block(x, rate_hz: float, put=None) -> np.ndarray:
     """`x` through the DC blocker: the zero-phase Butterworth high-pass of DC_BLOCK_ORDER
     at DC_BLOCK_HZ."""
-    return highpass(x, DC_BLOCK_HZ, rate_hz, order=DC_BLOCK_ORDER)
+    return highpass(x, DC_BLOCK_HZ, rate_hz, order=DC_BLOCK_ORDER, put=put)
 
 
 def can_filter(rate_hz: float) -> bool:

@@ -187,7 +187,7 @@ def _reopen(monkeypatch, ws_path, answer, located=None):
     again = MainWindow()
     asked = []
     monkeypatch.setattr(again, "_ask_missing_capture",
-                        lambda name, saved, others: (asked.append(saved), answer)[1])
+                        lambda name, saved, others, what: (asked.append(saved), answer)[1])
     answers = iter([(ws_path, ""), (located or "", "")])
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: next(answers))
     again.open_workspace()
@@ -304,7 +304,7 @@ def test_a_posix_file_name_holding_a_backslash_is_named_and_located_by_it(tmp_pa
     ws = Workspace.load(str(ws_path))
     assert Session.label_of(ws.links[0].source) == "run\\A_clk.bin & run\\A_dat.bin"
     assert import_notes.source_name(str(saved / "run\\A_clk.bin")) == "run\\A_clk.bin"
-    assert import_notes.source_name("run\\A_clk.bin") == "A_clk.bin"
+    assert import_notes.source_name("run\\A_clk.bin") == "run\\A_clk.bin"
     ws.locate(0, "clock", str(found / "run\\A_clk.bin"))
     assert ws.missing_files() == []
     assert ws.links[0].source["data"] == str(found / "run\\A_dat.bin")

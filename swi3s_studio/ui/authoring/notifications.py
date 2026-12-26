@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from ...analysis.issues import ERROR, INFO, WARNING, Issue
+from .. import plain
 from ..theme import VizTheme, scrollbar_qss
 
 # Severity -> (section title, header colour) — the Visualizer's COLORS palette.
@@ -66,7 +67,7 @@ class _Section(QWidget):
                 w.deleteLater()
         self._items = items
         for text, cells in items:
-            lab = QLabel(text)
+            lab = plain.label(text)
             lab.setWordWrap(True)
             lab.setStyleSheet(f"color:{VizTheme.TEXT};")
             if cells:

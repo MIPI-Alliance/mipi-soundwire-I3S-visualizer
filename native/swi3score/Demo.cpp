@@ -13,8 +13,10 @@
 
 #include "Demo.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <stdexcept>
@@ -33,16 +35,6 @@
 namespace swi3score {
 namespace {
 
-// Throws std::invalid_argument when a generator's length `n` (samples, intervals or
-// samples per phase) is above kMaxDemoSamplesPerChannel.
-void requireDemoLength(int n, const char* generator, const char* argument)
-{
-    if (n > kMaxDemoSamplesPerChannel)
-        throw std::invalid_argument(std::string(generator) + ": " + argument + " " +
-                                    std::to_string(n) + " is above " +
-                                    std::to_string(kMaxDemoSamplesPerChannel));
-}
-
 // The most intervals MakeSkippingLevels builds. A skipping ratio multiplies the intervals a
 // sample count needs, so the sample cap alone does not bound the stream.
 constexpr long kMaxSkippingIntervals = 4L * kMaxDemoSamplesPerChannel;
@@ -50,9 +42,6 @@ constexpr long kMaxSkippingIntervals = 4L * kMaxDemoSamplesPerChannel;
 // (Interval + 1)): kMaxDemoSamplesPerChannel samples at a 64-row Interval.
 constexpr long long kMaxRunningPortRows = 64LL * kMaxDemoSamplesPerChannel;
 
-// The largest value of a 12-bit register field: Interval, SkippingNumerator,
-// SkippingDenominator.
-constexpr int kMaxRegisterField12 = 0xFFF;
 
 const double kPi = 3.14159265358979323846;
 
@@ -440,14 +429,16 @@ double ditherTpdf(U64 key, U64 index)
     return (double)(h1 >> 11) * 0x1.0p-53 - (double)(h2 >> 11) * 0x1.0p-53;
 }
 
-// A PCM sample of amplitude `amp` sin(w), rounded half away from zero to (sampleSize+1) bits
-// two's complement, with TPDF dither (ditherTpdf of `key`, `index`) added before the rounding
-// when the sample has 2 bits or more.
+// A PCM sample of amplitude `amp` sin(w), the amplitude at least 3/4 LSB so a 1-bit sample takes
+// both values, rounded half away from zero with TPDF dither (ditherTpdf of `key`, `index`)
+// added before the rounding when the sample has 2 bits or more, and held to the
+// (sampleSize+1)-bit two's-complement range.
 U64 ditheredSample(double amp, double w, U64 key, U64 index, int sampleSize)
 {
-    double x = amp * std::sin(w);
+    double x = std::max(amp, 0.75) * std::sin(w);
     if (sampleSize >= 1) x += ditherTpdf(key, index);
-    int v = (int)std::lround(x);
+    const std::int64_t hi = (std::int64_t{1} << sampleSize) - 1;
+    const std::int64_t v = std::clamp<std::int64_t>(std::llround(x), -hi - 1, hi);
     U64 mask = (1ull << (sampleSize + 1)) - 1;
     return (U64)v & mask;
 }
@@ -622,7 +613,7 @@ struct FcGeom {
 };
 
 void emitFcPortWrites(std::vector<bool>& bits, CRegisterModel& regs, U16 dev, const FcGeom& p,
-                      bool fcpScrambled)
+                      bool fcpScrambled, bool scrambled = false, int flowControlDelay = 0)
 {
     U32 base = swi3s::reg::kDpBase + (U32)swi3s::reg::kDpStride * (U32)p.dp;
     // 0x09: [7:5]=SampleGrouping(=0), [4:0]=SampleSize.
@@ -631,10 +622,11 @@ void emitFcPortWrites(std::vector<bool>& bits, CRegisterModel& regs, U16 dev, co
     // 0x0B: bit3=ScramblerEn(0 -> unscrambled, so TX_PRESENT gating is decoupled from
     // the descrambler LFSR), bit2=PortDirection (1=SINK), [1:0]=PortMode(0).
     emitWrite(bits, regs, dev, base + swi3s::reg::kDpScramDirMode,
-              {(U8)((p.sink ? 1 : 0) << 2)});
-    // 0x0E: FlowMode [1:0], FCP_ScramblerEn [3], FlowControlDelay [7] = 0.
+              {(U8)(((p.sink ? 1 : 0) << 2) | (scrambled ? 0x08 : 0x00))});
+    // 0x0E: FlowMode [1:0], FCP_ScramblerEn [3], FlowControlDelay [7].
     emitWrite(bits, regs, dev, base + swi3s::reg::kDpFlowMode,
-              {(U8)((p.flowMode & 0x3) | (fcpScrambled ? 0x08 : 0x00))});
+              {(U8)((p.flowMode & 0x3) | (fcpScrambled ? 0x08 : 0x00) |
+                    (flowControlDelay ? 0x80 : 0x00))});
     // 0x80..0x85: BitWidth(0)/HStart=2, EnableCh0|HCount=12, Tail/Sub/Spacing=0,
     // Offset[3:0]|Interval[3:0], Interval[11:4], Offset[11:4].
     const int hstart = 2, hcount = 12;
@@ -667,7 +659,6 @@ void emitFcPortWrites(std::vector<bool>& bits, CRegisterModel& regs, U16 dev, co
 
 std::vector<bool> MakeDemoLevels(int audioSamplesPerChannel)
 {
-    requireDemoLength(audioSamplesPerChannel, "make_demo_levels", "audio_samples_per_channel");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kPcmSS = 15;   // 16-bit PCM
@@ -935,7 +926,6 @@ double flowDemoFreq(int deviceNum, int channel)
 // the decode's FCP re-drive.
 std::vector<bool> MakeDemoLevelsFlowControl(int audioSamplesPerChannel, bool fcpScrambled)
 {
-    requireDemoLength(audioSamplesPerChannel, "make_demo_levels_flow_control", "audio_samples_per_channel");
     const U8 group = 0x01, rowDelay = 14;
     const int kSS = 15;                                   // 16-bit samples throughout
 
@@ -1191,7 +1181,6 @@ std::vector<bool> MakeDemoLevelsFlowControl(int audioSamplesPerChannel, bool fcp
 // channel and at the phase that turns ScramblerEn on.
 std::vector<bool> MakeChannelReseedLevels(int samplesPerPhase)
 {
-    requireDemoLength(samplesPerPhase, "make_channel_reseed_levels", "samples_per_phase");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 63, cols = 8;
@@ -1299,7 +1288,6 @@ std::vector<bool> MakeChannelReseedLevels(int samplesPerPhase)
 // FCP_ScramblerEn is 0.
 std::vector<bool> MakeFcpReseedLevels(int intervalsPerPhase, const std::string& generatorSeed)
 {
-    requireDemoLength(intervalsPerPhase, "make_fcp_reseed_levels", "intervals_per_phase");
     enum Seed { kAtEnable, kAlsoSscr, kAlsoDscr, kEveryDrq, kFcpEnableOnly, kFirstOnly };
     Seed rule;
     if (generatorSeed == "enable")        rule = kAtEnable;
@@ -1471,31 +1459,21 @@ std::vector<bool> MakeFcpMoveLevels(int intervalsPerPhase, bool dscr, int fcpHSt
                                     int columnsAfter, int skippingNumerator,
                                     int skippingDenominator)
 {
-    requireDemoLength(intervalsPerPhase, "make_fcp_move_levels", "intervals_per_phase");
-    if (skippingDenominator < 1 || skippingDenominator > kMaxRegisterField12 ||
-        skippingNumerator < 0 || skippingNumerator >= skippingDenominator ||
-        intervalsPerPhase % skippingDenominator != 0)
-        throw std::invalid_argument("make_fcp_move_levels: skipping_denominator must be "
-                                    "1..4095 and divide intervals_per_phase, and "
-                                    "skipping_numerator 0..skipping_denominator - 1");
+    if (skippingNumerator >= skippingDenominator || intervalsPerPhase % skippingDenominator != 0)
+        throw std::invalid_argument("make_fcp_move_levels: skipping_denominator must divide "
+                                    "intervals_per_phase, and skipping_numerator be below it");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 15, cols = 16;
-    if (fcpHStart < 1 || fcpHStart > cols - 1 || fcpOffset < 0 || fcpOffset > kInt ||
-        (fcpOffset >= 2 && fcpOffset <= 4 && fcpHStart <= 14 &&
-         (long long)fcpHStart + fcpBitWidth >= 2))
-        throw std::invalid_argument("make_fcp_move_levels: the DRQ must lie in Columns "
-                                    "1..15 and Rows 0..15 of the interval, off Columns "
+    if (fcpOffset >= 2 && fcpOffset <= 4 && fcpHStart <= 14 && fcpHStart + fcpBitWidth >= 2)
+        throw std::invalid_argument("make_fcp_move_levels: the DRQ must lie off Columns "
                                     "2..14 of Rows 2..4");
-    if (flowControlDelay != 0 && flowControlDelay != 1)
-        throw std::invalid_argument("make_fcp_move_levels: flow_control_delay must be 0 or 1");
-    if (fcpBitWidth < 0 || fcpBitWidth > 3 || fcpHStart + fcpBitWidth > cols - 1)
-        throw std::invalid_argument("make_fcp_move_levels: fcp_bit_width must be 0..3 and "
-                                    "keep the DRQ in Columns 1..15");
-    if (commitRowOffset < 0 || commitRowOffset > kInt ||
-        (commitRowOffset != 0 && (dscr || reenable)))
-        throw std::invalid_argument("make_fcp_move_levels: commit_row_offset must be 0..15, "
-                                    "and 0 with dscr or reenable");
+    if (fcpHStart + fcpBitWidth > cols - 1)
+        throw std::invalid_argument("make_fcp_move_levels: fcp_bit_width must keep the DRQ "
+                                    "in Columns 1..15");
+    if (commitRowOffset != 0 && (dscr || reenable))
+        throw std::invalid_argument("make_fcp_move_levels: commit_row_offset must be 0 with "
+                                    "dscr or reenable");
     if ((columnsAfter != cols && columnsAfter != 2 * cols) ||
         (columnsAfter != cols && reenable))
         throw std::invalid_argument("make_fcp_move_levels: columns_after must be 16 or 32, "
@@ -1675,22 +1653,15 @@ std::vector<bool> MakeFcpGuardTailLevels(int intervalsPerPhase, bool dscr, int f
                                          bool fcpGuardEnable, bool fcpGuardPolarity, bool async,
                                          bool firstGuardEnable, bool firstGuardPolarity)
 {
-    requireDemoLength(intervalsPerPhase, "make_fcp_guard_tail_levels", "intervals_per_phase");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 15, cols = 16;
-    if (fcpBitWidth < 0 || fcpBitWidth > 3 || fcpTailWidth < 0 || fcpTailWidth > 3)
-        throw std::invalid_argument("make_fcp_guard_tail_levels: fcp_bit_width and "
-                                    "fcp_tail_width must be 0..3");
-    // The FCP's cells, DRQ to last tail UI, in one row, summed in long long so that no
-    // fcpHStart wraps the sum.
-    const long long last = (long long)fcpHStart + fcpBitWidth + (fcpGuardEnable ? 1 : 0) +
-                           fcpTailWidth;
-    if (fcpHStart < 1 || last > cols - 1 || fcpOffset < 0 || fcpOffset > kInt ||
-        (fcpOffset >= 2 && fcpOffset <= 4 && fcpHStart <= 14 && last >= 2))
+    // The FCP's cells, DRQ to last tail UI, in one row.
+    const int last = fcpHStart + fcpBitWidth + (fcpGuardEnable ? 1 : 0) + fcpTailWidth;
+    if (last > cols - 1 || (fcpOffset >= 2 && fcpOffset <= 4 && fcpHStart <= 14 && last >= 2))
         throw std::invalid_argument("make_fcp_guard_tail_levels: the DRQ, guard and tail "
-                                    "must lie in Columns 1..15 and Rows 0..15 of the "
-                                    "interval, off Columns 2..14 of Rows 2..4");
+                                    "must lie in Columns 1..15, off Columns 2..14 of Rows "
+                                    "2..4");
     const long phaseRows = (long)intervalsPerPhase * (kInt + 1);
     const int flowMode = async ? kFlowAsync : kFlowRxControlled;
     // A sink port: data in Rows 2-4 of each interval from Column 2, the DRQ at Column 11,
@@ -1819,7 +1790,6 @@ std::vector<bool> MakeFcpGuardTailLevels(int intervalsPerPhase, bool dscr, int f
 
 std::vector<bool> MakeDemoLevelsPhy1(int audioSamplesPerChannel)
 {
-    requireDemoLength(audioSamplesPerChannel, "make_demo_levels_phy1", "audio_samples_per_channel");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kPcmSS = 15;   // 16-bit PCM
@@ -2021,7 +1991,6 @@ std::vector<bool> MakeDemoLevelsPhy1(int audioSamplesPerChannel)
 // preserved). Returns bus levels for MemorySampleSource.
 std::vector<bool> MakeDscrDisableLevels(int samplesPerChannel, bool disableAll)
 {
-    requireDemoLength(samplesPerChannel, "make_dscr_disable_levels", "samples_per_channel");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 63, cols = 8;      // 16-bit PCM; 8-col 48 kHz (64 rows/sample)
@@ -2140,13 +2109,6 @@ std::vector<bool> MakeDscrDisableLevels(int samplesPerChannel, bool disableAll)
 std::vector<bool> MakeDscrEnableLevels(int samplesPerChannel, bool enableChannel,
                                        int dscrRowDelay, int sscrRowDelay)
 {
-    requireDemoLength(samplesPerChannel, "make_dscr_enable_levels", "samples_per_channel");
-    if (dscrRowDelay < 0 || dscrRowDelay > 0xFF)
-        throw std::invalid_argument("make_dscr_enable_levels: dscr_row_delay " +
-                                    std::to_string(dscrRowDelay) + " is not a byte (0..255)");
-    if (sscrRowDelay < 0 || sscrRowDelay > 0xFF)
-        throw std::invalid_argument("make_dscr_enable_levels: sscr_row_delay " +
-                                    std::to_string(sscrRowDelay) + " is not a byte (0..255)");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 63, cols = 8;      // 16-bit PCM; 8-col 48 kHz (64 rows/sample)
@@ -2260,15 +2222,10 @@ std::vector<bool> MakeDscrEnableLevels(int samplesPerChannel, bool enableChannel
 std::vector<bool> MakeDscrChannelSetLevels(int samplesPerChannel, unsigned fromMask,
                                            unsigned toMask, int rowInInterval)
 {
-    requireDemoLength(samplesPerChannel, "make_dscr_channel_set_levels", "samples_per_channel");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 63, cols = 8;      // 16-bit PCM; 8-col 48 kHz (64 rows/sample)
-    fromMask &= 0x7;
-    toMask &= 0x7;
     if (fromMask == 0) fromMask = 0x1;
-    if (rowInInterval < 0) rowInInterval = 0;
-    if (rowInInterval > kInt) rowInInterval = kInt;
     const PortGeom g = {0, kSS, 1, 6, kInt, 0, 0};        // Columns 1-7
     const U32 dp0 = swi3s::reg::kDpBase;
 
@@ -2365,7 +2322,6 @@ std::vector<bool> MakeDscrChannelSetLevels(int samplesPerChannel, unsigned fromM
 // matches. Returns bus levels for MemorySampleSource.
 std::vector<bool> MakeImmediateScramblerLevels(int samplesPerChannel, bool midInterval)
 {
-    requireDemoLength(samplesPerChannel, "make_immediate_scrambler_levels", "samples_per_channel");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 63, cols = 8;      // 16-bit PCM; 8-col 48 kHz (64 rows/sample)
@@ -2478,15 +2434,10 @@ std::vector<bool> MakeImmediateScramblerLevels(int samplesPerChannel, bool midIn
 std::vector<bool> MakeImmediateSampleSizeLevels(int samplesPerChannel, int fromSize, int toSize,
                                                 int rowsIntoSample)
 {
-    requireDemoLength(samplesPerChannel, "make_immediate_sample_size_levels", "samples_per_channel");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kInt = 63, cols = 8;
     if (samplesPerChannel < 8) samplesPerChannel = 8;
-    fromSize &= 0x1F;
-    toSize &= 0x1F;
-    if (rowsIntoSample < 0) rowsIntoSample = 0;
-    if (rowsIntoSample > kInt) rowsIntoSample = kInt;
     const PortGeom g = {0, fromSize, 1, 0, kInt, 0, 0};
 
     CRegisterModel regs;
@@ -2570,20 +2521,10 @@ std::vector<bool> MakeImmediateSampleSizeLevels(int samplesPerChannel, int fromS
 std::vector<bool> MakeImmediateSkippingDenominatorLevels(int intervalsPerPhase, int numerator,
                                                         int fromDenominator, int toDenominator)
 {
-    requireDemoLength(intervalsPerPhase, "make_immediate_skipping_denominator_levels",
-                      "intervals_per_phase");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 31, cols = 8;   // 16-bit PCM; 32 Rows/Interval on an 8-col bus
     if (intervalsPerPhase < 8) intervalsPerPhase = 8;
-    for (int v : {numerator, fromDenominator, toDenominator}) {
-        if (v < 1 || v > 0xFF)
-            throw std::invalid_argument(
-                "make_immediate_skipping_denominator_levels: numerator " +
-                std::to_string(numerator) + " and denominators " +
-                std::to_string(fromDenominator) + ", " + std::to_string(toDenominator) +
-                " must be 1..255");
-    }
     const PortGeom g = {0, kSS, 1, 0, kInt, 0, 0};
 
     CRegisterModel regs;
@@ -2669,10 +2610,11 @@ static std::vector<bool> runningPortWriteLevels(int samplesPerChannel, int inter
 {
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
-    const int kSS = 15, cols = 8;      // 16-bit PCM, 8-col bus
+    const int cols = 8;
+    // One bit per row (HCount 1): a sample is the widest, up to 16 bits, one interval carries.
+    const int sampleSize = std::min(15, interval);
     if (samplesPerChannel < 8) samplesPerChannel = 8;
-    if (interval < 0) interval = 0;
-    const PortGeom g = {0, kSS, 1, 0, interval, 0, 0};
+    const PortGeom g = {0, sampleSize, 1, 0, interval, 0, 0};
 
     CRegisterModel regs;
     std::vector<bool> bits;
@@ -2776,14 +2718,8 @@ static std::vector<bool> runningPortWriteLevels(int samplesPerChannel, int inter
 // side effect. Returns bus levels for MemorySampleSource.
 std::vector<bool> MakeEnableChCurrWriteLevels(int samplesPerChannel, int interval)
 {
-    requireDemoLength(samplesPerChannel, "make_enablech_curr_write_levels", "samples_per_channel");
-    if (interval > kMaxRegisterField12)
-        throw std::invalid_argument("make_enablech_curr_write_levels: interval " +
-                                    std::to_string(interval) + " does not fit the 12-bit "
-                                    "Interval register (0.." +
-                                    std::to_string(kMaxRegisterField12) + ")");
     const long long rows = static_cast<long long>(std::max(samplesPerChannel, 8)) *
-                           (static_cast<long long>(std::max(interval, 0)) + 1);
+                           (static_cast<long long>(interval) + 1);
     if (rows > kMaxRunningPortRows)
         throw std::invalid_argument("make_enablech_curr_write_levels: samples_per_channel " +
                                     std::to_string(samplesPerChannel) + " at interval " +
@@ -2797,9 +2733,12 @@ std::vector<bool> MakeEnableChCurrWriteLevels(int samplesPerChannel, int interva
 std::vector<bool> MakeRunningPortWriteLevels(int samplesPerChannel, int offset, int value,
                                              std::uint32_t base, bool beforeRun)
 {
-    requireDemoLength(samplesPerChannel, "make_running_port_write_levels", "samples_per_channel");
-    return runningPortWriteLevels(samplesPerChannel, 63, base + (static_cast<U32>(offset) & 0xFF),
-                                  static_cast<U8>(value & 0xFF), beforeRun);
+    if (static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(offset) > 0xFFFFFFFFull)
+        throw std::invalid_argument("make_running_port_write_levels: base + offset " +
+                                    std::to_string(static_cast<std::uint64_t>(base) + offset) +
+                                    " is outside 0..4294967295");
+    return runningPortWriteLevels(samplesPerChannel, 63, base + static_cast<U32>(offset),
+                                  static_cast<U8>(value), beforeRun);
 }
 
 // Test fixture for Payload Interval Skipping (see Demo.h). One unscrambled 16-bit PCM
@@ -2819,21 +2758,11 @@ std::vector<bool> MakeRunningPortWriteLevels(int samplesPerChannel, int offset, 
 std::vector<bool> MakeSkippingLevels(int samplesPerChannel, int numerator, int denominator,
                                      bool misalignedSspa, int sspaRowDelay)
 {
-    requireDemoLength(samplesPerChannel, "make_skipping_levels", "samples_per_channel");
-    if (sspaRowDelay < 0 || sspaRowDelay > 0xFF)
-        throw std::invalid_argument("make_skipping_levels: sspa_row_delay " +
-                                    std::to_string(sspaRowDelay) + " is not a byte (0..255)");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kSS = 15, kInt = 31, cols = 8;   // 16-bit PCM; 32 Rows/Interval on an 8-col bus
     if (samplesPerChannel < 8) samplesPerChannel = 8;
-    if (numerator > kMaxRegisterField12 || denominator > kMaxRegisterField12)
-        throw std::invalid_argument("make_skipping_levels: numerator " +
-                                    std::to_string(numerator) + " and denominator " +
-                                    std::to_string(denominator) + " must fit their 12-bit "
-                                    "registers (0.." + std::to_string(kMaxRegisterField12) + ")");
-    if (denominator < 1) denominator = 0;      // written as 0; the registers read it as 1
-    if (numerator < 0) numerator = 0;
+    // A denominator of 0 is written as 0, which the registers read as 1.
     const PortGeom g = {0, kSS, 1, 0, kInt, 0, 0};
 
     CRegisterModel regs;
@@ -2958,7 +2887,6 @@ std::vector<bool> MakeSkippingLevels(int samplesPerChannel, int numerator, int d
 // once Sync1/CDS/Sync0 are reserved, so PHY3 uses one reconfig, not PHY2's two).
 DemoLevels MakeDemoLevelsPhy3(int audioSamplesPerChannel, int cdsColumn)
 {
-    requireDemoLength(audioSamplesPerChannel, "make_demo_levels_phy3", "audio_samples_per_channel");
     const U16 dev = 0x001;
     const U8  group = 0x01, rowDelay = 14;
     const int kPcmSS = 15;         // 16-bit PCM
@@ -2993,10 +2921,9 @@ DemoLevels MakeDemoLevelsPhy3(int audioSamplesPerChannel, int cdsColumn)
     bool cdsOnPort = false;
     for (const PortGeom& p : geom)
         if (cdsColumn >= p.hstart && cdsColumn <= p.hstart + p.hcount) cdsOnPort = true;
-    if (cdsColumn < 1 || cdsColumn > kOpCols - 2 || cdsOnPort)
+    if (cdsOnPort)
         throw std::invalid_argument(
-            "cds_column " + std::to_string(cdsColumn) +
-            " must lie in 1..14 and off the data-port columns 4..9");
+            "cds_column " + std::to_string(cdsColumn) + " must lie off the data-port columns 4..9");
     const int opCds = cdsColumn;
     if (opCds != kCdsH)
         emitWrite(bits, regs, dev, swi3s::reg::kCdsHorizontalStart_N, {(U8)opCds});
@@ -3111,6 +3038,200 @@ DemoLevels MakeDemoLevelsPhy3(int audioSamplesPerChannel, int cdsColumn)
         rowCols.push_back(columnCount);             // this row's width (4 safe-lock, 16 audio)
     }
     return DemoLevels{std::move(levels), std::move(rowCols)};
+}
+
+// See Demo.h. The wire's port runs from row 0 with its scrambler mid-sequence; the setup
+// writes and the SSCR re-commit the same config, its SSP on an interval boundary, so the
+// wire's port carries on through the commit unchanged.
+std::vector<bool> MakeRunningJoinLevels(int width, int flowMode, int flowControlDelay,
+                                        int samplesPerChannel)
+{
+    const U16 dev = 0x001;
+    const U8 group = 0x01, rowDelay = 14;
+    const int kCols = 16, kInt = 15;
+    const long kIntervalRows = kInt + 1;
+    const bool drqMode = flowMode == kFlowRxControlled || flowMode == kFlowAsync;
+    const FcGeom g = {0, width - 1, kInt, 2, 0x0001, flowMode, !drqMode, 15, 10};
+
+    CRegisterModel regs;
+    std::vector<bool> setup;
+    emitWrite(setup, regs, dev, swi3s::reg::kNumColumns_Next, {(U8)(kCols - 1)});
+    emitFcPortWrites(setup, regs, dev, g, false, true, flowControlDelay);
+    regs.Commit(group, dev);
+    SwI3sConfig cfg;
+    regs.BuildConfig(cfg);
+    cfg.NumColumns = kCols - 1;
+    if (cfg.SkippingDenominator < 1) cfg.SkippingDenominator = 1;
+    const SwI3sDpConfig* dp = nullptr;
+    for (const SwI3sDpConfig& d : cfg.dps)
+        if (d.Enabled && d.numChannels() > 0) dp = &d;
+
+    // CDS: Pings while the port runs, then the setup and the SSCR, its SSP a whole number
+    // of intervals from row 0.
+    std::vector<bool> bits;
+    for (int i = 0; i < 8; ++i) appendSymbol(bits, 0x155);
+    appendPing(bits);
+    const long runRows = (long)samplesPerChannel * kIntervalRows;
+    fillIdleWithPings(bits, std::max<long>(runRows, (long)bits.size()));
+    bits.insert(bits.end(), setup.begin(), setup.end());
+    appendPing(bits);
+    std::vector<bool> sscr;
+    const long sscrBit = (long)appendSscr(sscr, dev, group, rowDelay);
+    long at = (long)bits.size();
+    while ((at + sscrBit + 1 + rowDelay) % kIntervalRows != 0) ++at;
+    fillIdleWithPings(bits, at);
+    bits.insert(bits.end(), sscr.begin(), sscr.end());
+    const long totalRows = at + sscrBit + 1 + rowDelay + runRows;
+    fillIdleWithPings(bits, totalRows);
+
+    CDataPort port;
+    port.Configure(*dp, kCols, cfg.SkippingDenominator);
+    port.Initialize();
+    port.SyncToSSP();
+    CFlowControlPort fcp;
+    if (drqMode) {
+        fcp.Configure(*dp, kCols);
+        fcp.Initialize();
+    }
+    // The scrambler has run before the capture: its state at row 0 is not the seed.
+    CDescrambler scram;
+    Lcg pre(0x5C2A0000ull + (U64)width), coinDrq(0xD00D0000ull), coinSrc(0x5EED0000ull);
+    for (int i = 0; i < 37; ++i) scram.Scramble(pre.coin() != 0);
+    std::deque<char> drqHist;
+    char curTxp = 1, drqWire = 0;
+    int srcAccum = 0, srcPending = 0;
+    U64 index = 0, value = 0;
+    const int d = flowControlDelay + 1;
+
+    std::vector<bool> levels;
+    levels.reserve((size_t)totalRows * kCols);
+    bool cur = false;
+    for (long r = 0; r < totalRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            FcpEmit fe;
+            if (drqMode) fe = fcp.clock_tick(port.IntervalSkipped());
+            const DpEmit e = port.clock_tick();
+            bool level = cur;
+            if (c == swi3s::kCdsColumn) {
+                const bool bit = (r < (long)bits.size()) ? (bool)bits[r] : true;
+                level = bit ? cur : !cur;
+            } else if (e.sampleHere &&
+                       (e.slot == SwI3sSlot::Data || e.slot == SwI3sSlot::TxPresent)) {
+                if (e.freshTransport) {
+                    const char earlier =
+                        ((int)drqHist.size() >= d) ? drqHist[drqHist.size() - d] : 1;
+                    if (flowMode == kFlowNormal) {
+                        curTxp = 1;
+                    } else if (flowMode == kFlowTxControlled) {
+                        curTxp = (char)coinSrc.coin();
+                    } else if (flowMode == kFlowRxControlled) {
+                        curTxp = earlier;
+                    } else {
+                        srcAccum += 1;
+                        if (srcAccum >= 2) { srcAccum -= 2; ++srcPending; }
+                        const bool send = srcPending > 0 && earlier &&
+                                          (srcPending >= 2 || coinSrc.coin());
+                        curTxp = send ? 1 : 0;
+                        if (send) --srcPending;
+                    }
+                    if (curTxp) value = sineAt(1000.0, 48000.0, index++, width - 1);
+                }
+                bool clear;
+                if (e.slot == SwI3sSlot::TxPresent) clear = curTxp != 0;
+                else clear = curTxp && ((value >> e.bitInChannel) & 1) != 0;
+                level = scram.Scramble(clear);
+            } else if (drqMode && fe.slot == SwI3sSlot::Drq) {
+                if (fe.drqSamplePoint) {
+                    const char req = (flowMode == kFlowAsync)
+                                         ? (((coinDrq.next() & 0x7) != 0) ? 1 : 0)
+                                         : (char)coinDrq.coin();
+                    drqHist.push_back(req);
+                    if (drqHist.size() > 8) drqHist.pop_front();
+                    drqWire = req;
+                }
+                level = drqWire != 0;
+            }
+            levels.push_back(level);
+            cur = level;
+        }
+    }
+    return levels;
+}
+
+// See Demo.h.
+std::vector<bool> MakeColumnChangeLevels(int fromColumns, int toColumns, int rowsBefore,
+                                         int rowsAfter)
+{
+    // The stream is FBCSE, which frames an even ColumnCount only (SLC NumColumns).
+    if (fromColumns % 2 != 0 || toColumns % 2 != 0)
+        throw std::invalid_argument("make_column_change_levels: from_columns and to_columns "
+                                    "must be even: PHY1 and PHY2 frame an even ColumnCount only");
+    const U16 dev = 0x001;
+    const U8 group = 0x01, rowDelay = 14;
+    const int kSS = 15, kInt = 31;
+    const long kIntervalRows = kInt + 1;
+    const PortGeom g = {0, kSS, 1, 0, kInt, 0, 0};
+
+    CRegisterModel regs;
+    std::vector<bool> bits;
+    for (int i = 0; i < 8; ++i) appendSymbol(bits, 0x155);
+    appendPing(bits);
+    fillIdleWithPings(bits, std::max<long>(rowsBefore, (long)bits.size()));
+    emitWrite(bits, regs, dev, swi3s::reg::kNumColumns_Next, {(U8)(toColumns - 1)});
+    emitWrite(bits, regs, dev, swi3s::reg::kDpBase + swi3s::reg::kDpScramDirMode, {0x00});
+    emitPortWrites(bits, regs, dev, g);
+    appendPing(bits);
+    const long ssp1 = (long)appendSscr(bits, dev, group, rowDelay) + 1 + rowDelay;
+    regs.Commit(group, dev);
+    SwI3sConfig cfg;
+    regs.BuildConfig(cfg);
+    cfg.NumColumns = toColumns - 1;
+    if (cfg.SkippingDenominator < 1) cfg.SkippingDenominator = 1;
+    const SwI3sDpConfig* dp = nullptr;
+    for (const SwI3sDpConfig& d : cfg.dps)
+        if (d.Enabled && d.numChannels() > 0) dp = &d;
+
+    // A second SSCR halfway through the second count, writing nothing, its SSP a whole number
+    // of intervals after the first.
+    std::vector<bool> sscr;
+    const long sscrBit = (long)appendSscr(sscr, dev, group, rowDelay);
+    long at = std::max<long>(ssp1 + rowsAfter / 2, (long)bits.size());
+    while ((at + sscrBit + 1 + rowDelay - ssp1) % kIntervalRows != 0) ++at;
+    fillIdleWithPings(bits, at);
+    bits.insert(bits.end(), sscr.begin(), sscr.end());
+    const long ssp2 = at + sscrBit + 1 + rowDelay;
+    const long totalRows = std::max<long>(ssp1 + rowsAfter, ssp2 + 1);
+    fillIdleWithPings(bits, totalRows);
+
+    CDataPort port;
+    U64 index = 0, value = 0;
+    std::vector<bool> levels;
+    bool cur = false;
+    for (long r = 0; r < totalRows; ++r) {
+        if (r == ssp1) {
+            port.Configure(*dp, toColumns, cfg.SkippingDenominator);
+            port.Initialize();
+            port.SyncToSSP();
+        } else if (r == ssp2) {
+            port.SyncToSSP();
+        }
+        const int columns = (r < ssp1) ? fromColumns : toColumns;
+        for (int c = 0; c < columns; ++c) {
+            DpEmit e;
+            if (r >= ssp1) e = port.clock_tick();
+            bool level = cur;
+            if (c == swi3s::kCdsColumn) {
+                const bool bit = (r < (long)bits.size()) ? (bool)bits[r] : true;
+                level = bit ? cur : !cur;
+            } else if (e.sampleHere && e.slot == SwI3sSlot::Data) {
+                if (e.bitInChannel == kSS) value = sineSample(0, index++, kSS);
+                level = ((value >> e.bitInChannel) & 1) != 0;
+            }
+            levels.push_back(level);
+            cur = level;
+        }
+    }
+    return levels;
 }
 
 } // namespace swi3score

@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QSlider,
     QVBoxLayout,
@@ -30,14 +29,20 @@ from PySide6.QtWidgets import (
 
 from ..dsp import filters
 from ..store.audio_store import StreamProcessing
+from . import plain
 from .port_names import with_name
 from .theme import analyzer_stylesheet
 
-_GAIN_LIMIT_DB = 100.0      # the field's range; the slider covers the common ±50
-_SLIDER_DB = 50.0
+_SLIDER_DB = 50.0           # the slider covers the common ±50 of the gain's range
 _LOG_STEPS = 1000           # corner slider resolution, log-spaced from 1 Hz to the maximum
 _DEFAULT_CORNER_HZ = 20.0
 _CLIP_EPS_DB = 1e-6         # a peak at 0 dB is not clipping; float noise stays below this
+
+
+def _floor_tenth(db: float) -> float:
+    """`db` rounded down to the gain field's 0.1 dB, so the peak a derived gain gives is
+    never above the level it was derived for."""
+    return math.floor(db * 10 + 1e-6) / 10
 
 
 class StreamProcessingDialog(QDialog):
@@ -87,7 +92,7 @@ class StreamProcessingDialog(QDialog):
         self._corner_slider = QSlider(Qt.Horizontal)
         self._corner_slider.setRange(0, _LOG_STEPS)
         hform.addRow(self._corner_slider)
-        hform.addRow(QLabel(f"From {filters.MIN_CUTOFF_HZ:g} Hz to {self._max_hz:g} Hz "
+        hform.addRow(plain.label(f"From {filters.MIN_CUTOFF_HZ:g} Hz to {self._max_hz:g} Hz "
                             f"(this stream is {rate / 1000:g} kHz)." if filterable else
                             "The stream's sample rate is unknown, so it cannot be filtered."))
         self._hp_on.setEnabled(filterable)
@@ -96,7 +101,7 @@ class StreamProcessingDialog(QDialog):
         gbox = QGroupBox("Gain")
         gform = QFormLayout(gbox)
         self._gain = QDoubleSpinBox()
-        self._gain.setRange(-_GAIN_LIMIT_DB, _GAIN_LIMIT_DB)
+        self._gain.setRange(-StreamProcessing.GAIN_LIMIT_DB, StreamProcessing.GAIN_LIMIT_DB)
         self._gain.setDecimals(1)
         self._gain.setSingleStep(0.5)
         gform.addRow("Amplification (dB):", self._gain)
@@ -104,7 +109,7 @@ class StreamProcessingDialog(QDialog):
         self._gain_slider.setRange(int(-_SLIDER_DB * 10), int(_SLIDER_DB * 10))
         gform.addRow(self._gain_slider)
         self._new_peak = QDoubleSpinBox()
-        self._new_peak.setRange(-_GAIN_LIMIT_DB * 2, _GAIN_LIMIT_DB)
+        self._new_peak.setRange(-StreamProcessing.GAIN_LIMIT_DB * 2, StreamProcessing.GAIN_LIMIT_DB)
         self._new_peak.setDecimals(1)
         self._new_peak.setSingleStep(0.5)
         gform.addRow("New Peak Amplitude (dB):", self._new_peak)
@@ -113,7 +118,7 @@ class StreamProcessingDialog(QDialog):
         self._clip.setToolTip("Let the gain take the peak above 0 dB. The samples then "
                               "saturate at full scale, as a DAC would.")
         gform.addRow(self._clip)
-        self._note = QLabel("")
+        self._note = plain.label("")
         self._note.setWordWrap(True)
         # Two lines reserved, so a longer message never resizes or clips the dialog.
         self._note.setMinimumHeight(2 * self._note.fontMetrics().lineSpacing())
@@ -146,6 +151,9 @@ class StreamProcessingDialog(QDialog):
         self._gain.valueChanged.connect(self._on_gain)
         self._gain_slider.valueChanged.connect(self._on_gain_slider)
         self._new_peak.valueChanged.connect(self._on_new_peak)
+        # Typed text is left as typed; once committed (Enter, focus leaving), New Peak shows
+        # the peak the gain in effect gives, which a clamped or floored gain makes differ.
+        self._new_peak.editingFinished.connect(self._sync_new_peak)
         self._clip.toggled.connect(lambda _on: self._update_state())
         self._revert_btn.clicked.connect(self.revert)
         self._preview_btn.clicked.connect(self.preview)
@@ -209,14 +217,16 @@ class StreamProcessingDialog(QDialog):
         super().reject()
 
     # ---- keeping the fields consistent ----
-    def _measure(self) -> None:
+    def _peak_as_set(self) -> Optional[float]:
+        """The stream's peak after the DC blocker and high-pass as the fields hold them."""
         hp = self._corner.value() if self._hp_on.isChecked() else None
-        self._peak = self._store.peak_db(self._dev, self._dp, highpass_hz=hp,
-                                         dc_block=self._dc.isChecked())
+        return self._store.peak_db(self._dev, self._dp, highpass_hz=hp,
+                                   dc_block=self._dc.isChecked())
+
+    def _measure(self) -> None:
+        self._peak = self._peak_as_set()
         if self._peak is not None and not self._gain_touched:
-            # Normalise to 0 dBFS, rounded down to the field's 0.1 dB so the result never
-            # exceeds it.
-            self._set_gain(math.floor(-self._peak * 10 + 1e-6) / 10)
+            self._set_gain(_floor_tenth(-self._peak))           # normalise to 0 dBFS
         self._sync_new_peak()
         self._update_state()
 
@@ -245,28 +255,40 @@ class StreamProcessingDialog(QDialog):
         self._corner_slider.setValue(max(0, min(_LOG_STEPS, pos)))
         self._corner_slider.blockSignals(False)
 
-    def _set_gain(self, db: float) -> None:
-        db = max(-_GAIN_LIMIT_DB, min(_GAIN_LIMIT_DB, db))
+    def _set_gain(self, db: float, source=None) -> None:
+        """Show gain `db` in the gain box, its slider and New Peak, each but `source`, the
+        widget the value came from, whose text is left as typed."""
+        db = max(-StreamProcessing.GAIN_LIMIT_DB, min(StreamProcessing.GAIN_LIMIT_DB, db))
         for w, v in ((self._gain, db), (self._gain_slider, round(db * 10))):
-            w.blockSignals(True)
-            w.setValue(v)
-            w.blockSignals(False)
-        self._sync_new_peak()
+            if w is not source:
+                w.blockSignals(True)
+                w.setValue(v)
+                w.blockSignals(False)
+        if source is not self._new_peak:
+            self._sync_new_peak()
         self._update_state()
 
     def _on_gain(self, db: float) -> None:
         self._gain_touched = True
-        self._set_gain(db)
+        self._set_gain(db, self._gain)
 
     def _on_gain_slider(self, pos: int) -> None:
         self._gain_touched = True
-        self._set_gain(pos / 10.0)
+        self._set_gain(pos / 10.0, self._gain_slider)
 
     def _on_new_peak(self, db: float) -> None:
+        """Set the gain that gives the typed peak, against the peak of the fields as set: a
+        re-measure still waiting on its timer is taken first, the typed text kept."""
+        if self._remeasure.isActive():
+            self._remeasure.stop()
+            self._peak = self._peak_as_set()
+            if self._peak is None:
+                self._sync_new_peak()
+                self._update_state()
         if self._peak is None:
             return
         self._gain_touched = True
-        self._set_gain(db - self._peak)
+        self._set_gain(_floor_tenth(db - self._peak), self._new_peak)
 
     def _sync_new_peak(self) -> None:
         self._new_peak.blockSignals(True)

@@ -16,6 +16,7 @@ from .. import import_notes
 from .capture import Capture
 from .timebase import (
     MAX_RATE_HZ,
+    How,
     TimeRangeError,
     rate_problem,
     repeats,
@@ -220,7 +221,9 @@ def capture_from_analog(time: np.ndarray, clock_v: np.ndarray, data_v: np.ndarra
     same way as `digital_csv.load_capture`: sort-by-time if needed, rebase to
     `origin = time.min()` (captures start at a negative pre-trigger time), then a
     level-change sample is `round((t[change] - origin) * rate)`. `sample_rate_hz`
-    is inferred from the median timestamp spacing if not given.
+    is inferred from the median timestamp spacing if not given. The capture's `rate_how` is
+    "inferred" when the rate is read from the time axis, "guessed" when 1 MHz is assumed, and
+    None when the given rate is used.
 
     With `auto_clock`, the forwarded clock is assigned by transition count rather
     than argument order — the clock toggles every UI, so it is the busier of the
@@ -274,6 +277,7 @@ def capture_from_analog(time: np.ndarray, clock_v: np.ndarray, data_v: np.ndarra
         t, cv, dv = t[order], cv[order], dv[order]
 
     rate = sample_rate_hz
+    how: Optional[How] = None
     if rate:
         problem = rate_problem(rate)
         if problem:
@@ -287,9 +291,9 @@ def capture_from_analog(time: np.ndarray, clock_v: np.ndarray, data_v: np.ndarra
             raise ValueError(f"{pre}the time axis steps by {med:g} s, a sample rate above "
                              f"{MAX_RATE_HZ:,.0f} Hz; set the sample rate in the Open "
                              f"Capture dialog")
-        rate = int(round(per_s))
+        rate, how = int(round(per_s)), "inferred"
         if rate < 1:
-            rate = 1_000_000
+            rate, how = 1_000_000, "guessed"
             if per_s > 0:
                 import_notes.warn(source, f"the time axis gives a sample rate of "
                                           f"{per_s:g} Hz, below 1 Hz; 1 MHz is assumed")
@@ -358,4 +362,5 @@ def capture_from_analog(time: np.ndarray, clock_v: np.ndarray, data_v: np.ndarra
     if same:
         import_notes.warn(source, same_sample_note(same, rate))
     return Capture(clock_edges=ce, data_edges=de,
-                   initial_clock=ic, initial_data=id_, sample_rate_hz=int(rate))
+                   initial_clock=ic, initial_data=id_, sample_rate_hz=int(rate),
+                   source=str(source), rate_how=how)

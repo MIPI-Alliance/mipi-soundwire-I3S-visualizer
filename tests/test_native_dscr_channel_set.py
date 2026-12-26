@@ -103,7 +103,7 @@ def test_a_dscr_enabled_channel_is_seeded_and_a_survivor_continues(row):
     commit point, which differs from one reseeded there."""
     levels = swi3score.make_dscr_channel_set_levels(_N, 0x1, 0x3, row)
     plain = _by_channel(_decode(levels))
-    raw = _by_channel(_decode(levels, scrambler_overrides=[(0, 0, False)]))
+    raw = _by_channel(_decode(levels, scrambler_overrides=[(0, 0, 0)]))
     assert raw[1] != plain[1] and raw[0] != plain[0], "test premise: the wire is scrambled"
     assert _descramble_words(raw[1], [0]) == plain[1]
     assert _descramble_words(raw[0], [0]) == plain[0]
@@ -125,7 +125,7 @@ def test_a_windowed_re_decode_matches_the_full_decode_across_a_mid_interval_comm
     from swi3s_studio.session import Session
     levels = swi3score.make_dscr_channel_set_levels(_N, from_mask, to_mask, 3)
     cap = transitions.build_capture_from_levels(levels)
-    st = swi3score.DecoderSettings(); st.collect_bit_samples = True
+    st = swi3score.DecoderSettings(starts_at_cold_start=True); st.collect_bit_samples = True
     full = swi3score.Decoder(cap.sample_source(), st); full.run()
     bits = full.bit_samples()
     sample = np.asarray(bits["sample"], np.int64)
@@ -141,7 +141,7 @@ def test_a_windowed_re_decode_matches_the_full_decode_across_a_mid_interval_comm
 
     def in_window(samples, channels):
         samples = np.asarray(samples, np.int64)
-        keep = (samples >= lo) & (samples <= hi)
+        keep = (samples >= lo) & (samples < hi)
         order = np.argsort(samples[keep], kind="stable")
         return samples[keep][order], np.asarray(channels, np.int32)[keep][order]
 

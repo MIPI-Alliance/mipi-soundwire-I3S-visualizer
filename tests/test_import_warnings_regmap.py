@@ -10,12 +10,13 @@ import pytest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
 
 from swi3s_studio import import_notes
-from swi3s_studio.model.registers import DEFAULT_REGISTERS_JSON, RegisterMap
+from swi3s_studio.model.registers import RegisterMap
 from swi3s_studio.model.regmap_import import (
     PeripheralRegisterMap,
     import_text,
     library_dir,
 )
+from swi3s_studio.paths import data_file
 
 pytestmark = pytest.mark.gui
 
@@ -111,7 +112,7 @@ def test_the_bundled_example_map_reads_without_warnings():
 
 def test_the_spec_map_reads_without_warnings_and_a_damaged_one_says_what_it_skipped(tmp_path):
     with import_notes.collect() as notes:
-        RegisterMap.load(DEFAULT_REGISTERS_JSON)
+        RegisterMap.load(data_file("data/registers.json"))
     assert notes == []
     doc = {"blocks": [{"name": "SLC", "registers": [
         {"name": "OK", "offset": "0x00", "fields": [{"name": "a", "bits": "[0]"}]},
@@ -130,7 +131,7 @@ def test_the_spec_map_reads_without_warnings_and_a_damaged_one_says_what_it_skip
         "SLC.NOOFF",
         "3 field(s) with an unreadable bits spec skipped: SLC.BITS.b, SLC.BITS.inv, "
         "SLC.BITS.wide",
-        "1 array row(s) of an unknown kind kept as one register: SLC.ARR",
+        "1 array row(s) of an unknown kind or index kept as one register: SLC.ARR",
     ]
 
 
@@ -244,7 +245,7 @@ def test_a_mixed_access_warning_clips_the_access_text_it_echoes():
     _pmap, report = import_text(text, "mixed")
     mixed = [w for w in report.warnings if "mixed access" in w]
     assert len(mixed) == 1 and len(mixed[0]) < 300
-    assert "Q" * 40 + "…" in mixed[0] and "Q" * 41 not in mixed[0]
+    assert "Q" * 59 + "…" in mixed[0] and "Q" * 60 not in mixed[0]
 
 
 def _bit_register(name, address, reset=None):
@@ -388,19 +389,3 @@ def test_a_note_raised_twice_is_collected_once_in_constant_time():
     assert len(outer) == 1 and len(inner) == 1
 
 
-def test_a_registers_override_naming_a_missing_file_is_reported_and_the_bundled_map_used(
-        tmp_path, monkeypatch):
-    from swi3s_studio.model import registers
-    missing = str(tmp_path / "regs-new.json")
-    monkeypatch.setenv("SWI3S_REGISTERS", missing)
-    with import_notes.collect() as notes:
-        path = registers._default_registers_json()
-    assert path == registers.bundled_data_path("registers.json")
-    assert [n.source for n in notes] == ["SWI3S_REGISTERS"]
-    assert repr(missing) in notes[0].message and "does not exist" in notes[0].message
-    present = tmp_path / "regs.json"
-    present.write_text("{}", encoding="utf-8")
-    monkeypatch.setenv("SWI3S_REGISTERS", str(present))
-    with import_notes.collect() as notes:
-        assert registers._default_registers_json() == str(present)
-    assert list(notes) == []

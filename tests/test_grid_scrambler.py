@@ -16,7 +16,7 @@ import tempfile
 import pytest
 
 from swi3s_studio.model import viz_engine
-from swi3s_studio.model.bus_config import BusConfig
+from swi3s_studio.model.bus_config import BusConfig, Device
 from swi3s_studio.model.grid_slots import GridSlot
 
 pytestmark = pytest.mark.gui
@@ -34,7 +34,7 @@ def _cfg(wide_bit: bool, sink: bool = False) -> BusConfig:
     cfg = BusConfig(num_columns=6, row_rate_khz=3072.0)
     dp = cfg.dataports[0]
     dp.enabled = True
-    dp.device_number = 0
+    dp.device = Device(0)
     dp.port_direction = sink             # False: source
     dp.scrambler_en = True
     dp.enable_ch = 0b1 if wide_bit else 0b11

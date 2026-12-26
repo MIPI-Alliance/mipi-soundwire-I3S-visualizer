@@ -125,7 +125,7 @@ def test_library_example_loads():
 
 def test_per_device_resolve_routing():
     pmap, _ = _imported()
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     # One WriteA32 to a peripheral register (dev0) and one to a SWI3S DP reg (dev1).
     cmds = [
         {"command": "WriteA32", "crc_valid": True, "has_address": True,

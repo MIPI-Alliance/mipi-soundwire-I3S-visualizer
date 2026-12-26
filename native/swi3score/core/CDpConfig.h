@@ -8,7 +8,9 @@
 #ifndef SWI3S_CDPCONFIG_H
 #define SWI3S_CDPCONFIG_H
 
+#include <algorithm>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <LogicPublicTypes.h>
@@ -51,11 +53,15 @@ struct SwI3sDpConfig
                                   // or -1 for a MANAGER data port. DeviceNumber_REG holds
                                   // 0..11 and cannot carry that sentinel, so a config CSV
                                   // encodes the manager as device 0 + ManagerDataport=True;
-                                  // LoadCsv decodes the pair back to -1 (see managerDp).
+                                  // LoadCsvText decodes the pair back to -1 (see managerDp).
     int  dpNumber = -1;           // data-port index within the device (0..31)
     bool managerDp = false;       // the CSV's ManagerDataport flag, as read. Only the decoded
                                   // deviceNum == -1 should be tested; this is kept so the
                                   // decode is order-independent of the two CSV rows.
+    // The Visualizer's own per-port fields, read and returned (BusConfig) and not decoded.
+    bool EnforceHandover = true;
+    std::string name;
+    std::string displayFields;    // the DisplayFields letters, as written
 
     // Flow Control Port registers.
     int  FCP_HorizontalStart = 0;
@@ -65,6 +71,9 @@ struct SwI3sDpConfig
     bool FCP_GuardEnable = false;
     bool FCP_GuardPolarity = false;
     bool FCP_ScramblerEn = true;  // the DRQ bit is scrambled (0x0E bit 3; FlowMode 2/3). Reset 1.
+    // FlowControlDelay and FCP_ScramblerEn are not known (a config CSV cannot carry them):
+    // the port's flow-control handshakes are not checked.
+    bool fcpUnknown = false;
 
     // --- Derived (mirror DataPortConfig properties) ---
     int numChannels() const
@@ -127,9 +136,25 @@ struct SwI3sDpConfig
                PortDirection == o.PortDirection && GuardEnable == o.GuardEnable &&
                GuardPolarity == o.GuardPolarity && SubRowInterval == o.SubRowInterval &&
                FlowMode == o.FlowMode && PortMode == o.PortMode &&
-               FlowControlDelay == o.FlowControlDelay &&
+               FlowControlDelay == o.FlowControlDelay && fcpUnknown == o.fcpUnknown &&
                ScramblerEn == o.ScramblerEn;
     }
+};
+
+// One cell of a known row of a config CSV, as LoadCsvText read it. `column` counts the row's
+// value cells from 1. `whole` holds a Whole or Flag cell's value read, `decimal` a Decimal one's.
+struct ConfigCell
+{
+    enum Status { AsWritten, Blank, NotNumber, OutOfDomain };
+    enum Kind { Whole, Flag, Decimal, Text };
+    size_t line = 0;
+    std::string key;     // the row's name (an older spelling reads as the name)
+    size_t column = 0;
+    std::string raw;     // the cell as written, as valid UTF-8 (U+FFFD for a byte that is not)
+    Kind kind = Text;
+    long long whole = 0;
+    double decimal = 0.0;
+    Status status = AsWritten;
 };
 
 struct SwI3sConfig
@@ -140,15 +165,18 @@ struct SwI3sConfig
     double RowRateKHz = 0.0;          // rows per second, in kHz (CSV "RowRate")
     // PHY3: the CDS column, CDS_HorizontalStart[4:0] (Column 0 is Sync1, the last column
     // Sync0). -1 = not set by this config; cdsColumn() then gives the caller's column.
-    // BuildConfig reads the committed register; LoadCsv derives it as the visualizer does:
+    // BuildConfig reads the committed register; LoadCsvText derives it as the visualizer does:
     // S1 at Column 0, then its tail (S1TailWidth_REG), its handover (EnforceS1Handover),
     // then the CDS.
     int  CdsHorizontalStart = -1;
     int  S1TailWidth = 0;
     bool S1Handover = true;
     // PHY3: the UIs of the Manager's Sync0 that close each row (the Visualizer's S0Width,
-    // 1..8). Read by LoadCsv for the authored grid; a decoded config keeps 1.
+    // 1..8). Read by LoadCsvText for the authored grid; a decoded config keeps 1.
     int  S0Width = 1;
+    // The Visualizer's own fields, read and returned (BusConfig) and not decoded.
+    int  RowsToDraw = 64;
+    bool EnforceCdsHandover = true;
     std::string description;
 
     // --- Control Data Stream, PER SOURCE ---
@@ -187,17 +215,28 @@ struct SwI3sConfig
 
     std::vector<SwI3sDpConfig> dps;   // positional; a port's number is its dpNumber
 
-    // The PHY3 CDS column for a `columns`-wide row: CdsHorizontalStart when it is set and
-    // lies between Sync1 and Sync0 (1 .. columns - 2), else `fallback`.
+    // The rule for a config whose ports a config CSV gives, on every route that takes one
+    // (LoadCsvText, and a region CSV's section): the format carries no FlowControlDelay or
+    // FCP_ScramblerEn, so each port's flow-control handshakes are left unchecked.
+    void markFromConfigCsv()
+    {
+        for (SwI3sDpConfig& d : dps) d.fcpUnknown = true;
+    }
+
+    // The PHY3 CDS column for a `columns`-wide row, always between Sync1 and Sync0
+    // (1 .. columns - 2, Column 1 in a narrower row): CdsHorizontalStart when it is set and
+    // lies there, else `fallback` when it does, else the register's reset value, clamped.
     int cdsColumn(int columns, int fallback) const
     {
-        if (CdsHorizontalStart >= 1 && CdsHorizontalStart <= columns - 2) return CdsHorizontalStart;
-        return fallback;
+        const int last = std::max(1, columns - 2);
+        if (CdsHorizontalStart >= 1 && CdsHorizontalStart <= last) return CdsHorizontalStart;
+        if (fallback >= 1 && fallback <= last) return fallback;
+        return std::min(swi3s::kDlvCdsColumn, last);
     }
 
     // Column count (NumColumns + 1), CLAMPED to [kMinColumnCount, kMaxColumnCount]. It is
     // used as a MODULUS and as an array bound, and NumColumns arrives unvalidated from an
-    // imported config CSV (LoadCsv takes it straight from parseInt); a zero modulus is
+    // imported config CSV (any int32 a cell holds); a zero modulus is
     // undefined behaviour. The raw register value stays in NumColumns for reporting and
     // round-trip; everything that computes with the count reads it through here —
     // Decoder::run(), CPayloadEngine::buildRuntime (which hands it to
@@ -243,31 +282,27 @@ struct SwI3sConfig
         return false;
     }
 
-    // What LoadCsv did not read as written, one line per field: a port disabled for its
-    // DeviceNumber_REG, a value masked or clamped to its register field, a Reserved value
-    // kept as written (CDS_TailWidth 3, a port's TailWidth, BitWidth, FCP_BitWidth or
-    // FCP_TailWidth 3, PortMode 1), a cell that is
-    // not a number or a boolean, values beyond the last data-port column, a key that is not
-    // a config field, a file that cannot be opened. Cleared and filled by every LoadCsv;
-    // empty for a config built any other way.
+    // What LoadCsvText did not read as written, one line per field and kind: cells that are
+    // not a value, outside their field (read by its policy), blank or missing; a port
+    // disabled for its DeviceNumber_REG; a Reserved value kept as written (CDS_TailWidth 3,
+    // a port's TailWidth, BitWidth, FCP_BitWidth or FCP_TailWidth 3, PortMode 1); values
+    // beyond the last column; a key that is not a config field; a row with values and no
+    // field name; rows the file lacks; a field given on more than one row. Cleared and
+    // filled by every LoadCsvText; empty for a config built any other way.
     std::vector<std::string> warnings;
+    // Every cell of every known row LoadCsvText read, in file order.
+    std::vector<ConfigCell> cells;
 
-    // Load a visualizer-format CSV. Returns false (and sets 'error') only when the file
-    // cannot be opened. Any other content loads: a leading UTF-8 byte-order mark is
-    // dropped, a key it does not recognise is ignored (reported in `warnings` unless it is
-    // a visualizer-only field), and a field it does not carry takes its default.
-    bool LoadCsv(const std::string& path, std::string& error);
+    // Loads a visualizer-format CSV from its text by the grammar and the field table of
+    // CDpConfig.cpp. Any content loads: a leading UTF-8 byte-order mark is dropped, a key it
+    // does not recognise is ignored and reported, and a field it does not carry reads the
+    // table's missing value.
+    void LoadCsvText(const std::string& text);
+
 
 private:
-    // Fills `warnings` from what LoadCsv recorded while reading.
-    void collectWarnings(const std::map<std::string, std::vector<std::string>>& badCells,
-                         const std::vector<std::string>& fieldOrder,
-                         const std::map<std::string, std::vector<std::string>>& extraCells,
-                         const std::vector<std::string>& noDevice,
-                         const std::vector<int>& rawSampleSize,
-                         const std::vector<int>& rawEnableCh,
-                         const std::vector<int>& rawDpNumber,
-                         const std::vector<bool>& gotDpNumber);
+    // Adds to `warnings` the Reserved values the config holds, which read as written.
+    void collectReserved();
 };
 
 #endif // SWI3S_CDPCONFIG_H

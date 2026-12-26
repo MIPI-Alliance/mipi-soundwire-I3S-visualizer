@@ -22,8 +22,11 @@ import collections
 import contextlib
 import os
 import sqlite3
-import subprocess
 import sys
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import outcome  # noqa: E402,I001 — tools/ is not a package; loaded from beside this file
+import proctree  # noqa: E402
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _OUT = os.path.join(_ROOT, "build", "test-report")
@@ -40,9 +43,9 @@ def _subsystem(rel: str) -> str:
 
 def _run_suite(data: str) -> None:
     env = dict(os.environ, PYTHONPATH=".", QT_QPA_PLATFORM="offscreen", COVERAGE_FILE=data)
-    rc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m",
-                         "not perf", "-n", "auto", "--dist", "loadfile", "--cov",
-                         "--cov-context=test", "--cov-report="], cwd=_ROOT, env=env).returncode
+    rc = proctree.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m",
+                       "not perf", "-n", "auto", "--dist", "loadfile", "--cov",
+                       "--cov-context=test", "--cov-report="], cwd=_ROOT, env=env).returncode
     if rc != 0:
         raise SystemExit(f"the suite failed (exit {rc}); no report")
 
@@ -186,4 +189,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    outcome.tool_main(main)

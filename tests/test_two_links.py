@@ -459,7 +459,8 @@ def test_the_export_and_ssp_text_names_the_link(monkeypatch):
     win.set_group_link("bottom", 1)
     _menu_item(win._file_menu, "Export Capture…").trigger()
     assert titles == ["Export Capture — Link 2"]
-    monkeypatch.setattr(win, "_redecode_preserving", lambda apply, after, **_kw: after())
+    monkeypatch.setattr(win, "_request_redecode",
+                        lambda _s, _sets, status="", **_kw: win._status.setText(status))
     win.set_ssp_row_async(-1)
     assert win._status.text().startswith("Link 2: Manual SSP cleared")
 
@@ -478,3 +479,18 @@ def test_locate_sub_capture_names_the_link_it_marked(monkeypatch):
     assert shown == ["Found 1 match(es) on Link 2; cursors placed at each start sample."]
     assert [b.link for b in win._bookmarks] == [1]
     assert "on Link 2" in win._status.text()
+
+
+@pytest.mark.parametrize("index", [-1, -3, 2, True, 1.0])
+def test_the_window_reaches_a_link_by_index_only_through_the_link_set(index):
+    """Set Time Offset and Switch Link name a Link by index through the LinkSet, which refuses
+    a negative, bool, float or past-the-end index: no Link is moved and the active one stays."""
+    from swi3s_studio.ui.main_window import MainWindow
+    QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.load_demo_links()
+    before = ([e.offset_ps for e in win.links], win.links.active_index)
+    with pytest.raises((IndexError, TypeError), match="Link"):
+        win.set_link_offset(index, 5_000)
+    win.switch_link(index)
+    assert ([e.offset_ps for e in win.links], win.links.active_index) == before

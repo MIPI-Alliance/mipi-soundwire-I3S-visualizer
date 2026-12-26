@@ -306,7 +306,7 @@ def test_the_filter_picks_the_format_and_the_file_takes_its_extension(monkeypatc
     d = tv._diagram
     filters = [f for f, _, _ in _EXPORT_FILTERS]
     shown, offered = _export_through_the_dialog(monkeypatch, tv, str(tmp_path / "a"), filters[0])
-    assert offered["name"] == "MP_setup_Man_t_DD.png"
+    assert os.path.basename(offered["name"]) == "MP_setup_Man_t_DD.png"
     assert offered["default"] == filters[0] and filters[0].startswith("PNG, 2×")
     assert not shown
     img = QImage(str(tmp_path / "a.png"))
@@ -315,12 +315,16 @@ def test_the_filter_picks_the_format_and_the_file_takes_its_extension(monkeypatc
     _export_through_the_dialog(monkeypatch, tv, str(tmp_path / "b.png"), one)
     assert QImage(str(tmp_path / "b.png")).width() == d.width()
     svg = next(f for f in filters if f.startswith("SVG"))
-    _export_through_the_dialog(monkeypatch, tv, str(tmp_path / "c.png"), svg)
-    assert not (tmp_path / "c.png").exists()
+    _export_through_the_dialog(monkeypatch, tv, str(tmp_path / "c"), svg)
     ET.parse(str(tmp_path / "c.svg"))
     pdf = next(f for f in filters if f.startswith("PDF"))
-    _export_through_the_dialog(monkeypatch, tv, str(tmp_path / "d.svg"), pdf, light=True)
+    _export_through_the_dialog(monkeypatch, tv, str(tmp_path / "d"), pdf, light=True)
     assert (tmp_path / "d.pdf").read_bytes().startswith(b"%PDF")
+    # A typed extension picks the format over the filter's.
+    _export_through_the_dialog(monkeypatch, tv, str(tmp_path / "e.PNG"), svg)
+    assert QImage(str(tmp_path / "e.PNG")).width() == 2 * d.width()
+    _export_through_the_dialog(monkeypatch, tv, str(tmp_path / "f.svg"), pdf)
+    ET.parse(str(tmp_path / "f.svg"))
 
 
 def test_a_write_that_fails_names_the_file(monkeypatch, tmp_path):
@@ -361,16 +365,13 @@ def test_the_offered_name_and_a_replaced_extension(monkeypatch, tmp_path):
     assert _export_name("PP_setup", "bus length (cm)") == "PP_setup_bus_length_cm"
     assert _export_name("", "") == "diagram"
     _app()
-    rep = (".png", ".svg", ".pdf")
-    assert suffixed_save_path(None, str(tmp_path / "a.PNG"), ".svg", "t",
-                              replaced=rep) == str(tmp_path / "a.svg")
-    assert suffixed_save_path(None, str(tmp_path / "run 1.5"), ".pdf", "t",
-                              replaced=rep) == str(tmp_path / "run 1.5.pdf")
-    assert suffixed_save_path(None, str(tmp_path / "a.pdf"), ".pdf", "t",
-                              replaced=rep) == str(tmp_path / "a.pdf")
+    assert suffixed_save_path(None, str(tmp_path / "run 1.5"), ".pdf", "t") == str(
+        tmp_path / "run 1.5.pdf")
+    assert suffixed_save_path(None, str(tmp_path / "a.PDF"), ".pdf", "t") == str(
+        tmp_path / "a.PDF")
     (tmp_path / "b.svg").write_text("")
     asked = []
     monkeypatch.setattr(QMessageBox, "question", staticmethod(
         lambda _p, _t, text, *a: asked.append(text) or QMessageBox.No))
-    assert suffixed_save_path(None, str(tmp_path / "b.png"), ".svg", "t", replaced=rep) is None
+    assert suffixed_save_path(None, str(tmp_path / "b"), ".svg", "t") is None
     assert len(asked) == 1 and "b.svg" in asked[0]

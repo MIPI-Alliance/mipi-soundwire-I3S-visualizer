@@ -308,7 +308,7 @@ def test_a_hub_delayed_commit_reads_as_the_commands_table_reads_it():
 
     from swi3s_studio.analysis import responses
     levels = _hubbed_commit_levels()
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.forced_column_count, st.decode_audio = 4, False
     st.hub_depth_overrides = [(d, v) for d, v in enumerate(_HUB_DEPTHS) if v]
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4), st)

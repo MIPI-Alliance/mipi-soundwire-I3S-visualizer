@@ -75,15 +75,15 @@ def test_a_slice_of_the_open_capture_is_found_and_each_match_marked(monkeypatch,
     assert all(b.link == 0 for b in marks)
     assert [b.label.split("  ")[0] for b in marks] == [f"Sub {i}/{n}" for i in range(1, n + 1)]
     assert all(b.label.split("  ")[1].startswith("score=") for b in marks)
-    # The slice recurs far more often than the 64 the list holds, and the box says so.
-    assert n == 64
+    # The slice recurs with its own clock timing only where it was cut from: one match there.
+    assert n == 1 and int(marks[0].sample) == int(win._session.capture.clock_edges[0])
+    # Its data bits recur at more offsets than the hit list holds, so the count is a bound.
     status = win._status.text()
-    assert status.startswith("Locate Sub-Capture: ") and status.endswith(
-        f" matches, of which {n} marked with cursors from ref.sal"), status
+    assert status == ("Locate Sub-Capture: at least 1 matches, of which 1 marked with cursors "
+                      "from ref.sal"), status
     ((kind, text, icon),) = shown
     assert (kind, icon) == ("exec", QMessageBox.Icon.NoIcon)
-    assert text.startswith("Found ") and f" matches, of which {n} are marked;" in text
-    assert text.endswith("More matches exist than the list holds."), text
+    assert text.startswith("Found at least 1 matches, of which 1 are marked;"), text
     assert (win._locate_thread, win._locate_worker, win._locate_dlg,
             win._locate_session) == (None, None, None, None)
     assert win._timeline._bookmarks == [(int(b.sample), b.display()) for b in marks]

@@ -9,7 +9,8 @@ Pinned here:
   bus wrote its tooltip names the value written (the read, reset, CSV-import and
   manual-edit tooltips are test_ui_pane_robustness.py's);
 - a Fields cell wider than its column is elided and carries its full text as a tooltip;
-- the device dropdown keeps its selection across a rename.
+- the device dropdown keeps its selection across a rename;
+- a block shows one register per address, the one the address resolves to.
 
 Run: QT_QPA_PLATFORM=offscreen PYTHONPATH=. python3 -m pytest tests/test_register_view_fixes.py
 """
@@ -33,7 +34,7 @@ _NUM_COLUMNS = SLC_BASE + 0x81
 @pytest.fixture
 def view():
     QApplication.instance() or QApplication([])
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     f = DeviceRegisterFile(rmap, 0)
     f.apply_write(_NUM_COLUMNS, bytes([0x05]))
     v = RegisterView(rmap)
@@ -103,7 +104,7 @@ def test_a_fields_list_wider_than_its_column_is_elided_and_carries_a_tooltip(vie
 
 def test_the_device_dropdown_keeps_its_selection_across_a_rename(view):
     v, f = view
-    v.set_files({0: f, 1: DeviceRegisterFile(RegisterMap.load(), 1)})
+    v.set_files({0: f, 1: DeviceRegisterFile(RegisterMap.default(), 1)})
     v._device.setCurrentIndex(v._device.findData(1))
     v.set_device_names({1: "Mic", 0: "Mgr"})
     assert v.current_device() == 1 and "Mic" in v._device.currentText()
@@ -113,7 +114,7 @@ def test_a_device_chosen_before_it_has_a_file_stays_chosen(view):
     """Moving the cursor to an instant before the chosen device has any activity keeps it
     in the dropdown and selected, and the choice is still there when its file returns."""
     v, f = view
-    late = DeviceRegisterFile(RegisterMap.load(), 3)
+    late = DeviceRegisterFile(RegisterMap.default(), 3)
     v.set_files({0: f, 3: late})
     v._device.setCurrentIndex(v._device.findData(3))
     assert v.current_device() == 3
@@ -133,7 +134,7 @@ def test_binding_another_link_forgets_the_chosen_device(view):
 
     a, b = _Sess(), _Sess()
     v.bind_link(a)
-    v.set_files({0: f, 3: DeviceRegisterFile(RegisterMap.load(), 3)})
+    v.set_files({0: f, 3: DeviceRegisterFile(RegisterMap.default(), 3)})
     v._device.setCurrentIndex(v._device.findData(3))
     v.bind_link(a)                                   # the same Link again: kept
     assert v._chosen_device == 3
@@ -145,7 +146,7 @@ def test_binding_another_link_forgets_the_chosen_device(view):
 def test_a_saved_device_with_no_file_at_the_cursor_is_chosen_and_kept(view):
     from swi3s_studio.ui import view_state
     v, f = view
-    late = DeviceRegisterFile(RegisterMap.load(), 3)
+    late = DeviceRegisterFile(RegisterMap.default(), 3)
     assert v._device.findData(3) < 0                      # nothing written to device 3 yet
     view_state.restore_registers(v, {"device": 3})
     assert v.current_device() == 3
@@ -174,3 +175,51 @@ def test_a_saved_device_outside_the_device_range_is_reported(view, saved):
         view_state.restore_registers(v, {"device": saved}, source="ws.json")
     assert len(notes) == 1 and "device" in notes[0].message
     assert v.current_device() == 0
+
+
+def test_a_block_shows_one_register_per_address_the_one_it_resolves_to(tmp_path):
+    """A map that lists several registers at one address shows, in each data port's block,
+    the register that address resolves to, once, in the map's order: a block's rows are at
+    most one per address, however many registers the map lists. A device's Peripheral block
+    does so by its peripheral map's `resolve`."""
+    import json
+
+    from swi3s_studio.model.registers import DP_BASE, DP_STRIDE, RegisterSpec
+    from swi3s_studio.model.regmap_import import PeripheralRegisterMap
+    QApplication.instance() or QApplication([])
+    regs = [{"name": "A", "offset": "0x0"}, {"name": "B", "offset": "0x1"},
+            {"name": "C", "offset": "0x0"}, *({"name": f"D{k}", "offset": "0x3"}
+                                              for k in range(300))]
+    path = tmp_path / "map.json"
+    path.write_text(json.dumps({"blocks": [{"name": "DP", "registers": regs}]}),
+                    encoding="utf-8")
+    rmap = RegisterMap.load(str(path))
+    f = DeviceRegisterFile(rmap, 0)
+    for dp in (0, 5):
+        f.apply_write(DP_BASE + dp * DP_STRIDE + 1, bytes([1]))
+    v = RegisterView(rmap)
+    v.set_files({0: f})
+    root = v._tree.invisibleRootItem()
+    blocks = {root.child(i).text(0): root.child(i) for i in range(root.childCount())}
+    for dp in (0, 5):
+        node = blocks[f"Data Port Registers — DP{dp}"]
+        rows = [node.child(i) for i in range(node.childCount())]
+        assert [r.text(0) for r in rows] == ["B", "C", "D299"]
+        for r in rows:
+            key = r.data(0, Qt.UserRole)
+            assert rmap.resolve(int(key[1])).register.name == r.text(0)
+    base = 0x40000000
+    pmap = PeripheralRegisterMap(name="V", registers=[
+        RegisterSpec(name=n, offset=0, abs_address=base + a, reset=0, access="RW",
+                     dual_ranked=False, curr_offset=None, fields=[])
+        for n, a in (("A", 0), ("B", 1), ("C", 0))])
+    v.set_peripheral_maps({0: pmap})
+    root = v._tree.invisibleRootItem()
+    node = next(root.child(i) for i in range(root.childCount())
+                if root.child(i).text(0).startswith("Peripheral Registers"))
+    rows = [node.child(i) for i in range(node.childCount())]
+    assert node.text(0) == "Peripheral Registers — V (2)"
+    assert [r.text(0) for r in rows] == ["B", "C"]
+    for r in rows:
+        assert pmap.resolve(int(r.data(0, Qt.UserRole)[1])).name == r.text(0)
+    v.deleteLater()

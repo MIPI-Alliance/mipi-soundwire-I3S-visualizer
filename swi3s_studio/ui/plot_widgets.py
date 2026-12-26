@@ -14,7 +14,7 @@ class XWheelViewBox(pg.ViewBox):
     def wheelEvent(self, ev, axis=None):
         try:
             horizontal = ev.orientation() == Qt.Horizontal
-        except Exception:                          # noqa: BLE001 — no orientation()
+        except AttributeError:                     # a QWheelEvent has no orientation()
             horizontal = False
         if horizontal:
             (x0, x1), _ = self.viewRange()

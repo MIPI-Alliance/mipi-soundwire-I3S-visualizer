@@ -22,10 +22,13 @@ import ast
 import importlib.util
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import outcome  # noqa: E402,I001 — tools/ is not a package; loaded from beside this file
+import proctree  # noqa: E402
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGETS = ("swi3s_studio/ui/timing_diagram.py", "swi3s_studio/ui/inequality_diagram.py")
@@ -59,9 +62,11 @@ def _run(tmp: str, label: str, marker: str, targets: list[str]) -> tuple[int, st
     cmd = [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
            "--basetemp", os.path.join(tmp, f"{label}-tmp"), "-n", str(_workers()),
            "--dist", "load", "--cov", f"--cov-config={rc}", "--cov-report=",
-           "--cov-context=test", f"--junitxml={xml}", "-m", marker, *targets]
-    env = dict(os.environ, QT_QPA_PLATFORM=os.environ.get("QT_QPA_PLATFORM", "offscreen"))
-    status = subprocess.run(cmd, cwd=_ROOT, env=env).returncode
+           "--cov-context=test", f"--junitxml={xml}", "-m", marker]
+    env = dict(os.environ, QT_QPA_PLATFORM=os.environ.get("QT_QPA_PLATFORM", "offscreen"),
+               PYTHONUTF8="1")
+    with proctree.arg_file(targets) as listed:
+        status = proctree.run([*cmd, f"@{listed}"], cwd=_ROOT, env=env).returncode
     return status, data, xml
 
 
@@ -144,4 +149,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    outcome.tool_main(main)

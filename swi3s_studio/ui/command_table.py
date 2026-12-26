@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import re
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import numpy as np
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
@@ -94,118 +94,146 @@ def _device_list(mask: int) -> str:
     return _collapse_ranges(devs) if devs else "—"
 
 
-# ---- boolean free-text filter (and / or / parentheses over substring terms) ----
-# Tokeniser: split on parens and the AND/OR keywords (word-bounded, case-insensitive),
-# keeping them; the text between is a literal substring term (spaces preserved).
-_TOK_RE = re.compile(r"\s*(\(|\)|\band\b|\bor\b)\s*", re.IGNORECASE)
+# ---- the Filter Expression: and / or / parentheses over substring terms ----
+MAX_FILTER_DEPTH = 32          # parentheses nested deeper are refused (FilterError)
+MAX_FILTER_TERMS = 256         # an expression holding more terms is refused (FilterError)
+
+# An operator is `and` or `or` (any case) delimited by white space, a parenthesis or the
+# text's ends; the text between operators and parentheses is a term.
+_TOK_RE = re.compile(r"(?<![^\s()])(and|or)(?![^\s()])|[()]", re.IGNORECASE)
+
+
+class FilterError(ValueError):
+    """A Filter Expression past MAX_FILTER_DEPTH or MAX_FILTER_TERMS; the message names
+    the limit."""
 
 
 def _tokenize(text: str) -> list:
-    toks = []
-    for part in _TOK_RE.split(text):
-        if not part:
-            continue
-        s = part.strip()
-        if not s:
-            continue
-        low = s.lower()
-        if s in ("(", ")"):
-            toks.append(s)
-        elif low in ("and", "or"):
-            toks.append(low.upper())
-        else:
-            toks.append(("TERM", low))
+    """`text` as "(", ")", "AND", "OR" and ("TERM", term) tokens. A term is the text between
+    operators and parentheses, stripped and lower-cased; an empty one is dropped."""
+    toks: list = []
+    pos = 0
+    for m in _TOK_RE.finditer(text):
+        term = text[pos:m.start()].strip().lower()
+        if term:
+            toks.append(("TERM", term))
+        tok = m.group(0)
+        toks.append(tok if tok in "()" else tok.upper())
+        pos = m.end()
+    term = text[pos:].strip().lower()
+    if term:
+        toks.append(("TERM", term))
     return toks
 
 
-def _join(op: str, a, b):
-    """`a op b`, where a missing operand (None) leaves the other side unchanged."""
-    if a is None:
-        return b
-    if b is None:
-        return a
-    return (op, a, b)
+def _group(op: str, nodes: list):
+    """`nodes` joined by `op`, a child of the same operator flattened into it; one node
+    is itself, none is None."""
+    flat: list = []
+    for n in nodes:
+        flat.extend(n[1] if n[0] == op else [n])
+    return None if not flat else flat[0] if len(flat) == 1 else (op, flat)
+
+
+def _limits(toks: list) -> None:
+    """Raise FilterError when `toks` nest parentheses deeper than MAX_FILTER_DEPTH or hold
+    more than MAX_FILTER_TERMS terms; an unmatched ")" does not count."""
+    depth = deepest = terms = 0
+    for t in toks:
+        if t == "(":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif t == ")":
+            depth = max(0, depth - 1)
+        elif isinstance(t, tuple):
+            terms += 1
+    if deepest > MAX_FILTER_DEPTH:
+        raise FilterError(f"The expression nests parentheses {deepest} deep; at most "
+                          f"{MAX_FILTER_DEPTH} are read.")
+    if terms > MAX_FILTER_TERMS:
+        raise FilterError(f"The expression holds {terms} terms; at most "
+                          f"{MAX_FILTER_TERMS} are read.")
 
 
 def parse_filter(text: str):
-    """Parse a free-text query into a predicate AST. Grammar (AND binds tighter
-    than OR; parentheses override; adjacent terms imply AND):
+    """Parse a Filter Expression into ("TERM", term), ("and", [nodes]) or ("or", [nodes]),
+    or None for an expression with no term.
 
-        or_expr  := and_expr ('or' and_expr)*
-        and_expr := factor (('and')? factor)*
-        factor   := '(' or_expr ')' | TERM
+    - A term is the text between operators and parentheses, stripped and lower-cased, so a
+      run of words is one phrase term.
+    - `and`/`or` (any case) are operators only as whole words delimited by white space, a
+      parenthesis or the text's ends.
+    - Groups and terms with no operator between them meet as AND; AND binds tighter than OR.
+    - An operator with a missing operand is ignored, an unmatched ")" is ignored, an
+      unclosed "(" closes at the end, and an empty group is nothing.
 
-    Returns an AST node (tuple) or None for empty input. Malformed input is parsed
-    best-effort and never raises: an operator with a missing operand ('write or') leaves
-    the other side as it is, an unmatched ')' is ignored, and an unclosed '(' closes at
-    the end."""
-    toks = []
-    depth = 0
-    for t in _tokenize(text or ""):
-        if t == ")":
-            if depth == 0:
-                continue                                  # unmatched ')'
-            depth -= 1
-        elif t == "(":
-            depth += 1
-        toks.append(t)
-    if not toks:
-        return None
-    pos = 0
+    Raises FilterError past MAX_FILTER_DEPTH or MAX_FILTER_TERMS, and nothing else. The
+    parse is iterative, so its result does not depend on the caller's stack."""
+    toks = _tokenize(text or "")
+    _limits(toks)
+    stack: list = [([], [])]           # each open group: (its OR operands, the current AND run)
 
-    def peek():
-        return toks[pos] if pos < len(toks) else None
-
-    def parse_or():
-        nonlocal pos
-        node = parse_and()
-        while peek() == "OR":
-            pos += 1
-            node = _join("or", node, parse_and())
-        return node
-
-    def parse_and():
-        nonlocal pos
-        node = parse_factor()
-        while True:
-            t = peek()
-            if t == "AND":
-                pos += 1
-                node = _join("and", node, parse_factor())
-            elif t == "(" or isinstance(t, tuple):       # adjacency = implicit AND
-                node = _join("and", node, parse_factor())
-            else:
-                return node
-
-    def parse_factor():
-        nonlocal pos
-        t = peek()
+    def close(frame):
+        alts, run = frame
+        if run:
+            alts.append(_group("and", run))
+        return _group("or", alts)
+    for t in toks:
         if t == "(":
-            pos += 1
-            node = parse_or()
-            if peek() == ")":
-                pos += 1
-            return node
-        if isinstance(t, tuple):                          # TERM
-            pos += 1
-            return t
-        return None                                       # operator / ')' / end: no operand
+            stack.append(([], []))
+        elif t == ")":
+            if len(stack) > 1:
+                node = close(stack.pop())
+                if node is not None:
+                    stack[-1][1].append(node)
+        elif t == "OR":
+            alts, run = stack[-1]
+            if run:
+                alts.append(_group("and", run))
+                run.clear()
+        elif t != "AND":
+            stack[-1][1].append(t)
+    while len(stack) > 1:
+        node = close(stack.pop())
+        if node is not None:
+            stack[-1][1].append(node)
+    return close(stack[0])
 
-    return parse_or()
 
-
-def eval_filter(node, hay: str) -> bool:
-    """Evaluate a parse_filter AST against a lowercased haystack string."""
+def compile_filter(node) -> Callable[[str], bool]:
+    """A predicate over a lower-cased haystack for a parse_filter node (None: every
+    haystack). A node's terms are tested in one C-level all/any; each child group is one
+    call, so a row costs 1 + the number of groups evaluated in Python calls."""
     if node is None:
-        return True
-    op = node[0]
-    if op == "TERM":
-        return node[1] in hay
-    if op == "and":
-        return eval_filter(node[1], hay) and eval_filter(node[2], hay)
-    if op == "or":
-        return eval_filter(node[1], hay) or eval_filter(node[2], hay)
-    return True
+        return lambda hay: True
+    if node[0] == "TERM":
+        term = node[1]
+        return lambda hay: term in hay
+    terms = [k[1] for k in node[1] if k[0] == "TERM"]
+    subs = [compile_filter(k) for k in node[1] if k[0] != "TERM"]
+    if node[0] == "and":
+        if not subs:
+            return lambda hay: all(map(hay.__contains__, terms))
+
+        def every(hay):
+            if not all(map(hay.__contains__, terms)):
+                return False
+            for sub in subs:
+                if not sub(hay):
+                    return False
+            return True
+        return every
+    if not subs:
+        return lambda hay: any(map(hay.__contains__, terms))
+
+    def some(hay):
+        if any(map(hay.__contains__, terms)):
+            return True
+        for sub in subs:
+            if sub(hay):
+                return True
+        return False
+    return some
 
 
 class CommandTableModel(RowOriginMixin, QAbstractTableModel):
@@ -628,8 +656,10 @@ class CommandFilterProxy(QSortFilterProxyModel):
 
     def __init__(self) -> None:
         super().__init__()
-        self._text_ast = None          # parsed boolean query (None = match all)
-        self._text_src = ""            # the text filter as typed
+        self._text_match = None        # compiled Filter Expression (None = match all)
+        self._text_src = ""            # the Filter Expression applied
+        self.refused_text = ""         # a saved expression refused by its limits, kept as it was
+        self.refusal = ""              # why refused_text was refused
         self._kinds: set = set()       # empty = all command kinds
         self._kinds_none = False       # Commands ▸ None: no kind at all (not "empty = all")
         self._errors_only = False
@@ -692,12 +722,22 @@ class CommandFilterProxy(QSortFilterProxyModel):
             self.refiltering = prev
 
     def set_text(self, text: str) -> None:
-        ast = parse_filter(text)
-        self._text_src = str(text)
-        self._refilter(lambda: setattr(self, "_text_ast", ast))
+        """Filter by Filter Expression `text`. Raises FilterError past its limits before
+        anything changes; a text applied clears a refused one."""
+        node = parse_filter(text)
+        self._text_src, self.refused_text, self.refusal = str(text), "", ""
+        self._refilter(lambda: setattr(self, "_text_match",
+                                       None if node is None else compile_filter(node)))
+
+    def refuse_text(self, text: str, reason: str) -> None:
+        """Apply no text filter, and hold `text` as the refused expression, with `reason`,
+        until a text is applied: a saved expression past the limits is shown and saved back
+        as it was."""
+        self.set_text("")
+        self.refused_text, self.refusal = str(text), reason
 
     def filter_text(self) -> str:
-        """The text filter as typed (the parsed form is what filters)."""
+        """The text filter as applied (the parsed form is what filters)."""
         return self._text_src
 
     def set_kinds(self, kinds, none: bool = False) -> None:
@@ -734,7 +774,7 @@ class CommandFilterProxy(QSortFilterProxyModel):
             bits.append("Grp " + ", ".join(str(g) for g in sorted(self._groups)))
         if self._errors_only:
             bits.append("Errors")
-        if self._text_ast is not None:
+        if self._text_match is not None:
             bits.append("expr")
         return bits
 
@@ -790,9 +830,8 @@ class CommandFilterProxy(QSortFilterProxyModel):
             gm = int(cmd.get("group_mask", 0))
             if not any(gm & (1 << g) for g in self._groups):
                 return False
-        if self._text_ast is not None:
-            if not eval_filter(self._text_ast, model.search_text(row)):
-                return False
+        if self._text_match is not None and not self._text_match(model.search_text(row)):
+            return False
         return True
 
 

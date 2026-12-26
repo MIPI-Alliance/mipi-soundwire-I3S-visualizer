@@ -3,12 +3,15 @@
 Logic 2 (Export → CSV, digital) writes a header row ``Time [s], Channel 0,
 Channel 1, …`` then one row per sample-or-transition: an absolute time in seconds
 and a 0/1 per channel. We turn two chosen channels (clock, data) into edge
-(transition) arrays and infer the sample rate from the grid the timestamps sit on
-(`timebase.rate_from_times`).
+(transition) arrays and read the sample rate with `timebase.infer_rate` over three lines:
+the rows where the clock changes, those where the data changes (a row where both change is
+in both), and every other row, which merges the unchosen columns, so a column skewed against
+the others is weighed with them. The Time column's precision is its print format, classified
+over every cell (`timebase.TimeCells`).
 
 The first row is the header and must not start with a number. Its first cell may name
-the Time unit in brackets (``Time [ms]``; see `_TIME_UNITS`); the times are scaled to
-seconds. A byte-order mark before the first cell is not part of it. A row is one line of at most
+the Time unit in brackets (``Time [ms]``; see `_TIME_UNITS`), the unit the times are read
+in. A byte-order mark before the first cell is not part of it. A row is one line of at most
 `MAX_LINE_CHARS` characters, and a line whose double quotes do not all open and close a cell
 is read with them removed (`_data_lines`).
 """
@@ -16,27 +19,28 @@ from __future__ import annotations
 
 import csv
 import re
+from fractions import Fraction
 from operator import itemgetter
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from .. import import_notes
-from . import saleae_binary
-from .capture import Capture
+from ..untrusted import quoted
+from .capture import Capture, hold_edges
 from .timebase import (
     MAX_LINE_CHARS,
-    MAX_RATE_HZ,
+    Declared,
+    RateReading,
+    TimeCells,
     TimeRangeError,
     check_rate,
-    coarser_grid_note,
-    quoted,
-    rate_from_times,
+    infer_rate,
+    rate_bytes,
     repeats,
     require_distinct,
     same_sample_note,
     text_csv,
-    to_samples,
 )
 
 # Cell texts read as level 1; any other cell is level 0.
@@ -154,106 +158,55 @@ def read_header(path: str) -> List[str]:
 # row and its peak is the batch (every cell a Python string).
 _SCAN_CHUNK = 50_000
 
-# Data rows whose timestamps give the sample rate: the first this many. `scan` and
-# `load_capture` take the rate from the same rows of a file whose rows are all complete,
-# so the probe reports the rate the loader uses.
-_RATE_ROWS = 1 << 16
-
-
 @text_csv
 def scan(path: str, max_rows: int = 2_000_000) -> Tuple[List[int], int]:
     """(transitions per channel column, inferred rate) from ONE pass over up to `max_rows`
     data rows, read in batches, so a pre-decode look at a large export costs one bounded
     read and a few MB. Counts are per channel column (index 0 == CSV column 1), the
-    forwarded clock toggling every UI. The rate is `timebase.rate_from_times` over the
-    first `_RATE_ROWS` timestamps (the Time column scaled by the header's unit,
-    `time_unit`), or 0 when there are none. The columns are the header's (`read_header`).
-    A column is counted over the rows that have a cell for it, as the loader reads the
-    rows that have a cell for its two columns; the rate is taken from the rows that have a
-    cell for a channel. A line longer than `MAX_LINE_CHARS` raises ValueError
+    forwarded clock toggling every UI. The rate is `scan_reading`'s, or 0 when the rows give
+    none. The columns are the header's (`read_header`). A level cell a row lacks keeps its
+    column's level (`_Rows`). A line longer than `MAX_LINE_CHARS` raises ValueError
     (`_data_lines`)."""
+    counts, reading = scan_reading(path, max_rows)
+    return counts, reading.rate_hz if reading is not None else 0
+
+
+@text_csv
+def scan_reading(path: str, max_rows: int = 2_000_000
+                 ) -> Tuple[List[int], Optional[RateReading]]:
+    """`scan`'s counts and its rate reading (None when the rows give none): the reading
+    `load_capture` makes with no typed rate, from the same lines (`_Rows`), over the rows
+    read."""
     from itertools import islice
     with open(path, newline="", encoding="utf-8-sig") as f:
         header = _header_row(f, path)
         r = csv.reader(_data_lines(f, path))
         if not header or len(_trim_header(header)) < 2:
-            return [], 0
+            return [], None
         scale = time_unit(header)[0]
-        header = _trim_header(header)
-        ncols = len(header) - 1                     # channel columns after Time
-        counts = [0] * ncols
-        last: List[Optional[int]] = [None] * ncols  # each column's level ending the last batch
-        rate_times: List[np.ndarray] = []
-        rate_left = _RATE_ROWS
+        ncols = len(_trim_header(header)) - 1          # channel columns after Time
+        rows = _Rows(ncols)
+        cells = TimeCells()
         left = max_rows
         while left > 0:
             raw = list(islice(r, min(_SCAN_CHUNK, left)))
             if not raw:
                 break
             left -= len(raw)
-            rows = [row for row in raw if len(row) > 1]         # a time and a channel cell
+            batch = [row for row in raw if len(row) > 1]        # a time and a channel cell
             del raw
-            if not rows:
-                continue
-            full = all(len(row) > ncols for row in rows)
-            for c in range(ncols):
-                col = rows if full else [row for row in rows if len(row) > c + 1]
-                if not col:
-                    continue
-                lvl = np.fromiter((row[c + 1].strip() in _TRUE for row in col),
-                                  dtype=np.int8, count=len(col))
-                counts[c] += int(np.count_nonzero(np.diff(lvl)))
-                if last[c] is not None and int(lvl[0]) != last[c]:
-                    counts[c] += 1                   # a transition across the batch seam
-                last[c] = int(lvl[-1])
-            times = [row[0] for row in rows]
-            try:
-                t = np.asarray(times, dtype=np.float64)          # fast path: all numeric
-            except ValueError:                                   # a stray non-numeric cell
-                t = np.full(len(times), np.nan)
-                for n, v in enumerate(times):
-                    try:
-                        t[n] = float(v)
-                    except ValueError:
-                        pass
-            t = t[np.isfinite(t)] * scale                        # as `_convert` keeps rows
-            if rate_left > 0 and t.size:
-                rate_times.append(t[:rate_left])
-                rate_left -= rate_times[-1].size
-    rate = rate_from_times(np.concatenate(rate_times)) if rate_times else 0
-    return counts, rate
+            if batch:
+                t, ok = _times(batch, cells)
+                rows.add(t, _levels(batch, ncols)[ok])
+    try:
+        return rows.counts, _infer(path, rows, cells, scale, None)
+    except ValueError:                       # the times give no rate
+        return rows.counts, None
 
 
-@text_csv
-def looks_complementary(path: str, clock_col: int, data_col: int,
-                        max_rows: int = 100_000) -> bool:
-    """True when two channels form a DLV differential pair — always opposite
-    (``data == NOT clock``). That marks a partial DLV (PHY3) capture with no
-    cold-start (see analysis.dlv_detect). A forwarded-clock (FBCSE) pair is
-    independent (~half the rows differ), so the 0.99 threshold separates them
-    cleanly. `clock_col`/`data_col` are 1-based CSV columns (0 is Time)."""
-    m = max(clock_col, data_col)
-    n = diff = 0
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        if not _header_row(f, path):
-            return False
-        r = csv.reader(_data_lines(f, path))
-        for i, row in enumerate(r):
-            if i >= max_rows:
-                break
-            if len(row) <= m:
-                continue
-            a = row[clock_col].strip() in _TRUE
-            b = row[data_col].strip() in _TRUE
-            n += 1
-            diff += (a != b)
-    return n > 0 and diff / n >= 0.99
-
-
-def infer_sample_rate(path: str, max_rows: int = 2_000_000) -> int:
-    """Infer the capture rate from the grid the first `_RATE_ROWS` timestamps sit on
-    (`scan`, `timebase.rate_from_times`). Returns 0 if it can't be inferred."""
-    return scan(path, max_rows)[1]
+def _unit(scale: float) -> Fraction:
+    """The exact seconds per Time unit of a `time_unit` scale (a power of ten)."""
+    return Fraction(repr(scale))
 
 
 
@@ -262,31 +215,38 @@ def infer_sample_rate(path: str, max_rows: int = 2_000_000) -> int:
 # the file's length.
 _ROW_CHUNK = 200_000
 
-# Peak bytes per row of `load_capture` on a time-ascending file, an upper bound: a row
-# adds at most one uint64 edge to each of the two channels (16 while reading), and
-# joining a channel's per-batch edge arrays into one copies that channel's edges once
-# (8 more, after the last batch is released).
-_READ_BYTES_PER_ROW = 16
-_BYTES_PER_ROW = 24
-# Peak bytes per row on a file whose rows are not in time order, an upper bound. It is
-# read whole into arrays (float64 time and two int8 levels, 10) and sorted, which also
-# holds the int64 sort order (8) and one sorted copy of the time (8).
-_UNSORTED_BYTES_PER_ROW = 26
+# Peak bytes per row and channel column of `load_capture` on a time-ascending file, an
+# upper bound, phase by phase:
+# - reading: a row's time is on the line of each column whose level it changes, or on the
+#   line of rows that change none (`_READ_BYTES_PER_ROW` per channel column);
+# - joining: a line's per-batch arrays are joined into one, which copies that line once
+#   (`_BYTES_PER_ROW` per channel column and one more);
+# - converting: the lines but the chosen two are released; each chosen line is converted to
+#   samples (`RateReading.samples`) and released, and its samples are held as the Capture's
+#   checked edges (`hold_edges`, one copy) and released: at most three arrays of 8 per row
+#   at once, the other chosen line or its held edges, this line or its samples, and the
+#   copy (`_SAMPLE_BYTES_PER_ROW`).
+_READ_BYTES_PER_ROW = 8
+_BYTES_PER_ROW = 8
+_SAMPLE_BYTES_PER_ROW = 24
+# Peak bytes per row on a file whose rows are not in time order, an upper bound: it is read
+# whole into arrays (the float64 time and an int8 level per channel column) and sorted (the
+# int64 sort order and one sorted copy of the time, 16), then its lines are built as for an
+# ascending file; each level array is held twice while it is joined and sorted.
+_UNSORTED_BYTES_PER_ROW = 32
+_UNSORTED_BYTES_PER_COLUMN = 10
 # Python-object bytes per row of a batch, beyond the row's text: the row list with its
 # GC header, the time cell's str header, and the batch's pointer lists. An upper bound,
 # enforced by test_a_digital_csv_peaks_within_its_prediction. A one-character level cell
 # is a cached str, so a cell costs its list pointer.
 _ROW_OBJECT_BYTES = 200
 _CELL_POINTER_BYTES = 8
-# Bytes per row of the first `_RATE_ROWS` rows while the rate is inferred from them:
-# the rows held as arrays (10), their times joined (8), and `rate_from_times`; an upper
-# bound, enforced by test_a_digital_csv_peaks_within_its_prediction.
-_RATE_BYTES_PER_ROW = 64
 
 
 def _batch_bytes(ncols: int, row_text_bytes: float) -> int:
-    """Peak working set of one batch of `_ROW_CHUNK` rows of `ncols` cells each."""
-    per_row = _ROW_OBJECT_BYTES + ncols * _CELL_POINTER_BYTES + row_text_bytes
+    """Peak working set of one batch of `_ROW_CHUNK` rows of `ncols` cells each: the rows,
+    and an int8 level per cell (`_levels`)."""
+    per_row = _ROW_OBJECT_BYTES + ncols * (_CELL_POINTER_BYTES + 1) + row_text_bytes
     return int(_ROW_CHUNK * per_row)
 
 
@@ -305,11 +265,14 @@ def predict_peak_bytes(rows: int, ncols: int, sample_bytes: bytes,
     while joining the edge arrays.
     `ascending=False` prices a file whose rows are not in time order."""
     batch = (_batch_bytes(ncols, _row_text_bytes(sample_bytes))
-             + min(int(rows), _RATE_ROWS) * _RATE_BYTES_PER_ROW)
+             + rate_bytes(int(rows)))
     rows = int(rows)
+    lines = max(1, ncols - 1)                       # the channel columns, each a line
     if not ascending:
-        return rows * _UNSORTED_BYTES_PER_ROW + batch
-    return max(rows * _READ_BYTES_PER_ROW + batch, rows * _BYTES_PER_ROW)
+        return rows * (_UNSORTED_BYTES_PER_ROW + ncols * _UNSORTED_BYTES_PER_COLUMN) + batch
+    return max(rows * _READ_BYTES_PER_ROW * lines + batch,
+               rows * _BYTES_PER_ROW * (lines + 1),
+               rows * _SAMPLE_BYTES_PER_ROW)
 
 
 class CsvTooLargeError(MemoryError):
@@ -370,8 +333,6 @@ class _RowNotes:
         self.time_unit = ""
         self.bad_time: List[Any] = [0, 0, ""]
         self.bad_level: Dict[str, List[Any]] = {}
-        self.rate_defaulted = False
-        self.coarser = ""
         self.unsorted = False
 
     def report(self, path: str) -> None:
@@ -405,11 +366,6 @@ class _RowNotes:
                                    f"line {first:,}: {quoted(text)})")
         if self.unsorted:
             import_notes.warn(src, "the rows are not in time order; they are sorted by time")
-        if self.rate_defaulted:
-            import_notes.warn(src, "the timestamps do not give a sample rate; 1 MHz is "
-                                   "assumed")
-        if self.coarser:
-            import_notes.warn(src, self.coarser)
 
 
 def _check_levels(batch: List[list], col: int, role: str, base: int,
@@ -430,26 +386,10 @@ def _check_levels(batch: List[list], col: int, role: str, base: int,
             rec[0] += 1
 
 
-def _convert(batch: List[list], clock_col: int, data_col: int,
-             notes: Optional[_RowNotes] = None, base: int = 0,
-             lines: Optional[List[int]] = None, scale: float = 1.0
-             ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(time float64 in seconds, clock int8, data int8) of one batch of rows, dropping
-    any row whose time cell is not a finite number; a time cell is `scale` seconds per
-    unit.
-
-    Levels come from `np.fromiter` over a membership test on the stripped cell. With
-    `notes`, the batch's unreadable cells are counted there; a row's line number is
-    `lines[k]`, or `base + k` when `lines` is None.
-    """
-    if notes is not None:
-        _check_levels(batch, clock_col, "clock", base, lines, notes)
-        _check_levels(batch, data_col, "data", base, lines, notes)
-    n = len(batch)
-    cv = np.fromiter((row[clock_col].strip() in _TRUE for row in batch),
-                     dtype=np.int8, count=n)
-    dv = np.fromiter((row[data_col].strip() in _TRUE for row in batch),
-                     dtype=np.int8, count=n)
+def _times(batch: List[list], cells: Optional[TimeCells] = None
+           ) -> Tuple[np.ndarray, np.ndarray]:
+    """(each row's time float64 in the Time column's unit, whether it is a finite number) of
+    one batch; with `cells`, the finite cells' print format is added there."""
     tcol = [row[0] for row in batch]
     try:
         tt = np.asarray(tcol, dtype=np.float64)        # fast path: all numeric
@@ -462,28 +402,62 @@ def _convert(batch: List[list], clock_col: int, data_col: int,
             except ValueError:
                 pass
     ok = np.isfinite(tt)               # nan and +-inf are not times
+    if cells is not None:
+        cells.add(tcol if ok.all() else [c for c, keep in zip(tcol, ok.tolist()) if keep])
+    return tt[ok] if not ok.all() else tt, ok
+
+
+def _levels(batch: List[list], ncols: int) -> np.ndarray:
+    """(rows, `ncols`) int8 levels of the channel cells of one batch, -1 for a cell a row
+    lacks."""
+    n = len(batch)
+    out = np.empty((n, ncols), dtype=np.int8)
+    full = all(len(row) > ncols for row in batch)
+    for c in range(ncols):
+        k = c + 1
+        out[:, c] = (np.fromiter((row[k].strip() in _TRUE for row in batch),
+                                 dtype=np.int8, count=n) if full else
+                     np.fromiter(((row[k].strip() in _TRUE) if len(row) > k else -1
+                                  for row in batch), dtype=np.int8, count=n))
+    return out
+
+
+def _convert(batch: List[list], ncols: int, clock_col: int, data_col: int,
+             notes: Optional[_RowNotes] = None, base: int = 0,
+             lines: Optional[List[int]] = None, cells: Optional[TimeCells] = None
+             ) -> Tuple[np.ndarray, np.ndarray]:
+    """(time float64 in the Time column's unit, the `_levels` of its `ncols` channel
+    columns) of one batch of rows, dropping any row whose time cell is not a finite number;
+    with `cells`, the kept time cells' print format is added there.
+
+    With `notes`, the batch's unreadable clock and data cells are counted there; a row's
+    line number is `lines[k]`, or `base + k` when `lines` is None.
+    """
+    if notes is not None:
+        _check_levels(batch, clock_col, "clock", base, lines, notes)
+        _check_levels(batch, data_col, "data", base, lines, notes)
+    lv = _levels(batch, ncols)
+    tt, ok = _times(batch, cells)
     if not ok.all():
         if notes is not None:
             bad = np.flatnonzero(~ok)
             k = int(bad[0])
             if not notes.bad_time[0]:
                 notes.bad_time[1] = lines[k] if lines is not None else base + k
-                notes.bad_time[2] = tcol[k]
+                notes.bad_time[2] = batch[k][0]
             notes.bad_time[0] += int(bad.size)
-        tt, cv, dv = tt[ok], cv[ok], dv[ok]
-    if scale != 1.0:
-        tt = tt * scale
-    return tt, cv, dv
+        lv = lv[ok]
+    return tt, lv
 
 
-def _batches(r, m: int, clock_col: int, data_col: int, notes: Optional[_RowNotes] = None,
-             scale: float = 1.0):
+def _batches(r, m: int, ncols: int, clock_col: int, data_col: int,
+             notes: Optional[_RowNotes] = None, cells: Optional[TimeCells] = None):
     """Yield `_convert`ed batches of the rows left in reader `r` that have a cell at
     column `m`. A batch none of whose rows has a cell at `m` yields nothing; a batch whose
     time cells are all not numbers yields empty arrays, so the caller can tell a file
     with no usable rows from one with no numeric times. With `notes`, the skipped rows
     and the rows with cells past the header are counted there (line numbers count the
-    header as line 1). The Time column is `scale` seconds per unit."""
+    header as line 1). With `cells`, the time cells' print format is added there."""
     # Read a batch with `list(islice(r, _ROW_CHUNK))` and filter it with a comprehension.
     from itertools import islice
     line = 2                           # the first data row's line
@@ -513,147 +487,162 @@ def _batches(r, m: int, clock_col: int, data_col: int, notes: Optional[_RowNotes
                         notes.extra[0] += 1
         del raw
         if batch:
-            out = _convert(batch, clock_col, data_col, notes, base, lines, scale)
+            out = _convert(batch, ncols, clock_col, data_col, notes, base, lines, cells)
             del batch                  # released before the next batch is read
             yield out
 
 
-class _Line:
-    """One channel's edges, built a batch at a time."""
-
-    def __init__(self) -> None:
-        self.parts: List[np.ndarray] = []
-        self.last: Optional[int] = None      # level of the last row added
-        self.initial = False
-        self.grid = ""                       # the off-grid warning of the first edges, or ""
-        self._grid_seen = 0                  # edges checked against the grid so far
-
-    def add(self, t: np.ndarray, levels: np.ndarray, origin: float, rate: int) -> None:
-        """Append the edges of one batch: the rows whose level differs from the row
-        before, the first row of the file excepted, at round((t - origin) * rate)."""
-        if self.last is None:
-            self.initial = bool(levels[0])
-            change = np.flatnonzero(np.diff(levels)) + 1
-        else:
-            change = np.flatnonzero(np.diff(levels, prepend=np.int8(self.last)))
-        if change.size:
-            self.parts.append(to_samples(t[change], origin, rate))
-            if not self.grid and self._grid_seen < saleae_binary._GRID_CHECK:
-                head = t[change][:saleae_binary._GRID_CHECK - self._grid_seen]
-                self._grid_seen += head.size
-                self.grid = saleae_binary.grid_note(head, rate, origin)
-        self.last = int(levels[-1])
-
-    def edges(self) -> np.ndarray:
-        """The edges added so far as one array; the per-batch arrays are released."""
-        parts, self.parts = self.parts, []
-        if not parts:
-            return np.zeros(0, dtype=np.uint64)
-        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+def _joined(parts: List[np.ndarray]) -> np.ndarray:
+    """`parts` as one array; the list is emptied, so each part is released once copied."""
+    if not parts:
+        return np.zeros(0)
+    if len(parts) == 1:
+        return parts.pop()
+    out = np.concatenate(parts)
+    parts.clear()
+    return out
 
 
-def _rate_of(times: List[np.ndarray], notes: Optional[_RowNotes] = None) -> int:
-    """`rate_from_times` over the first `_RATE_ROWS` of `times`, or 1 MHz if it has
-    too few distinct times to give one (noted in `notes`). A rate above `MAX_RATE_HZ`
-    raises `TimeRangeError`."""
-    t = np.concatenate(times)[:_RATE_ROWS] if times else np.zeros(0)
-    rate = rate_from_times(t)
-    if rate > MAX_RATE_HZ:
-        raise TimeRangeError(f"the timestamps give a sample rate of {rate:.4g} Hz, above the "
-                             f"{MAX_RATE_HZ:,.0f} Hz limit; set the sample rate in the Open "
-                             f"Capture dialog")
-    if not rate and notes is not None:
-        notes.rate_defaulted = True
-    if rate and notes is not None:
-        notes.coarser = coarser_grid_note(t, rate)
-    return rate or 1_000_000
+class _Rows:
+    """The rate reading's lines of a read, built a batch at a time from each row's time and
+    its channel levels in time order: one line per channel column, the times of the rows that
+    change its level, and one of the rows that change none (the first row changes none), so
+    the lines are the same whatever columns are chosen; a chosen column's line is its edges.
+    A level cell a row lacks keeps its column's level. Each column's changes are counted."""
+
+    def __init__(self, ncols: int) -> None:
+        self.counts = [0] * ncols
+        self.last = np.full(ncols, -1, dtype=np.int8)     # each column's level so far
+        self.initial = np.full(ncols, -1, dtype=np.int8)  # each column's first level
+        self.parts: List[List[np.ndarray]] = [[] for _ in range(ncols + 1)]
+        self.joined: Dict[str, np.ndarray] = {}
+        self.first: Optional[float] = None
+        self.rows = 0
+
+    def add(self, t: np.ndarray, levels: np.ndarray) -> None:
+        n = int(t.size)
+        if not n:
+            return
+        if self.first is None:
+            self.first = float(t[0])
+        self.rows += n
+        ncols = len(self.counts)
+        rest = np.ones(n, dtype=bool)
+        for c in range(ncols):
+            lv = levels[:, c]
+            gone = lv < 0
+            if gone.any():                         # a lacked cell keeps the level before it
+                at = np.where(gone, -1, np.arange(n))
+                np.maximum.accumulate(at, out=at)
+                lv = np.where(at >= 0, lv[np.maximum(at, 0)], self.last[c])
+            if self.initial[c] < 0:
+                known = np.flatnonzero(lv >= 0)
+                if known.size:
+                    self.initial[c] = lv[known[0]]
+            change = np.empty(n, dtype=bool)
+            change[0] = self.last[c] >= 0 and lv[0] >= 0 and lv[0] != self.last[c]
+            change[1:] = (lv[1:] != lv[:-1]) & (lv[:-1] >= 0)
+            self.last[c] = lv[-1]
+            k = int(np.count_nonzero(change))
+            self.counts[c] += k
+            if k:
+                self.parts[c].append(t[change])
+                rest &= ~change
+        if rest.any():
+            self.parts[ncols].append(t[rest])
+
+    def lines(self) -> Dict[str, np.ndarray]:
+        """The lines as one array each, joined one at a time; the parts are released."""
+        names = [f"column {c + 1}" for c in range(len(self.counts))] + ["rest"]
+        self.joined = {name: _joined(p) for name, p in zip(names, self.parts)}
+        return self.joined
+
+    def level_lines(self) -> List[str]:
+        """The lines whose consecutive times are changes of one level: the columns' lines."""
+        return [f"column {c + 1}" for c in range(len(self.counts))]
+
+    def keep_only(self, cols: Tuple[int, ...]) -> None:
+        """Release every joined line but those of `cols`."""
+        names = {f"column {c + 1}" for c in cols}
+        self.joined = {k: v for k, v in self.joined.items() if k in names}
+
+    def held_samples(self, col: int, reading: RateReading, name: str) -> np.ndarray:
+        """Channel column `col`'s change times as samples of `reading`, held as checked edges
+        (`hold_edges`, named `name`); the line is released once converted, and the unheld
+        samples once held."""
+        line = self.joined.pop(f"column {col + 1}")
+        samples = reading.samples(line)
+        del line
+        return hold_edges(samples, name)
 
 
-def _read_ascending(r, m: int, clock_col: int, data_col: int,
-                    rate: Optional[int], notes: Optional[_RowNotes] = None,
-                    scale: float = 1.0):
-    """Edges of a time-ascending file, one batch at a time: ``(clock _Line, data
-    _Line, rate, numeric rows, any rows)``, or None at the first row earlier than the
-    row before it.
+def _infer(path: str, rows: _Rows, cells: TimeCells, scale: float,
+           rate: Optional[int]) -> RateReading:
+    """The rate reading of a read: the rate typed, else the one `infer_rate` reads from its
+    lines; sample 0 is the grid's sample nearest the first row. With no rate typed, when the
+    first row is the only row that changes no level (the capture's start, no change) and the
+    reading of every row is a guess, the rows but the first are read again: that reading,
+    when it is no guess, is the one."""
+    lines = rows.lines()
+    if rows.first is None:
+        raise ValueError(f"{path}: no times")
+    prec = cells.precision(rows.first)
 
-    A batch's edges are kept and its rows released, so what grows with the file is
-    the edge arrays. Until the rate is known (`_RATE_ROWS` rows read, or the end of
-    the file) the batches are held as arrays.
-    """
-    clk, dat = _Line(), _Line()
-    pending: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    pending_rows = 0
-    origin = 0.0
+    def read(lines: Dict[str, np.ndarray]) -> RateReading:
+        return infer_rate(lines, precision={k: prec for k in lines}, unit=_unit(scale),
+                          source=path, levels=rows.level_lines(),
+                          declared=[Declared(Fraction(rate), "typed")] if rate else ())
+
+    reading = read(lines)
+    rest = lines["rest"]
+    if (not rate and reading.how == "guessed" and rest.size == 1
+            and float(rest[0]) == rows.first
+            and sum(int(v.size) for k, v in lines.items() if k != "rest") >= 2):
+        again = read({**lines, "rest": rest[:0]})
+        if again.how != "guessed":
+            reading = again
+    return reading.at(rows.first)
+
+
+def _read_ascending(r, m: int, rows: _Rows, clock_col: int, data_col: int,
+                    notes: Optional[_RowNotes] = None, cells: Optional[TimeCells] = None):
+    """Read a time-ascending file into `rows`, one batch at a time: ``(numeric rows, any
+    rows)``, or None at the first row earlier than the row before it."""
     t_last = -np.inf
-    rows = 0
     any_rows = False
-    for t, cv, dv in _batches(r, m, clock_col, data_col, notes, scale):
+    for t, lv in _batches(r, m, len(rows.counts), clock_col, data_col, notes, cells):
         any_rows = True
         if not t.size:
             continue
         if t[0] < t_last or (t.size > 1 and bool(np.any(t[1:] < t[:-1]))):
             return None
-        if not rows:
-            origin = float(t[0])    # sample 0: the earliest time of an ascending file
         t_last = float(t[-1])
-        rows += t.size
-        pending.append((t, cv, dv))
-        pending_rows += t.size
-        if not rate:
-            if pending_rows < _RATE_ROWS:
-                continue
-            rate = _rate_of([p[0] for p in pending], notes)
-        for pt, pc, pd in pending:
-            clk.add(pt, pc, origin, rate)
-            dat.add(pt, pd, origin, rate)
-        pending = []
-    if pending:
-        rate = rate or _rate_of([p[0] for p in pending], notes)
-        for pt, pc, pd in pending:
-            clk.add(pt, pc, origin, rate)
-            dat.add(pt, pd, origin, rate)
-    return clk, dat, int(rate or 1_000_000), rows, any_rows
+        rows.add(t, lv)
+    return rows.rows, any_rows
 
 
-def _read_unsorted(r, m: int, clock_col: int, data_col: int, rate: Optional[int],
-                   notes: Optional[_RowNotes] = None, scale: float = 1.0):
-    """Edges of a file whose rows are not in time order: every row is read into
-    arrays and sorted by time (stable), then the edges are taken as for an ascending
-    file. Same return shape as `_read_ascending`."""
+def _read_unsorted(r, m: int, rows: _Rows, clock_col: int, data_col: int,
+                   notes: Optional[_RowNotes] = None, cells: Optional[TimeCells] = None):
+    """Read a file whose rows are not in time order into `rows`: every row is read into
+    arrays and sorted by time (stable), then added as for an ascending file. Same return
+    shape as `_read_ascending`."""
     t_parts: List[np.ndarray] = []
-    c_parts: List[np.ndarray] = []
-    d_parts: List[np.ndarray] = []
+    l_parts: List[np.ndarray] = []
     any_rows = False
-    for t, cv, dv in _batches(r, m, clock_col, data_col, notes, scale):
+    for t, lv in _batches(r, m, len(rows.counts), clock_col, data_col, notes, cells):
         any_rows = True
         t_parts.append(t)
-        c_parts.append(cv)
-        d_parts.append(dv)
+        l_parts.append(lv)
     if not any_rows:
-        return _Line(), _Line(), int(rate or 1_000_000), 0, False
-    if not rate:
-        rate = _rate_of(t_parts, notes)  # the first rows in FILE order, as `scan` reads
-    t = np.concatenate(t_parts)
-    t_parts.clear()
-    cv = np.concatenate(c_parts)
-    c_parts.clear()
-    dv = np.concatenate(d_parts)
-    d_parts.clear()
-    if t.size < 2:
-        return _Line(), _Line(), int(rate), int(t.size), True
+        return 0, False
+    t = _joined(t_parts)
     order = np.argsort(t, kind="stable")
     t = t[order]
-    cv = cv[order]
-    dv = dv[order]
+    lv = _joined(l_parts)[order]
     del order
-    # Rebase to the earliest timestamp so sample 0 = capture start and no time goes
-    # negative (a negative * rate would wrap through the uint64 cast to garbage).
-    origin = float(t[0])
-    clk, dat = _Line(), _Line()
-    for i in range(0, t.size, _ROW_CHUNK):          # bounds the per-edge temporaries
-        clk.add(t[i:i + _ROW_CHUNK], cv[i:i + _ROW_CHUNK], origin, rate)
-        dat.add(t[i:i + _ROW_CHUNK], dv[i:i + _ROW_CHUNK], origin, rate)
-    return clk, dat, int(rate), int(t.size), True
+    for i in range(0, t.size, _ROW_CHUNK):          # bounds the per-row temporaries
+        rows.add(t[i:i + _ROW_CHUNK], lv[i:i + _ROW_CHUNK])
+    return rows.rows, True
 
 
 @text_csv
@@ -663,12 +652,13 @@ def load_capture(path: str, clock_col: int, data_col: int,
     """Build a Capture from a digital CSV using the chosen clock/data columns
     (column indices into the CSV; column 0 is Time).
 
-    Rows are read in batches of `_ROW_CHUNK`; each batch's edges are kept and its
-    rows released, so the Python-object working set is bounded by `_ROW_CHUNK` and
-    what grows with the file is the edge arrays. Logic captures start at a negative
+    Rows are read in batches of `_ROW_CHUNK`; each batch's times are kept on the rate
+    reading's lines and the chosen columns' edges (`_Rows`) and its rows released, so the
+    Python-object working set is bounded by `_ROW_CHUNK` and what grows with the file is
+    those arrays: one time per row and changed column (`_BYTES_PER_ROW`). Logic captures start at a negative
     (pre-trigger) time, so sample 0 is the earliest timestamp. With no
-    `sample_rate_hz` the rate is `timebase.rate_from_times` over the first
-    `_RATE_ROWS` timestamps.
+    `sample_rate_hz` the rate is `timebase.infer_rate` over every row's time; with one,
+    every time off its grid is counted. The reading's notes are import warnings.
 
     A file whose rows are not in time order is read a second time, whole, and sorted
     (the C++ TransitionSampleSource requires ascending edges); its peak is priced at
@@ -730,7 +720,10 @@ def _load_capture(path: str, clock_col: int, data_col: int,
             budget = memory_budget(max_bytes)
             if predicted > budget:
                 raise CsvTooLargeError(path, rows_est, predicted, budget)
-        got = _read_ascending(r, m, clock_col, data_col, sample_rate_hz, notes, scale)
+        keep = (clock_col - 1, data_col - 1)
+        cells = TimeCells()
+        rows = _Rows(ncols - 1)
+        got = _read_ascending(r, m, rows, clock_col, data_col, notes, cells)
 
     if got is None:
         if max_bytes != 0:
@@ -744,26 +737,31 @@ def _load_capture(path: str, clock_col: int, data_col: int,
             notes.unsorted = True
             notes.time_unit = time_unit(header)[1]
             r = csv.reader(_data_lines(f, path, notes))
-            got = _read_unsorted(r, m, clock_col, data_col, sample_rate_hz, notes, scale)
+            cells = TimeCells()
+            rows = _Rows(ncols - 1)
+            got = _read_unsorted(r, m, rows, clock_col, data_col, notes, cells)
 
-    clk, dat, rate, rows, any_rows = got
+    n_rows, any_rows = got
     if not any_rows:
         n = notes.short[0]
         raise ValueError(f"{path}: not enough rows to form a capture" + (
             f" ({n:,} row{'s' if n != 1 else ''} too short for the chosen columns "
             f"{'were' if n != 1 else 'was'} skipped, the first at line {notes.short[1]:,})"
             if n else ""))
-    if rows < 2:
+    if n_rows < 2:
         raise ValueError(f"{path}: not enough numeric rows to form a capture")
     notes.report(path)
-    for role, col, line in (("clock", clock_col, clk), ("data", data_col, dat)):
-        if line.grid:
-            import_notes.warn(import_notes.source_name(path), f"{role} column {col}: {line.grid}")
-    ce = clk.edges()
-    de = dat.edges()
+    initial = (bool(rows.initial[keep[0]] == 1), bool(rows.initial[keep[1]] == 1))
+    reading = _infer(path, rows, cells, scale, sample_rate_hz)
+    rows.keep_only(keep)
+    ce = rows.held_samples(keep[0], reading, f"{path}: clock_edges")
+    de = rows.held_samples(keep[1], reading, f"{path}: data_edges")
+    src = import_notes.source_name(path)
+    for note in reading.notes:
+        import_notes.warn(src, note)
     same = repeats(ce) + repeats(de)
     if same:
-        import_notes.warn(import_notes.source_name(path), same_sample_note(same, rate))
-    return Capture(clock_edges=ce, data_edges=de,
-                   initial_clock=clk.initial, initial_data=dat.initial,
-                   sample_rate_hz=int(rate))
+        import_notes.warn(src, same_sample_note(same, reading.rate_hz))
+    return Capture(clock_edges=ce, data_edges=de, initial_clock=initial[0],
+                   initial_data=initial[1], sample_rate_hz=reading.rate_hz, source=str(path),
+                   rate_how=reading.how)

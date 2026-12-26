@@ -13,9 +13,16 @@
 
 namespace swi3score {
 
-// The longest stream a generator below builds: each throws std::invalid_argument when its
-// samples, intervals or samples per phase argument is above it. One second of 48 kHz audio.
+// Every integer argument of a generator below has one declared range, at its registration in
+// bindings.cpp (swi3score.demo_arg_domains); the binding raises ValueError outside it, and the
+// generators check only the relations between arguments.
+//
+// The longest stream a generator builds: the upper bound of every samples, intervals or
+// samples per phase argument. One second of 48 kHz audio.
 constexpr int kMaxDemoSamplesPerChannel = 48000;
+// The largest value of a 12-bit register field: Interval, SkippingNumerator,
+// SkippingDenominator.
+constexpr int kMaxRegisterField12 = 0xFFF;
 
 // Returns the per-UI data-line levels (Column 0 = NRZS CDS, other columns = idle then
 // audio, scrambled on DP1 and DP3). 'audioSamplesPerChannel' controls the length.
@@ -81,11 +88,10 @@ std::vector<bool> MakeFcpReseedLevels(int intervalsPerPhase = 96,
 // channel 0, and so the port, and a third commit of the same kind, `intervalsPerPhase`
 // intervals later, enables it again together with the new FCP placement: the port's sample
 // index, its scrambler, its interval phase and its DRQ history all start again there. A DRQ
-// outside Columns 1..15 or Rows 0..15, or any of its fcpBitWidth + 1 UIs in Columns 2..14 of
-// Rows 2..4, an `fcpBitWidth` outside 0..3, or another `flowControlDelay`, throws
+// whose fcpBitWidth + 1 UIs leave Column 15 or reach Columns 2..14 of Rows 2..4 throws
 // std::invalid_argument. `scrambled` sets the port's ScramblerEn: TX_PRESENT and every data
 // bit, carrying a sample or not, are scrambled by channel 0's LFSR, seeded at each enable and
-// continuing across the second commit. `commitRowOffset` (0..15, an SSCR without `reenable`
+// continuing across the second commit. `commitRowOffset` (an SSCR without `reenable`
 // only) lands the second commit that many rows past the interval boundary: the SSCR
 // re-anchors the port there and its DRQ history starts again, TX_PRESENT 1 for the first d
 // intervals. `columnsAfter` (16 or 32, 16 with `reenable`) is the column count the second
@@ -96,9 +102,8 @@ std::vector<bool> MakeFcpReseedLevels(int intervalsPerPhase = 96,
 // 64 with a `commitRowOffset` of 6 or more, and 75 with `reenable` or a `columnsAfter` of 32.
 // `skippingNumerator` over `skippingDenominator` sets the port's Payload Interval Skipping
 // from the first commit: a skipped interval carries no transport and no DRQ, and the DRQ
-// history counts the DRQs sent. A denominator outside 1..4095, a numerator outside
-// 0..denominator - 1, or an `intervalsPerPhase` that is not a multiple of the denominator
-// throws std::invalid_argument.
+// history counts the DRQs sent. A numerator at or above the denominator, or an
+// `intervalsPerPhase` that is not a multiple of the denominator, throws std::invalid_argument.
 std::vector<bool> MakeFcpMoveLevels(int intervalsPerPhase = 96, bool dscr = false,
                                     int fcpHStart = 13, int fcpOffset = 12,
                                     int flowControlDelay = 0, bool scrambled = false,
@@ -118,9 +123,8 @@ std::vector<bool> MakeFcpMoveLevels(int intervalsPerPhase = 96, bool dscr = fals
 // fcpBitWidth + 1 UIs and held, followed in its row by one guard UI driven to fcpGuardPolarity
 // when fcpGuardEnable, then fcpTailWidth tail UIs that hold the bus level. The first interval
 // after the port's enable carries TX_PRESENT 1 and each later one, across the second commit,
-// the DRQ of the interval before it. An fcpBitWidth or fcpTailWidth outside 0..3, or a DRQ,
-// guard or tail cell outside Columns 1..15 or Rows 0..15, or in Columns 2..14 of Rows 2..4,
-// throws std::invalid_argument.
+// the DRQ of the interval before it. A DRQ, guard or tail cell past Column 15, or in Columns
+// 2..14 of Rows 2..4, throws std::invalid_argument.
 std::vector<bool> MakeFcpGuardTailLevels(int intervalsPerPhase = 96, bool dscr = false,
                                          int fcpHStart = 8, int fcpOffset = 12,
                                          int fcpBitWidth = 0, int fcpTailWidth = 0,
@@ -156,8 +160,7 @@ struct DemoLevels {
     std::vector<bool> levels;
     std::vector<int> rowColumns;
 };
-// `cdsColumn` (1..14, off the data-port columns 4..9; any other value throws
-// std::invalid_argument) other than 2 programs CDS_HorizontalStart with the 16-column
+// `cdsColumn` (off the data-port columns 4..9, else std::invalid_argument) other than 2 programs CDS_HorizontalStart with the 16-column
 // config, so the CDS moves there at that commit.
 DemoLevels MakeDemoLevelsPhy3(int audioSamplesPerChannel = 32, int cdsColumn = 2);
 
@@ -181,8 +184,7 @@ std::vector<bool> MakeDscrDisableLevels(int samplesPerChannel = 32, bool disable
 // which starts on Column 0 of the commit's row with its interval anchored there, or
 // (`enableChannel`) channel 1 on dp0, which keeps its phase. A correct decode keeps dp0's
 // running channel uninterrupted and decodes the new one from its first sample. The DSCR
-// carries `dscrRowDelay` as its Row_Delay byte (0..255; throws std::invalid_argument
-// outside it); the bus still applies the new config where a Row_Delay of 14 puts it, so a
+// carries `dscrRowDelay` as its Row_Delay byte; the bus still applies the new config where a Row_Delay of 14 puts it, so a
 // value outside 14..15 gives a DSCR the decode flags and does not commit. The SSCR carries
 // `sscrRowDelay` the same way.
 std::vector<bool> MakeDscrEnableLevels(int samplesPerChannel = 32, bool enableChannel = false,
@@ -191,9 +193,8 @@ std::vector<bool> MakeDscrEnableLevels(int samplesPerChannel = 32, bool enableCh
 // Test fixture for a DSCR that changes a running port's channel set: one scrambled 16-bit
 // PCM port (dp0, Columns 1-7, 64-row Interval, data in its first rows) on an 8-column bus.
 // An SSCR enables the channels in `fromMask` (bits 0-2); after `samplesPerChannel` intervals
-// a DSCR commits `toMask`, its commit point `rowInInterval` rows into an interval. Both masks
-// keep bits 0-2 only, a `fromMask` of 0 enables channel 0, and `rowInInterval` is clamped to
-// 0..63. The port
+// a DSCR commits `toMask`, its commit point `rowInInterval` rows into an interval. A `fromMask`
+// of 0 enables channel 0. The port
 // keeps its interval phase across the DSCR; a channel's scrambler is seeded at its enable.
 // Channel c carries sineSample(c, index, 15). Returns bus levels for MemorySampleSource.
 std::vector<bool> MakeDscrChannelSetLevels(int samplesPerChannel = 32, unsigned fromMask = 0x3,
@@ -220,14 +221,16 @@ std::vector<bool> MakeImmediateSampleSizeLevels(int samplesPerChannel = 32, int 
 // (rows/interval - 1; 0 == every row transports == "1 Row"), then a single WriteA32
 // writes dp0's EnableCh0/HCount register directly at its _CURR address (0x2000 + 0xC1)
 // re-asserting EnableCh0 — legal framing either way, but the decode must flag it as an
-// error iff `interval` != 0. An `interval` above 4095, past the 12-bit Interval register,
-// or a `samplesPerChannel` x (`interval` + 1) above 64 x kMaxDemoSamplesPerChannel Rows,
-// throws std::invalid_argument. Returns bus levels for MemorySampleSource.
+// error iff `interval` != 0. Its samples are the widest, up to 16 bits, one interval of
+// one-bit rows carries, so every interval decodes audio. A `samplesPerChannel` x
+// (`interval` + 1) above 64 x kMaxDemoSamplesPerChannel Rows throws
+// std::invalid_argument. Returns bus levels for MemorySampleSource.
 std::vector<bool> MakeEnableChCurrWriteLevels(int samplesPerChannel = 32, int interval = 0);
 
 // Test fixture for the running-port write rule: one 16-bit PCM port (64-row Interval),
 // committed and running; after `samplesPerChannel` samples a single WriteA32 writes `value`
-// to the register at `base` + `offset` (`offset` 0..0xFF; the default base is dp0's block,
+// to the register at `base` + `offset` (at most 0xFFFFFFFF, else std::invalid_argument; the
+// default base is dp0's block,
 // e.g. offset 0x0E FlowControl) while the wire keeps the committed config. With `beforeRun`
 // the write is the last setup write before the SSCR. Returns bus levels for
 // MemorySampleSource.
@@ -246,11 +249,11 @@ std::vector<bool> MakeRunningPortWriteLevels(int samplesPerChannel, int offset, 
 // row_in_interval is still 0, so the only thing wrong is the skipping phase (the unexpected
 // SSP of Section 9.1.6.2.1). The stream is at most 4 * kMaxDemoSamplesPerChannel intervals;
 // a ratio that needs more (samples * denominator / (denominator - numerator)) throws
-// std::invalid_argument, as does a `numerator` or `denominator` above 4095, past its 12-bit
-// register. A `denominator` below 1 is written to the bus as 0, which reads as the
+// std::invalid_argument. A `numerator` at or above the denominator skips every interval
+// (no samples). A `denominator` of 0 is written to the bus as 0, which reads as the
 // register's reset value 1. Returns bus levels for MemorySampleSource.
-// Each SSPA carries `sspaRowDelay` as its Row_Delay byte (0..255; throws
-// std::invalid_argument outside it), placed where a Row_Delay of 14 puts its SSP.
+// Each SSPA carries `sspaRowDelay` as its Row_Delay byte, placed where a Row_Delay of 14
+// puts its SSP.
 std::vector<bool> MakeSkippingLevels(int samplesPerChannel = 200, int numerator = 13,
                                      int denominator = 160, bool misalignedSspa = false,
                                      int sspaRowDelay = 14);
@@ -260,11 +263,32 @@ std::vector<bool> MakeSkippingLevels(int samplesPerChannel = 200, int numerator 
 // `intervalsPerPhase` intervals a single-ranked write to SLC_SkippingDenominator[7:0] sets
 // `toDenominator`, applied at that interval boundary with no SSP; the port keeps its
 // interval phase and skipping accumulator and skips by the new ratio for another
-// `intervalsPerPhase` intervals. Each value must be 1..255, else std::invalid_argument.
+// `intervalsPerPhase` intervals.
 std::vector<bool> MakeImmediateSkippingDenominatorLevels(int intervalsPerPhase = 64,
                                                         int numerator = 1,
                                                         int fromDenominator = 4,
                                                         int toDenominator = 8);
+
+// Test fixture for a capture that joins a running port: one scrambled `width`-bit PCM port
+// of device 0 (dp0, one channel, 16-row Interval) in `flowMode` (0 Normal, 1 TX_CONTROLLED,
+// 2 RX_CONTROLLED, 3 ASYNC; FlowControlDelay `flowControlDelay`) on a 16-column bus, running
+// from row 0 with its scrambler mid-sequence. After `samplesPerChannel` intervals the setup
+// writes the port's config and NumColumns again and an SSCR commits it, its SSP on an
+// interval boundary; the wire's port carries on unchanged, scrambler and DRQ pipeline
+// included, for `samplesPerChannel` more intervals. Sample n of the port is
+// sineAt(1000 Hz, 48 kHz, n, width - 1) counted from row 0. Returns bus levels for
+// MemorySampleSource.
+std::vector<bool> MakeRunningJoinLevels(int width = 16, int flowMode = 0,
+                                        int flowControlDelay = 0, int samplesPerChannel = 32);
+
+// Test fixture for a column-count change with no bring-up: `rowsBefore` rows of Pings at
+// `fromColumns` columns from row 0, then a WriteA32 of NumColumns_Next = `toColumns` - 1 and
+// of one unscrambled 16-bit PCM port (dp0 of device 0, column 1, 32-row Interval) and an
+// SSCR committing both; from its SSP the bus runs at `toColumns` columns carrying sample n =
+// sineSample(0, n, 15), with a second SSCR, writing nothing, halfway through the
+// `rowsAfter` rows. Returns bus levels for MemorySampleSource.
+std::vector<bool> MakeColumnChangeLevels(int fromColumns = 2, int toColumns = 16,
+                                         int rowsBefore = 6000, int rowsAfter = 12000);
 
 } // namespace swi3score
 

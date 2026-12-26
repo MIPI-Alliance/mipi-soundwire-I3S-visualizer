@@ -1,17 +1,19 @@
 [build-system]
 # 0.11 is the first release that reads an SPDX `license` string and `license-files`.
-requires = ["scikit-build-core>=0.11", "pybind11>=2.12"]
+requires = ["scikit-build-core>=0.11", "pybind11>=3.0,<4"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "swi3score"
 # The minor version is the module's score_abi (bindings.cpp); bump both together.
-version = "0.19.0"
+version = "0.22.0"
 description = "SWI3S decode core (pybind11): PHY1, PHY2 and PHY3/DLV"
 readme = "README.md"
-# LICENSE.md is the repository root's LICENSE.md, copied so the wheel and sdist carry it.
+# LICENSE.md is the repository root's LICENSE.md, copied so the wheel and sdist carry it;
+# licenses/pybind11/LICENSE is the licence of the pybind11 headers the module is compiled from,
+# the release series the build requirement names.
 license = "BSD-3-Clause"
-license-files = ["LICENSE.md"]
+license-files = ["LICENSE.md", "licenses/pybind11/LICENSE"]
 requires-python = ">=3.11"
 
 [tool.scikit-build]

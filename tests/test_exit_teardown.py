@@ -236,8 +236,7 @@ def test_ctrl_c_closes_the_window_from_the_event_loop_not_inside_a_callback():
 def test_a_refused_close_leaves_ctrl_c_quitting():
     """A close the window refuses is not a quit under way: the next Ctrl+C asks again
     rather than killing the process."""
-    proc = _run(_app("QTimer.singleShot(300, lambda: signal.raise_signal(signal.SIGINT)); "
-                     "QTimer.singleShot(900, lambda: signal.raise_signal(signal.SIGINT))", """
+    proc = _run(_app("QTimer.singleShot(300, lambda: signal.raise_signal(signal.SIGINT))", """
         _close = mw.MainWindow.closeEvent
         refused = []
         def _refuse_once(self, event):
@@ -245,6 +244,8 @@ def test_a_refused_close_leaves_ctrl_c_quitting():
                 refused.append(1)
                 print("REFUSED", flush=True)
                 event.ignore()
+                # the second press comes after the refusal, however long the first close took
+                QTimer.singleShot(300, lambda: signal.raise_signal(signal.SIGINT))
                 return None
             return _close(self, event)
         mw.MainWindow.closeEvent = _refuse_once

@@ -68,10 +68,10 @@ def _load_async_kinds(tree) -> list:
     return found
 
 
-def test_every_re_decode_goes_through_redecode_preserving():
+def test_every_re_decode_goes_through_request_redecode():
     """The one `_load_async(..., kind="redecode")` call in main_window.py is
-    `_redecode_preserving`'s, so every re-decode of the loaded capture keeps the cursor
-    and the status message the same way."""
+    `_request_redecode`'s, so every re-decode of the loaded capture records what it sets
+    and keeps the view and the status message the same way."""
     tree = ast.parse(_SOURCE.read_text(encoding="utf-8"))
     redecodes = [name for name, kind in _load_async_kinds(tree) if kind == "redecode"]
-    assert redecodes == ["_redecode_preserving"]
+    assert redecodes == ["_request_redecode"]

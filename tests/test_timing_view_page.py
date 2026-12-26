@@ -24,6 +24,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 from swi3s_studio import import_notes
 from swi3s_studio.timing import CalcInputs, compute
 from swi3s_studio.timing.spec_source import SPEC_SOURCES, LaunchMode
+from swi3s_studio.untrusted import shown
 
 pytestmark = [pytest.mark.gui, pytest.mark.usefixtures("shared_compute")]
 
@@ -149,7 +150,7 @@ def test_every_row_less_key_is_reachable():
 # ---- restored settings -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), "abc", None, [1.0], True])
+@pytest.mark.parametrize("bad", [float("nan"), "abc", None, [1.0], True])
 def test_a_restored_value_that_is_not_a_number_takes_its_default_and_is_reported(bad):
     tv = _tv()
     before = tv._max[("proposed", "V_IH")].value()
@@ -203,7 +204,7 @@ def test_the_forced_keeper_flag_round_trips_is_checked_and_reset_clears_it():
     assert not _notes(tv, d) and tv._keeper_forced_check.isChecked()
     for value in ("true", 1, [True]):
         notes = _notes(tv, {"man_keeper_forced": value})
-        assert any(f"'man_keeper_forced' {value!r} is not true or false" in n
+        assert any(f"'man_keeper_forced' {shown(value)} is not true or false" in n
                    for n in notes), value
         assert not tv._keeper_forced_check.isChecked()
     tv._keeper_forced_check.setChecked(True)
@@ -223,7 +224,7 @@ def test_a_saved_handover_flag_is_kept_and_a_missing_or_bad_one_follows_the_pair
     for value in ("false", "no", 0, 1, [], [True]):
         tv._ho_ui_check.setChecked(False)
         notes = _notes(tv, {"handover_ui": value})
-        assert any(f"'handover_ui' {value!r} is not true or false; the selected pair's "
+        assert any(f"'handover_ui' {shown(value)} is not true or false; the selected pair's "
                    "allocation (true) is used" in n for n in notes), (value, notes)
         assert tv._ho_ui_check.isChecked(), value
     for value in (True, False):
@@ -280,7 +281,7 @@ def test_load_example_reports_a_non_number_and_an_inverted_range(tmp_path, monke
 
 def test_names_this_version_does_not_read_are_cut_in_the_warning():
     """An oversized key or row name in a file makes neither warning oversized."""
-    from swi3s_studio.ui.timing_view import _SHOWN_VALUE_CHARS
+    from swi3s_studio.untrusted import NOTE_CHARS
     big = "k" * 50_000
     tv = _tv()
     msgs = _notes(tv, {big: 1})
@@ -292,7 +293,7 @@ def test_names_this_version_does_not_read_are_cut_in_the_warning():
         tv._deserialize_side("proposed", payload, source="t.json")
     msgs = [n.message for n in notes]
     assert msgs and all(len(m) < 300 for m in msgs), [len(m) for m in msgs]
-    assert any("k" * (_SHOWN_VALUE_CHARS - 2) + "…" in m for m in msgs)
+    assert any("k" * (NOTE_CHARS - 2) + "…" in m for m in msgs)
 
 
 def test_names_this_version_does_not_read_are_listed_three_at_a_time():
@@ -387,7 +388,7 @@ def test_load_example_without_a_yaml_reader_refuses_a_non_json_file(tmp_path, mo
     path.write_text("Man_t_IS: {min: 1.0, max: 2.0}\n")
     shown = []
     monkeypatch.setattr(timing_view, "_HAVE_YAML", False)
-    monkeypatch.setattr(timing_view.QMessageBox, "critical",
+    monkeypatch.setattr(timing_view.plain.QMessageBox, "critical",
                         lambda *a, **k: shown.append(a[2]))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(path), ""))
     tv._load_proposed()
@@ -407,7 +408,7 @@ def test_save_example_leaves_the_earlier_file_whole_when_a_write_fails(tmp_path,
 
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(path), ""))
     monkeypatch.setattr(timing_view.json, "dump", failing_dump)
-    monkeypatch.setattr(timing_view.QMessageBox, "critical", lambda *a, **k: shown.append(a[2]))
+    monkeypatch.setattr(timing_view.plain.QMessageBox, "critical", lambda *a, **k: shown.append(a[2]))
     tv._save_proposed()
     assert shown == ["disk full"]
     assert path.read_text(encoding="utf-8") == '{"kept": true}'
@@ -432,7 +433,7 @@ def test_save_example_stages_in_a_new_file_and_leaves_the_users_own_files_alone(
     import swi3s_studio.ui.timing_view as view
     from swi3s_studio import fsutil
     shown = []
-    monkeypatch.setattr(view.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
+    monkeypatch.setattr(view.plain.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
     monkeypatch.setattr(fsutil.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("full")))
     target.unlink()
     tv._save_proposed()
@@ -446,7 +447,7 @@ def test_load_example_caps_the_file_by_its_bytes(tmp_path, monkeypatch):
     is under the cap is refused."""
     from swi3s_studio.ui import timing_view
     shown = []
-    monkeypatch.setattr(timing_view.QMessageBox, "critical", lambda *a, **k: shown.append(a[2]))
+    monkeypatch.setattr(timing_view.plain.QMessageBox, "critical", lambda *a, **k: shown.append(a[2]))
     path = tmp_path / "example.json"
     chars = (timing_view._MAX_EXAMPLE_BYTES // 4) + 1000
     path.write_text("\U0001d11e" * chars, encoding="utf-8")
@@ -454,7 +455,7 @@ def test_load_example_caps_the_file_by_its_bytes(tmp_path, monkeypatch):
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(path), ""))
     tv = _tv()
     tv._load_proposed()
-    assert len(shown) == 1 and "larger than 1024 KiB" in shown[0], shown
+    assert len(shown) == 1 and "too large" in shown[0], shown
 
 
 def test_an_import_warning_shows_a_saved_value_at_a_bounded_length():

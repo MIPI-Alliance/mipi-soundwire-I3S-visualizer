@@ -192,6 +192,9 @@ class Ramp:
     # A turn-on's: the device that last drove the wire, whose level the keeper holds before
     # it ("Man", "Per", "Per A", "Per B"); "" where the leg does not say.
     before: str = ""
+    # A clock edge's number: 0 for the edge the leg's time counts from, one per UI after it,
+    # negative before it; the same at every pin. None on a data ramp.
+    clock_edge: int | None = None
 
     def level(self, t_ns: float) -> float:
         """The ramp's own curve at `t_ns`, as a fraction of V_nom, on the driver's ground,
@@ -325,6 +328,16 @@ class LegTimeline:
         return self.event(span.end).t_ns - self.event(span.start).t_ns
 
 
+def _edge_number(r: Ramp) -> int:
+    assert r.clock_edge is not None, r.key
+    return r.clock_edge
+
+
+def _rising(known: Ramp, known_n: int, n: int) -> bool:
+    """The polarity of clock edge `n`, from edge `known_n`'s, `known`."""
+    return known.rising == ((n - known_n) % 2 == 0)
+
+
 class _Builder:
     """Collects ramps, events and spans for one leg, and finds each span's term by symbol."""
 
@@ -356,10 +369,14 @@ class _Builder:
     def ramp(self, key: str, *, pin: str, signal: str, lane: str, rising: bool, role: str,
              start: float, vdd_tx: float = 1.0, off_ns: float | None = None,
              from_hiz: bool = False, edge: bool = True, device: str = "",
-             before: str = "") -> Ramp:
+             before: str = "", clock_edge: int | None = None) -> Ramp:
+        """A ramp, added to the leg. A clock ramp takes its edge number (`Ramp.clock_edge`);
+        TypeError without it."""
+        if signal == "clock" and clock_edge is None:
+            raise TypeError(f"{self.leg}: clock ramp {key} has no edge number")
         r = Ramp(key, pin, signal, "Per" if lane == "Per DATA" else "Man", lane, rising, role,
                  start, self.edge_trf(lane, role), self.shape(lane), vdd_tx, self.swing,
-                 off_ns, from_hiz, edge, device, before)
+                 off_ns, from_hiz, edge, device, before, clock_edge)
         self.ramps.append(r)
         return r
 
@@ -478,6 +495,10 @@ class _Builder:
             self.span(*ends(at, dl), self.term(lambda s: s == sym), view=view, guides=guides)
         return dl
 
+    def handover_count(self) -> int:
+        """The allocated handover UIs, a whole number (`calculator._check_inputs`)."""
+        return int(max(self.inp.handover_UIs, 0.0))
+
     def handover(self, start: str, t0: float, clock: Ramp | None = None,
                  view: tuple[str, ...] = ()) -> tuple[float, str | None]:
         """The allocated handover UIs from `start`, if any. With `clock`, the edge `start` is
@@ -487,12 +508,14 @@ class _Builder:
         own = clock.key if clock else None
         if not self.has(lambda s: s.endswith("·UI")):
             return t0, own
-        n = max(self.inp.handover_UIs, 0.0)
+        n = self.handover_count()
         n_ui = n * self.inp.UI_ns()
         launch = None
         if clock is not None:
             rising = clock.rising != C.handover_flips_edge(self.inp)
+            assert clock.clock_edge is not None
             launch = replace(clock, key=clock.key.replace("clk@", "clk_l@"), rising=rising,
+                             clock_edge=clock.clock_edge + n,
                              start_ns=(clock.start_ns + n_ui
                                        + self.anchor_offset(clock.lane, clock.role,
                                                             clock.rising)
@@ -508,11 +531,12 @@ class _Builder:
 
     def complete_clock(self) -> None:
         """Every clock edge of the leg at every pin the leg places a clock edge at: the edges
-        from the leg's first to its last, one UI apart, alternating in polarity, each at a pin
-        the clock's flight to that pin after its reference at the first pin. An edge the leg
-        places at another pin keeps its slew factor there; one it places at no pin takes the
-        slew factor of the nearest edge before it at the pin. Raises AssertionError where the
-        leg's clock edges at one pin are not a whole number of UIs apart."""
+        numbered from the leg's first to its last (`Ramp.clock_edge`), one UI apart and
+        alternating in polarity, edge n's reference at a pin the clock's flight to that pin
+        after n UIs. An edge the leg places at another pin keeps its slew factor there; one it
+        places at no pin takes the slew factor of the nearest edge before it at the pin.
+        Raises AssertionError where the leg's clock edges at one pin are not their numbers' UIs
+        apart, or two edges of one number differ in polarity."""
         clocks = [r for r in self.ramps if r.signal == "clock"]
         if not clocks:
             return
@@ -521,34 +545,36 @@ class _Builder:
         def ref(r: Ramp) -> float:
             return r.start_ns + self.anchor_offset(r.lane, r.role, r.rising)
 
-        base = min(ref(r) for r in clocks)
-        index = {r.key: round((ref(r) - base) / ui) for r in clocks}
-        lo, hi = min(index.values()), max(index.values())
+        edge = {r.key: _edge_number(r) for r in clocks}
+        first = clocks[0]
+        for r in clocks:
+            if r.rising != _rising(first, edge[first.key], edge[r.key]):
+                raise AssertionError(f"{self.leg}: clock edge {edge[r.key]} at the {r.pin} is "
+                                     "of the wrong polarity")
+        lo, hi = min(edge.values()), max(edge.values())
         pins: dict[str, list[Ramp]] = {}
         for r in clocks:
             pins.setdefault(r.pin, []).append(r)
         for pin, own in pins.items():
-            flight = ref(own[0]) - base - index[own[0].key] * ui
+            flight = ref(own[0]) - edge[own[0].key] * ui
             for r in own:
-                if abs(ref(r) - base - index[r.key] * ui - flight) > 1e-6:
+                if abs(ref(r) - edge[r.key] * ui - flight) > 1e-6:
                     raise AssertionError(f"{self.leg}: the clock edges at the {pin} are not "
-                                         "a whole number of UIs apart")
-            have = {index[r.key]: r for r in own}
+                                         "their numbers' UIs apart")
+            have = {edge[r.key]: r for r in own}
             tag = own[0].key.partition("@")[2]
-            first = min(have)
+            lowest = min(have)
             for n in range(lo, hi + 1):
                 if n in have:
                     continue
-                twin = next((r for r in clocks if index[r.key] == n), None)
-                near = have[max((k for k in have if k < n), default=first)]
-                rising = (twin.rising if twin is not None
-                          else near.rising == ((n - index[near.key]) % 2 == 0))
+                twin = next((r for r in clocks if edge[r.key] == n), None)
+                near = have[max((k for k in have if k < n), default=lowest)]
+                rising = _rising(first, edge[first.key], n)
                 role = twin.role if twin is not None else near.role
-                have[n] = added = self.ramp(
+                have[n] = self.ramp(
                     f"clk_e{n}@{tag}", pin=pin, signal="clock", lane=near.lane, rising=rising,
-                    role=role, vdd_tx=near.vdd_tx, device=near.device,
-                    start=base + flight + n * ui - self.anchor_offset(near.lane, role, rising))
-                index[added.key] = n
+                    role=role, vdd_tx=near.vdd_tx, device=near.device, clock_edge=n,
+                    start=flight + n * ui - self.anchor_offset(near.lane, role, rising))
 
     # --- the leg drawn whole --------------------------------------------------------------
     def find(self, start: str | None = None, end: str | None = None, pred=None) -> Span:
@@ -560,6 +586,15 @@ class _Builder:
                                             and pred(self.terms[sp.term].symbol)))), None)
         if found is None:
             raise AssertionError(f"{self.leg}: no span from {start} to {end}")
+        return found
+
+    def gathered(self) -> Span:
+        """The span of the leg's gathered term (`calculator.Term.parts`); AssertionError,
+        naming the leg, where there is none."""
+        found = next((sp for sp in self.spans
+                      if sp.term is not None and self.terms[sp.term].parts), None)
+        if found is None:
+            raise AssertionError(f"{self.leg}: no gathered term")
         return found
 
     def at(self, key: str) -> float:
@@ -708,13 +743,15 @@ def _mp(b: _Builder, setup: bool, which: str) -> None:
         data_role = "late"
         c_det = b.corners[det_name]
         clk_l = b.ramp("clk@man", pin="Manager", signal="clock", lane="Man CLK",
-                       rising=not s_rising, role="late", start=0.0, vdd_tx=c_det.vdd_tx)
+                       rising=not s_rising, role="late", start=0.0, vdd_tx=c_det.vdd_tx,
+                       clock_edge=0)
         clk_p = b.ramp("clk@per", pin="Peripheral", signal="clock", lane="Man CLK",
-                       rising=not s_rising, role="late", start=clk_pd, vdd_tx=c_det.vdd_tx)
+                       rising=not s_rising, role="late", start=clk_pd, vdd_tx=c_det.vdd_tx,
+                       clock_edge=0)
         clk_s = b.ramp("clk_s@per", pin="Peripheral", signal="clock", lane="Man CLK",
                        rising=s_rising, role="early",
                        start=f_ref + ui + clk_pd - b.anchor_offset("Man CLK", "early", s_rising),
-                       vdd_tx=c_det.vdd_tx)
+                       vdd_tx=c_det.vdd_tx, clock_edge=1)
         b.threshold(clk_s, "Peripheral", det_name)
     else:
         # The sampling edge (late); the data's edge is of the other polarity.
@@ -723,10 +760,11 @@ def _mp(b: _Builder, setup: bool, which: str) -> None:
         data_role = "early"
         c_det = b.corners[det_name]
         clk_l = b.ramp("clk@man", pin="Manager", signal="clock", lane="Man CLK",
-                       rising=s_rising, role="late", start=0.0, vdd_tx=c_det.vdd_tx)
+                       rising=s_rising, role="late", start=0.0, vdd_tx=c_det.vdd_tx,
+                       clock_edge=0)
         clk_s = clk_p = b.ramp("clk@per", pin="Peripheral", signal="clock", lane="Man CLK",
                                rising=s_rising, role="late", start=clk_pd,
-                               vdd_tx=c_det.vdd_tx)
+                               vdd_tx=c_det.vdd_tx, clock_edge=0)
         b.threshold(clk_s, "Peripheral", det_name)
     b.event("ref", f_ref, "reference", "the Manager's clock reference", clk_l)
     origin = b.event("origin", clk_pd + f_ref, "reference",
@@ -893,18 +931,20 @@ def _pm(b: _Builder, setup: bool, which: str) -> None:
     # hold.
     clk_m = b.ramp("clk@man", pin="Manager", signal="clock", lane="Man CLK",
                    rising=launch_rising if setup else s_rising,
-                   role=role, start=0.0, vdd_tx=c_det.vdd_tx)
+                   role=role, start=0.0, vdd_tx=c_det.vdd_tx, clock_edge=0)
     origin = b.event("origin", origin_t, "reference", "the Manager's clock reference", clk_m)
     t, start_key, clk_launch = origin_t, origin, clk_m.key
+    launch_edge = 0
     if not setup:
         t, launch_key = b.handover(origin, origin_t, clk_m)
+        launch_edge = b.handover_count() if b.has_handover() else 0
         clk_launch = launch_key or clk_m.key
         start_key = "handover" if t != origin_t else origin
     # `t` is the reference of the edge the peripheral launches from.
     clk_p = b.ramp("clk@per", pin="Peripheral", signal="clock", lane="Man CLK",
                    rising=c_det.rising, role=role,
                    start=t + t_pd - b.anchor_offset("Man CLK", role, c_det.rising),
-                   vdd_tx=c_det.vdd_tx)
+                   vdd_tx=c_det.vdd_tx, clock_edge=launch_edge)
     b.threshold(clk_p, "Peripheral", det_name)
     b.event("clk_at_per", t + t_pd, "reference", "the Manager's clock reference, at the "
             "Peripheral", clk_p)
@@ -949,7 +989,7 @@ def _pm(b: _Builder, setup: bool, which: str) -> None:
         clk_s = b.ramp("clk_s@man", pin="Manager", signal="clock", lane="Man CLK",
                        rising=s_rising, role="early",
                        start=f_ref + ui - b.anchor_offset("Man CLK", "early", s_rising),
-                       vdd_tx=c_det.vdd_tx)
+                       vdd_tx=c_det.vdd_tx, clock_edge=1)
         sref = b.event("sample_ref", ui + f_ref, "reference", "the Manager's sampling reference",
                        clk_s)
         b.span(origin, sref, b.term(lambda s_: s_ == "UI"), view=("clk@man", "clk_s@man"))
@@ -1030,16 +1070,19 @@ def _pp(b: _Builder, setup: bool, which: str) -> None:
                      "B's detection, one UI before its sampling edge" if setup
                      else "A's detection, at B")
     t, start_key = origin_t, origin
+    a_edge = 0
     if not setup:
         t, _ = b.handover(origin, origin_t, view=("clk@b", "clk@a"))
         start_key = "handover" if t != origin_t else origin
+        a_edge = b.handover_count() if b.has_handover() else 0
     shift = t - origin_t
     if n:
         b.event("at_a", t + t_pd, "mark", "the clock's flight to A")
         b.span(start_key, "at_a", b.term(lambda s: s == "t_PD"),
                view=("clk@a",) if setup else ("clk@b", "clk@a"))
     clk_a = b.ramp("clk@a", pin="Peripheral A", signal="clock", lane="Man CLK", rising=a_rising,
-                   role=a_role, start=shift + pd_a - f_a, vdd_tx=c_a.vdd_tx)
+                   role=a_role, start=shift + pd_a - f_a, vdd_tx=c_a.vdd_tx,
+                   clock_edge=a_edge)
     b.threshold(clk_a, "Peripheral A", a_name)
     det_a = b.event("det_a", clk_a.start_ns + x_a, "detection", "A detects the clock", clk_a)
     if setup:
@@ -1075,7 +1118,8 @@ def _pp(b: _Builder, setup: bool, which: str) -> None:
     window = (sample, "data@b")
     if setup:
         clk_b = b.ramp("clk_s@b", pin="Peripheral B", signal="clock", lane="Man CLK",
-                       rising=b_rising, role=b_role, start=ui + pd_b - f_b, vdd_tx=c_b.vdd_tx)
+                       rising=b_rising, role=b_role, start=ui + pd_b - f_b, vdd_tx=c_b.vdd_tx,
+                       clock_edge=1)
         b.threshold(clk_b, "Peripheral B", b_name)
         det_b = b.event("det_b", clk_b.start_ns + x_b, "detection",
                         "B detects the sampling edge", clk_b)
@@ -1084,7 +1128,8 @@ def _pp(b: _Builder, setup: bool, which: str) -> None:
         b.span(cross, dl, None, view=("data@b", sample))
     else:
         clk_b = b.ramp("clk@b", pin="Peripheral B", signal="clock", lane="Man CLK",
-                       rising=b_rising, role=b_role, start=pd_b - f_b, vdd_tx=c_b.vdd_tx)
+                       rising=b_rising, role=b_role, start=pd_b - f_b, vdd_tx=c_b.vdd_tx,
+                       clock_edge=0)
         b.threshold(clk_b, "Peripheral B", b_name)
         det_b = b.event("det_b", clk_b.start_ns + x_b, "detection", "B detects the clock", clk_b)
         b.span(origin, det_b, b.term(_clk), view=at_b)
@@ -1108,8 +1153,8 @@ def _pp_whole(b: _Builder, setup: bool, far: bool) -> WholeView:
     B's detection on setup, and on hold takes B's detection and the hold time. With `far`
     each flight between the peripherals is a span; without, A's and B's pins are one
     instant apart."""
-    gathered = b.find(pred=lambda s: s.startswith("("))
-    part = _parts(b, gathered, 1)
+    gathered = b.gathered()
+    part = _parts(b, gathered, "device")
     ref_a = b.reference("ref_a", "Peripheral A", _ref_of(b, "clk@a"),
                         "A's reference of its launching edge")
     x_a = Span(ref_a, "det_a", gathered.term, part["A"])
@@ -1284,6 +1329,7 @@ def _contention(b: _Builder) -> None:
     rel_rising = closing != ede
     acq_rising = closing != C.handover_flips_edge(inp)
     t_open = -ui if ede else 0.0
+    open_edge = -1 if ede else 0
     has_ho = b.has(lambda s: s.endswith("·UI"))
     man_v = b.supplies[0]
     early = "sigma_pm_hold_rf_clk" if acq_rising else "mp_early_fall"
@@ -1298,14 +1344,15 @@ def _contention(b: _Builder) -> None:
         # At the Manager's pin: the Manager releases, the Peripheral's drive flies back.
         clk_c = b.ramp("clk@man", pin="Manager", signal="clock", lane="Man CLK",
                        rising=closing, role="early",
-                       start=-b.anchor_offset("Man CLK", "early", closing), vdd_tx=man_v)
+                       start=-b.anchor_offset("Man CLK", "early", closing), vdd_tx=man_v,
+                       clock_edge=0)
         b.event("ref", 0.0, "reference", "the closing edge's reference", clk_c)
         start, clk = "ref", "clk@man"
         if ede:
             clk_o = b.ramp("clk_o@man", pin="Manager", signal="clock", lane="Man CLK",
                            rising=not closing, role="late",
                            start=-ui - b.anchor_offset("Man CLK", "late", not closing),
-                           vdd_tx=man_v)
+                           vdd_tx=man_v, clock_edge=-1)
             start = b.event("open_ref", -ui, "reference", "the opening edge's reference", clk_o)
             clk = "clk_o@man"
             b.span(start, "ref", b.term(lambda s: s == "UI"), view=(clk, "clk@man"))
@@ -1313,10 +1360,11 @@ def _contention(b: _Builder) -> None:
                  vdd=man_v, beside=("data_acq@man",), guide=guide, clk_rising=not closing,
                  held_high=not acq_data)
         t_acq, acq_clk = b.handover("ref", 0.0, clk_c)
+        acq_edge = b.handover_count() if has_ho else 0
         clk_p = b.ramp("clk@per", pin="Peripheral", signal="clock", lane="Man CLK",
                        rising=acq_rising, role="early",
                        start=t_acq + t_pd - b.anchor_offset("Man CLK", "early", acq_rising),
-                       vdd_tx=b.corners[early].vdd_tx)
+                       vdd_tx=b.corners[early].vdd_tx, clock_edge=acq_edge)
         b.event("clk_at_per", t_acq + t_pd, "reference",
                 "the acquiring edge's reference, at the Peripheral", clk_p)
         b.span("handover" if has_ho else "ref", "clk_at_per", b.term(lambda s: s == "t_PD"),
@@ -1350,12 +1398,13 @@ def _contention(b: _Builder) -> None:
         # Manager's, and the Manager's drive reaches its pin a flight after the Manager's.
         clk_c = b.ramp("clk@man", pin="Manager", signal="clock", lane="Man CLK",
                        rising=closing, role="late",
-                       start=-b.anchor_offset("Man CLK", "late", closing), vdd_tx=man_v)
+                       start=-b.anchor_offset("Man CLK", "late", closing), vdd_tx=man_v,
+                       clock_edge=0)
         b.event("ref", 0.0, "reference", "the closing edge's reference", clk_c)
         clk_r = b.ramp("clk@per", pin="Peripheral", signal="clock", lane="Man CLK",
                        rising=rel_rising, role="late",
                        start=t_open + t_pd - b.anchor_offset("Man CLK", "late", rel_rising),
-                       vdd_tx=b.corners[late].vdd_tx)
+                       vdd_tx=b.corners[late].vdd_tx, clock_edge=open_edge)
         b.event("ref_rel", t_open + t_pd, "reference",
                 "the clock's reference, at the Peripheral", clk_r)
         det, det_t = b.clock_detection("det_rel", clk_r, "Peripheral", late,
@@ -1365,7 +1414,7 @@ def _contention(b: _Builder) -> None:
             clk_cp = b.ramp("clk_c@per", pin="Peripheral", signal="clock", lane="Man CLK",
                             rising=closing, role="late",
                             start=t_pd - b.anchor_offset("Man CLK", "late", closing),
-                            vdd_tx=b.corners[late].vdd_tx)
+                            vdd_tx=b.corners[late].vdd_tx, clock_edge=0)
             close = b.event("close@per", t_pd, "reference",
                             "the closing edge's reference, at the Peripheral", clk_cp)
             b.span("ref_rel", close, b.term(lambda s: s == "UI"), view=("clk@per", "clk_c@per"))
@@ -1402,7 +1451,8 @@ def _contention(b: _Builder) -> None:
     f_a = b.anchor_offset("Man CLK", rel_role, rel_rising)
     f_b = b.anchor_offset("Man CLK", acq_role, acq_rising)
     clk_a = b.ramp("clk@a", pin="Peripheral A", signal="clock", lane="Man CLK", rising=rel_rising,
-                   role=rel_role, start=t_open + t_pd - f_a, vdd_tx=b.corners[late].vdd_tx)
+                   role=rel_role, start=t_open + t_pd - f_a, vdd_tx=b.corners[late].vdd_tx,
+                   clock_edge=open_edge)
     b.event("ref_rel", t_open + t_pd, "reference", "the clock's reference, at A", clk_a)
     det, det_t = b.clock_detection("det_a", clk_a, "Peripheral A", late, "A detects the clock")
     mark = b.event("det_b_at_a",
@@ -1415,7 +1465,7 @@ def _contention(b: _Builder) -> None:
         clk_c = b.ramp("clk_c@a", pin="Peripheral A", signal="clock", lane="Man CLK",
                        rising=closing, role=close_role,
                        start=t_pd - b.anchor_offset("Man CLK", close_role, closing),
-                       vdd_tx=man_v)
+                       vdd_tx=man_v, clock_edge=0)
         close = b.event("close@a", t_pd, "reference", "the closing edge's reference, at A",
                         clk_c)
         b.span("ref_rel", close, b.term(lambda s: s == "UI"), view=("clk@a", "clk_c@a"))
@@ -1423,15 +1473,15 @@ def _contention(b: _Builder) -> None:
     _release(b, "Per", start=det, t0=det_t, clk="clk@a", pin="Peripheral A", key="data@a",
              vdd=b.supplies[1], device="Per A", beside=("data_acq@a",), guide=guide,
              clk_rising=not closing, held_high=not acq_data)
-    t_acq = max(inp.handover_UIs, 0.0) * ui if has_ho else 0.0
+    acq_edge = b.handover_count() if has_ho else 0
     clk_b = b.ramp("clk@b", pin="Peripheral B", signal="clock", lane="Man CLK",
-                   rising=acq_rising, role=acq_role, start=t_acq - f_b,
-                   vdd_tx=b.corners[b_name].vdd_tx)
+                   rising=acq_rising, role=acq_role, start=acq_edge * ui - f_b,
+                   vdd_tx=b.corners[b_name].vdd_tx, clock_edge=acq_edge)
     if has_ho:
         clk_cb = b.ramp("clk_c@b", pin="Peripheral B", signal="clock", lane="Man CLK",
                         rising=closing, role=close_role,
                         start=-b.anchor_offset("Man CLK", close_role, closing),
-                        vdd_tx=b.corners[b_name].vdd_tx)
+                        vdd_tx=b.corners[b_name].vdd_tx, clock_edge=0)
         b.event("ref_b", 0.0, "reference", "the closing edge's reference, at B", clk_cb)
         b.handover("ref_b", 0.0, view=("clk_c@b", "clk@b"))
         b.attach("handover", "reference", "the acquiring edge's reference, at B", clk_b)
@@ -1456,12 +1506,11 @@ def _contention(b: _Builder) -> None:
     b.span("release", "acq_at_rel", None, view=("data@a", "data_acq@a"))
 
 
-def _parts(b: _Builder, gathered: Span, field: int) -> dict[str, str]:
-    """A gathered term's detections, each as its own crossing's symbol with the lane, keyed
-    by field `field` of its crossing: the peripheral (1) or the corner (−1)."""
+def _parts(b: _Builder, gathered: Span, key: str) -> dict[str, str]:
+    """A gathered term's detections, each labelled with its own crossing's symbol and lane,
+    keyed by its crossing's `key`: "device" (the peripheral) or "corner"."""
     assert gathered.term is not None
-    head, _, lane = b.terms[gathered.term].symbol.partition(" · ")
-    return {p.split(",")[field]: f"{p} · {lane}" for p in head.strip("()").split(" − ")}
+    return {getattr(c, key): f"{c.name} · {c.lane}" for c in b.terms[gathered.term].parts}
 
 
 def _move(b: _Builder, links: list[tuple[Span, int]], dt: float, pin: str,
@@ -1525,8 +1574,8 @@ def _contention_whole(b: _Builder) -> WholeView:
                        else PM_ONE_PIN_NOTE_NO_FLIGHT)
     # At A alone: B's chain moved there by the clock's flight, which B's drive's flight back
     # to A equals, B's detection a mark on no drawn ramp.
-    gathered = b.find(pred=lambda s: s.startswith("("))
-    part = _parts(b, gathered, 1)
+    gathered = b.gathered()
+    part = _parts(b, gathered, "device")
     has_ho = b.has_handover()
     flight = contention_flight_ns(inp, leg)
     acq = _move(b, [*head, *(b.path(ref, "handover") if has_ho else []),
@@ -1562,8 +1611,8 @@ def _keeper_whole(b: _Builder) -> WholeView:
     if b.inp.Per_ede:
         return b.whole("Peripheral", pins, b.path("rel_anchor", "release"),
                        [*kept, (margin, 0)], note=note)
-    gathered = b.find(pred=lambda s: s.startswith("("))
-    part = _parts(b, gathered, -1)
+    gathered = b.gathered()
+    part = _parts(b, gathered, "corner")
     rel = [*b.path("open_ref", "close_ref"),
            (Span("close_ref", "det_close", gathered.term, part["early"]), 0),
            *b.path("det_close", "release")]
@@ -1640,11 +1689,11 @@ def _keeper(b: _Builder) -> None:
             clk_o = b.ramp("clk_o@man", pin=pin, signal="clock", lane="Man CLK",
                            rising=opening, role="late",
                            start=-b.anchor_offset("Man CLK", "late", opening),
-                           vdd_tx=b.supplies[0])
+                           vdd_tx=b.supplies[0], clock_edge=0)
             clk_c = b.ramp("clk_c@man", pin=pin, signal="clock", lane="Man CLK",
                            rising=not opening, role="late",
                            start=ui - b.anchor_offset("Man CLK", "late", not opening),
-                           vdd_tx=b.supplies[0])
+                           vdd_tx=b.supplies[0], clock_edge=1)
             b.event("open_ref", 0.0, "reference", "the opening edge's reference", clk_o)
             launch_from, t0 = "open_ref", 0.0
         else:
@@ -1655,11 +1704,11 @@ def _keeper(b: _Builder) -> None:
             clk_o = b.ramp("clk_o@per", pin=pin, signal="clock", lane="Man CLK",
                            rising=not closing, role="late",
                            start=-b.anchor_offset("Man CLK", "late", not closing),
-                           vdd_tx=b.corners[late].vdd_tx)
+                           vdd_tx=b.corners[late].vdd_tx, clock_edge=0)
             clk_c = b.ramp("clk_c@per", pin=pin, signal="clock", lane="Man CLK",
                            rising=closing, role="early",
                            start=ui - b.anchor_offset("Man CLK", "early", closing),
-                           vdd_tx=b.corners[early].vdd_tx)
+                           vdd_tx=b.corners[early].vdd_tx, clock_edge=1)
             b.event("open_ref", 0.0, "reference", "the opening edge's reference", clk_o)
             launch_from, t0 = b.clock_detection("det_open", clk_o, pin, late,
                                                 "the Peripheral detects the opening edge")
@@ -1733,13 +1782,12 @@ def _keeper(b: _Builder) -> None:
 def clock_edges(tl: LegTimeline, pin: str, lo: float, hi: float) -> tuple[Ramp, ...]:
     """The clock edges at `pin` that a window from `lo` to `hi` ns can show, in time order:
     the timeline's own, and past the first and the last of them the edges the clock goes on
-    making there, one UI apart and alternating in polarity, each its edge's reference the
-    clock's flight to `pin` after its reference at the leg's first pin, at the slew factor,
-    rail and driver of the timeline's nearest edge at `pin`. Every edge whose 20 % point lies
-    within a UI and three t_RF of the window is given; the caller keeps those its window
-    draws."""
+    making there, numbered on from them (`Ramp.clock_edge`), one UI apart and alternating in
+    polarity, at the slew factor, rail and driver of the timeline's nearest edge at `pin`.
+    Every edge whose 20 % point lies within a UI and three t_RF of the window is given; the
+    caller keeps those its window draws."""
     own = sorted((r for r in tl.ramps if r.signal == "clock" and r.pin == pin),
-                 key=lambda r: r.start_ns)
+                 key=_edge_number)
     clocks = [r for r in tl.ramps if r.signal == "clock"]
     if not own or tl.ui_ns <= 0:
         return tuple(own)
@@ -1748,24 +1796,22 @@ def clock_edges(tl: LegTimeline, pin: str, lo: float, hi: float) -> tuple[Ramp, 
         return r.start_ns + tl.clock_ref_frac[r.rising] * r.t_rf_ns
 
     ui = tl.ui_ns
-    base = min(ref(r) for r in clocks)
-    index = {r.key: round((ref(r) - base) / ui) for r in own}
-    flight = ref(own[0]) - base - index[own[0].key] * ui
+    flight = ref(own[0]) - _edge_number(own[0]) * ui
     reach = ui + 3.0 * max(r.t_rf_ns for r in clocks)
     first, last = own[0], own[-1]
     tag = first.key.partition("@")[2]
     out = list(own)
     for near, step in ((first, -1), (last, 1)):
-        n = index[near.key] + step
+        n = _edge_number(near) + step
         while True:
-            rising = near.rising == ((n - index[near.key]) % 2 == 0)
-            t = base + flight + n * ui
+            rising = _rising(near, _edge_number(near), n)
+            t = flight + n * ui
             if (step < 0 and t < lo - reach) or (step > 0 and t > hi + reach):
                 break
-            out.append(replace(near, key=f"clk_e{n}@{tag}", rising=rising,
+            out.append(replace(near, key=f"clk_e{n}@{tag}", rising=rising, clock_edge=n,
                                start_ns=t - tl.clock_ref_frac[rising] * near.t_rf_ns))
             n += step
-    return tuple(sorted(out, key=lambda r: r.start_ns))
+    return tuple(sorted(out, key=_edge_number))
 
 
 def leg_timeline(inp: C.CalcInputs, leg: C.Inequality) -> LegTimeline:

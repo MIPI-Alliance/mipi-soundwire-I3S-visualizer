@@ -104,7 +104,7 @@ import re
 from dataclasses import dataclass, field
 from functools import partial
 from html import escape
-from typing import Any, Callable, Iterator, Optional, Sequence, cast
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional, Sequence, cast
 
 import numpy as np
 from PySide6.QtCore import (
@@ -124,6 +124,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetricsF,
+    QGuiApplication,
     QImage,
     QPageSize,
     QPainter,
@@ -204,6 +205,9 @@ _LAYOUT_EVENTS = frozenset({
     QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange,
     QEvent.Type.ScreenChangeInternal, QEvent.Type.DevicePixelRatioChange})
 _SPOTS_MAX = 256      # panel layouts `TimingDiagram._spots` keeps, the oldest dropped first
+_JUDGED = 1024        # a label's spots `_search` judges at once, at most
+_NEAR = 1 << 14      # pairs of a box or piece and a segment or run `_near` judges at once
+_BLOCK = 16          # consecutive segments a panel's run bounds (`_blocks`)
 EXPORT_FORMATS = ("png", "svg", "pdf")    # the file formats `TimingDiagram.export` writes
 _EXPORT_SCALE_MAX = 8.0                   # a PNG export's largest scale
 _EXPORT_PNG_BYTES = 1 << 30               # a PNG export's largest raster, ARGB32
@@ -216,13 +220,15 @@ _ROW_STEPS = (_ROW_MIN, 5.0, 6.0, 7.0, 8.0, 10.0)    # the rows `_row_floor` tri
 _ROW_GROW = 1.25      # and then, while a label finds no free spot, each this much taller
 _ROW_MAX = 40.0       # up to this
 _ROW_ASPECT = 0.6     # and at most this fraction of the column's width
+# A band's least height; each grows to hold what it draws (`_dim_h`, `_axis_band`, `_flight_h`).
 _DIM_H = 1.7          # a dimension line and its label
 _AXIS_H = 1.8         # the time axis
 _GAP_H = 1.4          # between panels
 _TITLE_H = 1.9        # the leg's title, on one line (`_title_h`)
-_FLIGHT_H = 2.6       # a flight's arrow and its label
+_FLIGHT_H = 2.6       # a flight's arrow and its label, the least
 _MARK_MARGIN = 0.6    # between the labels of points on no ramp and the first row
 _FLIGHT_LEAD = 0.9    # above a flights panel's first arrow
+_AXIS_LINE = 0.35     # a term panel's time axis under its band's top: 0.2 over a lane's end
 _LEVEL_TOP = 1.2      # the highest level a row is scaled for, as a fraction of V_nom
 _SAMPLES = 400        # points across a row
 _PAD = 0.15           # the clearance kept around a text box, at least
@@ -471,33 +477,184 @@ def _ink(r: Ramp) -> QColor:
 def _design(font: QFont) -> QFont:
     """A copy of `font` hinted vertically at most, so its glyphs advance by their design widths
     on every paint device: the widths an SVG or a PDF lays its text out in, and an image's at
-    any scale."""
+    any scale. A font sized in points is given the whole pixel size nearest the one it takes on
+    the primary screen, so it shares a font engine only with fonts of exactly its size and
+    the fonts measured before it cannot set its text's widths."""
     f = QFont(font)
     f.setHintingPreference(QFont.PreferVerticalHinting)
+    if f.pixelSize() <= 0 and f.pointSizeF() > 0:
+        screen = QGuiApplication.primaryScreen()
+        dpi = screen.logicalDotsPerInchY() if screen is not None else 96.0
+        f.setPixelSize(max(1, round(f.pointSizeF() * dpi / 72.0)))
     return f
 
 
 def _seg_hits(x0: float, y0: float, x1: float, y1: float, r: QRectF) -> bool:
     """Whether the segment from (x0, y0) to (x1, y1) passes through the inside of `r`; a
-    segment along or ending on its edge does not. A segment parallel to an edge and within
-    `_TOUCH` px inside it lies along it, so a box tangent to a line is judged the same
-    wherever rounding puts the two."""
-    lo, hi = 0.0, 1.0
+    segment along or ending on its edge does not (`_seg_hits_v`)."""
+    e = _edges([r])
+    return bool(_seg_hits_v(np.float64(x0), np.float64(y0), np.float64(x1), np.float64(y1),
+                            e[0], e[1], e[2], e[3])[0])
+
+
+def _seg_hits_v(x0: np.ndarray, y0: np.ndarray, x1: np.ndarray, y1: np.ndarray,
+                left: np.ndarray, top: np.ndarray, right: np.ndarray,
+                bottom: np.ndarray) -> np.ndarray:
+    """Whether each segment, from (x0, y0) to (x1, y1), passes through the inside of the box
+    the arrays pair it with, elementwise; a segment along or ending on its edge does not. A
+    segment parallel to an edge and within `_TOUCH` px inside it lies along it, so a box
+    tangent to a line is judged the same wherever rounding puts the two."""
     dx, dy = x1 - x0, y1 - y0
-    for pk, qk in ((-dx, x0 - r.left()), (dx, r.right() - x0),
-                   (-dy, y0 - r.top()), (dy, r.bottom() - y0)):
-        if abs(pk) < 1e-12:
-            if qk <= _TOUCH:
-                return False
+    shape = np.broadcast_shapes(np.shape(dx), np.shape(left))
+    lo, hi = np.zeros(shape), np.ones(shape)
+    ok = np.ones(shape, dtype=bool)
+    for pk, qk in ((-dx, x0 - left), (dx, right - x0), (-dy, y0 - top), (dy, bottom - y0)):
+        par = np.abs(pk) < 1e-12
+        ok &= ~(par & (qk <= _TOUCH))
+        tk = qk / np.where(par, 1.0, pk)
+        lo = np.where(~par & (pk < 0), np.maximum(lo, tk), lo)
+        hi = np.where(~par & (pk >= 0), np.minimum(hi, tk), hi)
+    return ok & (hi - lo > 1e-9)
+
+
+def _edges(rects: Sequence[QRectF]) -> np.ndarray:
+    """`rects`' left, top, right and bottom edges, one row each, as `QRectF` gives them."""
+    return np.array([(r.left(), r.top(), r.right(), r.bottom()) for r in rects],
+                    dtype=float).reshape(-1, 4).T
+
+
+def _near(segs: np.ndarray, x0: np.ndarray, x1: np.ndarray, y0: np.ndarray, y1: np.ndarray,
+          blocks: Optional[np.ndarray] = None) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Each pair of a query (its bounds) and one of `segs` (a `_seg_array`) whose bounds
+    overlap it, edges included, as the queries' and the segments' indices, one group at a
+    time. The queries are taken from the left in groups of `_NEAR` pairs with the segments,
+    or with `blocks` (`_blocks` of `segs`) with their runs; with `blocks` only the segments
+    of a run whose bounds overlap the query are judged, else those within the group's
+    bounds; the runs a group's queries overlap are judged `_NEAR` // `_BLOCK` at a time. Each
+    group yielded holds at most `_NEAR` pairs."""
+    order = np.argsort(x0, kind="stable")
+    k = np.arange(_BLOCK)
+    step = max(_NEAR // max((segs if blocks is None else blocks).shape[1], 1), 1)
+    for at in range(0, len(order), step):
+        q = order[at:at + step]
+        a0, a1, b0, b1 = x0[q], x1[q], y0[q], y1[q]
+        if blocks is not None:
+            ii, bb = np.nonzero((blocks[0][None, :] <= a1[:, None]) & (blocks[1][None, :] >= a0[:, None])
+                                & (blocks[2][None, :] <= b1[:, None]) & (blocks[3][None, :] >= b0[:, None]))
+            runs = _NEAR // _BLOCK
+            for c in range(0, len(bb), runs):
+                i, b = ii[c:c + runs], bb[c:c + runs]
+                run = (k[None, :] < blocks[5][b][:, None]).ravel()
+                j = (blocks[4][b].astype(int)[:, None] + k).ravel()[run]
+                i = np.repeat(i, _BLOCK)[run]
+                on = ((segs[4][j] <= a1[i]) & (segs[5][j] >= a0[i])
+                      & (segs[6][j] <= b1[i]) & (segs[7][j] >= b0[i]))
+                yield q[i[on]], j[on]
             continue
-        tk = qk / pk
-        if pk < 0:
-            lo = max(lo, tk)
-        else:
-            hi = min(hi, tk)
-        if hi - lo <= 1e-9:
-            return False
-    return True
+        keep = np.flatnonzero((segs[4] <= a1.max()) & (segs[5] >= a0.min())
+                              & (segs[6] <= b1.max()) & (segs[7] >= b0.min()))
+        t = segs[:, keep]
+        i, j = np.nonzero((t[4][None, :] <= a1[:, None]) & (t[5][None, :] >= a0[:, None])
+                          & (t[6][None, :] <= b1[:, None]) & (t[7][None, :] >= b0[:, None]))
+        yield q[i], keep[j]
+
+
+def _pairs(groups: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+    """The index pairs of `groups`, in order, as two arrays."""
+    if not groups:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    return (np.concatenate([i for i, _ in groups]).astype(int),
+            np.concatenate([j for _, j in groups]).astype(int))
+
+
+def _blocks(segs: np.ndarray) -> np.ndarray:
+    """Each run of `_BLOCK` consecutive `segs` (a `_seg_array`): its bounds, x min, x max,
+    y min and y max, its first segment and its length, one row each."""
+    if not segs.shape[1]:
+        return np.zeros((6, 0))
+    at = np.arange(0, segs.shape[1], _BLOCK)
+    return np.stack([np.minimum.reduceat(segs[4], at), np.maximum.reduceat(segs[5], at),
+                     np.minimum.reduceat(segs[6], at), np.maximum.reduceat(segs[7], at),
+                     at, np.minimum(segs.shape[1] - at, _BLOCK)])
+
+
+def _joined(*held: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """The segment sets `held`, each a `_seg_array` and its `_blocks`, as one, in order."""
+    at = np.cumsum([0] + [segs.shape[1] for segs, _ in held[:-1]])
+    blocks = [b + np.array([0, 0, 0, 0, a, 0])[:, None] for (_, b), a in zip(held, at)]
+    return np.hstack([segs for segs, _ in held]), np.hstack(blocks)
+
+
+def _seg_rect_hits(segs: np.ndarray, rects: np.ndarray,
+                   blocks: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
+    """Each pair of one of `rects` (an `_edges` array) and one of `segs` (a `_seg_array`, its
+    runs' bounds `blocks` where given) that passes through its inside (`_seg_hits_v`), as the
+    rects' and the segments' indices; a segment whose bounds do not overlap a rect's does
+    not. One rect's segments are found by their bounds alone, the groups of `_near` for
+    more."""
+    if not segs.shape[1] or not rects.shape[1]:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    groups: Iterable[tuple[np.ndarray, np.ndarray]]
+    if rects.shape[1] == 1:
+        j = np.flatnonzero((segs[4] <= rects[2][0]) & (segs[5] >= rects[0][0])
+                           & (segs[6] <= rects[3][0]) & (segs[7] >= rects[1][0]))
+        groups = [(np.zeros(len(j), dtype=int), j)]
+    else:
+        groups = _near(segs, rects[0], rects[2], rects[1], rects[3], blocks)
+    out = []
+    for i, j in groups:
+        if not len(j):
+            continue
+        on = ((segs[4][j] < rects[2][i]) & (segs[5][j] > rects[0][i])
+              & (segs[6][j] < rects[3][i]) & (segs[7][j] > rects[1][i]))
+        i, j = i[on], j[on]
+        hit = _seg_hits_v(segs[0][j], segs[1][j], segs[2][j], segs[3][j],
+                          rects[0][i], rects[1][i], rects[2][i], rects[3][i])
+        out.append((i[hit], j[hit]))
+    return _pairs(out)
+
+
+def _hit_rects(segs: np.ndarray, rects: np.ndarray,
+               blocks: Optional[np.ndarray] = None) -> np.ndarray:
+    """For each of `rects` (an `_edges` array), whether any of `segs` (a `_seg_array`)
+    passes through its inside (`_seg_rect_hits`)."""
+    out = np.zeros(rects.shape[1], dtype=bool)
+    out[_seg_rect_hits(segs, rects, blocks)[0]] = True
+    return out
+
+
+def _segs_meet(segs: np.ndarray, others: np.ndarray,
+               blocks: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
+    """Each pair of one of `segs` and one of `others` (both `_seg_array`s; `blocks` the
+    `_blocks` of `others` where given) that meet, ends included (`_segs_cross_v`), as their
+    indices; two whose bounds lie more than `_TOUCH` apart do not meet."""
+    if not segs.shape[1] or not others.shape[1]:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    m = _TOUCH
+    out = []
+    for i, j in _near(others, segs[4] - m, segs[5] + m, segs[6] - m, segs[7] + m, blocks):
+        meet = _segs_cross_v(segs[0][i], segs[1][i], segs[2][i], segs[3][i],
+                             others[0][j], others[1][j], others[2][j], others[3][j])
+        out.append((i[meet], j[meet]))
+    return _pairs(out)
+
+
+def _pieces(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The segments from each of points `a` to its point of `b` (each shape (n, 2)), as a
+    `_seg_array`."""
+    x0, y0, x1, y1 = a[:, 0], a[:, 1], b[:, 0], b[:, 1]
+    return np.stack([x0, y0, x1, y1, np.minimum(x0, x1), np.maximum(x0, x1),
+                     np.minimum(y0, y1), np.maximum(y0, y1)]).reshape(8, -1)
+
+
+def _meets(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """For each of rects `a` (an `_edges` array), whether it meets any of `b`, as
+    `QRectF.intersects` judges it: a rect of no width or height meets none."""
+    if not a.shape[1] or not b.shape[1]:
+        return np.zeros(a.shape[1], dtype=bool)
+    full = ((a[0] != a[2]) & (a[1] != a[3]))[:, None] & ((b[0] != b[2]) & (b[1] != b[3]))[None, :]
+    return np.any(full & (a[0][:, None] < b[2][None, :]) & (b[0][None, :] < a[2][:, None])
+                  & (a[1][:, None] < b[3][None, :]) & (b[1][None, :] < a[3][:, None]), axis=1)
 
 
 def _seg_array(segs: list[tuple[float, float, float, float]]) -> np.ndarray:
@@ -508,15 +665,18 @@ def _seg_array(segs: list[tuple[float, float, float, float]]) -> np.ndarray:
                                            np.minimum(a[1], a[3]), np.maximum(a[1], a[3])]))
 
 
-def _crosses(segs: np.ndarray, r: QRectF) -> bool:
-    """Whether any of `segs` (a `_seg_array`) passes through the inside of `r`."""
-    if not segs.shape[1]:
-        return False
-    near = np.flatnonzero((segs[4] < r.right()) & (segs[5] > r.left())
-                          & (segs[6] < r.bottom()) & (segs[7] > r.top()))
-    if not len(near):
-        return False
-    return any(_seg_hits(x0, y0, x1, y1, r) for x0, y0, x1, y1 in segs[:4, near].T.tolist())
+class _Cands(NamedTuple):
+    """A label's spots judged at once (`_Ink.boxes_free`, `_Ink.lead_faults`): each box's x, y, width and height (one
+    row each), whether it has a point to lead to, its leader's points (shape (n, 3, 2)) and
+    how many it has (0: no leader)."""
+    box: np.ndarray
+    anchored: np.ndarray
+    pts: np.ndarray
+    k: np.ndarray
+
+    def take(self, i: np.ndarray) -> _Cands:
+        """The spots `i`."""
+        return _Cands(self.box[:, i], self.anchored[i], self.pts[i], self.k[i])
 
 
 class _Ink:
@@ -526,10 +686,12 @@ class _Ink:
     and, grown by `pad`, meets no segment, dot or box (nor guide, unless `over_guides`), and
     its leader line, if it has one, crosses no box; one within `_TOUCH` of another's edge
     touches it and does not meet it; nor do the strokes of its arrowhead, where it has one.
-    A headed leader's head also keeps clear of every other head and the leader crosses no
-    other head, unless `strict` is negative; as `strict` asks, the leader also crosses no
-    other headed leader, and the head keeps clear of every segment and the leader crosses no
-    line but a guide or one drawn `soft` (a rail or a level line) (`head_clear`)."""
+    A spot with a point to lead to and no leader is not free. With `strict` 1 or more a
+    leader crosses no leader placed before it, headed or not. A headed leader's head also
+    keeps clear of every other head and the leader crosses no other head, unless `strict` is
+    negative; with `strict` 2 the head keeps clear of every segment and the leader crosses no
+    line but a guide or one drawn `soft` (a rail or a level line). Every spot of a batch
+    (`_Cands`) is judged at once, in arrays."""
 
     def __init__(self, plot: QRectF, pad: float) -> None:
         self.plot = plot
@@ -537,20 +699,21 @@ class _Ink:
         self.boxes: list[QRectF] = []
         self.dots: list[QRectF] = []
         self.heads: list[QRectF] = []    # each headed leader's head (`head_bounds`)
-        self.leads: list[tuple[QPointF, QPointF]] = []    # and the leader's pieces
+        self.leads: list[tuple[QPointF, QPointF]] = []    # every leader's pieces
         self.guides: list[tuple[QPointF, QPointF, QPen]] = []
         self._segs: list[tuple[float, float, float, float]] = []
-        self._arr: Optional[np.ndarray] = None
         self._hard: list[tuple[float, float, float, float]] = []    # the segments not `soft`
-        self._hard_arr: Optional[np.ndarray] = None
-        self._guide_arr: Optional[np.ndarray] = None
+        self._held_arr: dict[str, tuple[np.ndarray, np.ndarray]] = {}    # `_held`
+        self._lead_arr: Optional[tuple[np.ndarray, np.ndarray]] = None
+        self._edge_arr: dict[tuple[int, int], np.ndarray] = {}    # `_edges_of`
 
     def line(self, a: QPointF, b: QPointF, soft: bool = False) -> None:
         self._segs.append((a.x(), a.y(), b.x(), b.y()))
-        self._arr = None
+        self._held_arr.pop("all", None)
+        self._held_arr.pop("lines", None)
         if not soft:
             self._hard.append(self._segs[-1])
-            self._hard_arr = None
+            self._held_arr.pop("hard", None)
 
     def polyline(self, pts: list[QPointF]) -> None:
         for a, b in zip(pts, pts[1:]):
@@ -558,91 +721,157 @@ class _Ink:
 
     def guide(self, a: QPointF, b: QPointF, pen: QPen) -> None:
         self.guides.append((a, b, QPen(pen)))
-        self._guide_arr = None
+        self._held_arr.pop("guides", None)
+        self._held_arr.pop("lines", None)
 
-    def free(self, r: QRectF, leader: Optional[_Lead] = None,
-             over_guides: bool = False,
-             strokes: Sequence[tuple[QPointF, QPointF]] = (), strict: int = 2) -> bool:
-        pl, e = self.plot, 0.01
-        if (r.left() < pl.left() - e or r.right() > pl.right() + e
-                or r.top() < pl.top() - e or r.bottom() > pl.bottom() + e):
-            return False
-        g = r.adjusted(-self.pad, -self.pad, self.pad, self.pad)
-        t = g.adjusted(_TOUCH, _TOUCH, -_TOUCH, -_TOUCH)    # a box tangent to g is clear
-        if any(t.intersects(o) for o in self.boxes) or any(t.intersects(o) for o in self.dots):
-            return False
-        pieces = list(zip(leader, leader[1:])) if leader is not None else []
-        for a, b in pieces + list(strokes):
-            if any(_seg_hits(a.x(), a.y(), b.x(), b.y(), o) for o in self.boxes):
-                return False
-        if leader is not None and strokes and not self.head_clear(leader, strokes, strict):
-            return False
-        if self._arr is None:
-            self._arr = _seg_array(self._segs)
-        if _crosses(self._arr, g):
-            return False
-        if over_guides:
-            return True
-        if self._guide_arr is None:
-            self._guide_arr = _seg_array([(a.x(), a.y(), b.x(), b.y())
-                                          for a, b, _ in self.guides])
-        return not _crosses(self._guide_arr, g)
+    def _held(self, which: str) -> tuple[np.ndarray, np.ndarray]:
+        """The segments `which` names, every one ("all"), those not `soft` ("hard"), the
+        guides ("guides") or every one and then the guides ("lines"), as a `_seg_array` and its
+        `_blocks`, kept until one is added."""
+        if which not in self._held_arr:
+            if which == "lines":
+                self._held_arr[which] = _joined(self._held("all"), self._held("guides"))
+            else:
+                segs = _seg_array(self._segs if which == "all" else self._hard if which == "hard"
+                                  else [(a.x(), a.y(), b.x(), b.y()) for a, b, _ in self.guides])
+                self._held_arr[which] = (segs, _blocks(segs))
+        return self._held_arr[which]
+
+    def _hits(self, which: str, rects: np.ndarray) -> np.ndarray:
+        """`_hit_rects` of the segments `which` names (`_held`) and `rects`."""
+        segs, blocks = self._held(which)
+        return _hit_rects(segs, rects, blocks)
+
+    def free(self, r: QRectF) -> bool:
+        """Whether the box `r`, with no leader, is free (`boxes_free`)."""
+        clear, guides = self.boxes_free(np.array([[r.x()], [r.y()], [r.width()], [r.height()]]))
+        return bool(clear[0] and guides[0])
+
+    def boxes_free(self, box: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """For each of the boxes `box` (x, y, width and height, one row each), whether it lies
+        within the plot and, grown by `pad`, meets no box or dot placed and no segment drawn;
+        and whether, grown by `pad`, it meets no guide: the class's rule for the box alone."""
+        pl, e, p = self.plot, 0.01, self.pad
+        r = _rect_edges(box)
+        ok = ((r[0] >= pl.left() - e) & (r[2] <= pl.right() + e)
+              & (r[1] >= pl.top() - e) & (r[3] <= pl.bottom() + e))
+        grown = _adjusted(box, -p, -p, p, p)
+        g, t = _rect_edges(grown), _rect_edges(_adjusted(grown, _TOUCH, _TOUCH, -_TOUCH, -_TOUCH))
+        ok &= ~_meets(t, np.hstack([self._edges_of(self.boxes), self._edges_of(self.dots)]))
+        segs, blocks = self._held("lines")
+        i, j = _seg_rect_hits(segs, g, blocks)
+        line, guide = np.zeros(len(ok), dtype=bool), np.zeros(len(ok), dtype=bool)
+        line[i[j < len(self._segs)]] = True
+        guide[i[j >= len(self._segs)]] = True
+        return ok & ~line, ~guide
+
+    def _edges_of(self, rects: list[QRectF]) -> np.ndarray:
+        """`_edges` of `rects`, one of the held lists, which only grow: kept per list and
+        length."""
+        key = (id(rects), len(rects))
+        if key not in self._edge_arr:
+            self._edge_arr[key] = _edges(rects)
+        return self._edge_arr[key]
+
+    def lead_faults(self, c: _Cands, strict: int, head: Optional[float]) -> np.ndarray:
+        """For each of the spots `c`, its leader's faults, ending in an arrowhead of `head` px
+        (`_arrowheads`) where it is given, against what is held, judged as far as `strict`
+        asks, one row each (`free_at`): a piece or stroke crosses a box; the leader crosses a
+        leader; the head meets a head or the leader crosses one; the head meets a segment or
+        the leader crosses one not `soft`. A spot with a point to lead to and no leader has
+        the first."""
+        faults = np.zeros((4, len(c.k)), dtype=bool)
+        faults[0] = c.anchored & (c.k == 0)
+        lead = np.flatnonzero(c.k > 0)
+        if len(lead):
+            faults[:, lead] = self._faults(c.pts[lead], c.k[lead], strict, head)
+        return faults
+
+    @staticmethod
+    def free_at(faults: np.ndarray, strict: int) -> np.ndarray:
+        """Whether each leader of `faults` (`lead_faults`) keeps the class's rule at
+        `strict`."""
+        return ~(faults[0] | (strict >= 1) & faults[1] | (strict >= 0) & faults[2]
+                 | (strict >= 2) & faults[3])
+
+    def _faults(self, pts: np.ndarray, k: np.ndarray, strict: int,
+                head: Optional[float]) -> np.ndarray:
+        """`lead_faults` of each leader of `k` points of `pts`."""
+        rows = np.arange(len(k))
+        three = k == 3
+        # every leader's pieces, the first of each, then the second of those with three points
+        owner = np.concatenate([rows, rows[three]])
+        lead = _pieces(np.concatenate([pts[:, 0], pts[three, 1]]),
+                       np.concatenate([pts[:, 1], pts[three, 2]]))
+        faults = np.zeros((4, len(k)), dtype=bool)
+        tail, tip = pts[rows, k - 2], pts[rows, k - 1]
+        hr = rows[:0]
+        drawn, d_owner = lead, owner          # the pieces and the heads' strokes
+        if head is not None:
+            ends, has = _arrowheads(tail[:, 0], tail[:, 1], tip[:, 0], tip[:, 1], head)
+            hr = rows[has]
+            drawn = np.hstack([lead, _pieces(tip[hr], ends[0][:, hr].T),
+                               _pieces(tip[hr], ends[1][:, hr].T)])
+            d_owner = np.concatenate([owner, hr, hr])
+        headed = strict >= 0 and len(hr) > 0
+        mine = np.isin(owner, hr)               # the pieces of a headed leader
+        # the pieces and strokes against the boxes, and the headed pieces against the heads
+        nb = len(self.boxes)
+        i, j = _seg_rect_hits(drawn, np.hstack([self._edges_of(self.boxes),
+                                                (self._edges_of(self.heads) if headed
+                                                 else _edges([]))]))
+        faults[0, d_owner[j[i < nb]]] = True
+        j = j[(i >= nb) & (j < len(owner))]
+        faults[2, owner[j[mine[j]]]] = True
+        # the pieces against the leaders, and the headed pieces against the lines not `soft`
+        nl = len(self.leads) if strict >= 1 else 0
+        held = [self._held_leads()] if nl else []
+        held += [self._held("hard")] if headed and strict >= 2 else []
+        if held:
+            i, j = _segs_meet(lead, *_joined(*held))
+            faults[1, owner[i[j < nl]]] = True
+            i = i[j >= nl]
+            faults[3, owner[i[mine[i]]]] = True
+        if headed:
+            g = _rect_edges(_head_rects(tip[hr, 0], tip[hr, 1], ends[:, :, hr], self.pad))
+            faults[2, hr[_meets(g, self._edges_of(self.heads))]] = True
+            if strict >= 2:
+                faults[3, hr[self._hits("all", g)]] = True
+        return faults
+
+    def _held_leads(self) -> tuple[np.ndarray, np.ndarray]:
+        """Every leader's pieces held (`add_lead`), as a `_seg_array` and its `_blocks`."""
+        if self._lead_arr is None:
+            segs = _seg_array([(p.x(), p.y(), q.x(), q.y()) for p, q in self.leads])
+            self._lead_arr = (segs, _blocks(segs))
+        return self._lead_arr
 
     def head_bounds(self, strokes: Sequence[tuple[QPointF, QPointF]]) -> QRectF:
-        """The bounds of an arrowhead's `strokes`, grown by half of `pad`."""
-        xs = [q.x() for s in strokes for q in s]
-        ys = [q.y() for s in strokes for q in s]
-        g = 0.5 * self.pad
-        return QRectF(min(xs) - g, min(ys) - g, max(xs) - min(xs) + 2.0 * g,
-                      max(ys) - min(ys) + 2.0 * g)
+        """The bounds of an arrowhead's `strokes`, grown by half of `pad` (`_head_rects`)."""
+        tip = strokes[0][0]
+        ends = np.array([[[q.x()], [q.y()]] for _, q in strokes])
+        x, y, w, h = _head_rects(np.array([tip.x()]), np.array([tip.y()]), ends,
+                                 self.pad)[:, 0].tolist()
+        return QRectF(x, y, w, h)
 
-    def head_clear(self, leader: _Lead, strokes: Sequence[tuple[QPointF, QPointF]],
-                   strict: int = 2) -> bool:
-        """Whether a headed leader's head (`head_bounds`) meets no head placed before it and
-        the leader crosses no such head (with a negative `strict`, True); with `strict` 1 or
-        more, also whether the leader crosses no headed leader placed before it; with `strict`
-        2, also whether the head meets no segment and the leader crosses none but a `soft`
-        one."""
-        if strict < 0:
-            return True
-        g = self.head_bounds(strokes)
-        if any(g.intersects(o) for o in self.heads):
+    def lead_crosses(self, leader: _Lead) -> bool:
+        """Whether `leader` meets a leader held (`add_lead`), ends included."""
+        if not self.leads:
             return False
-        pieces = list(zip(leader, leader[1:]))
-        for a, b in pieces:
-            if any(_seg_hits(a.x(), a.y(), b.x(), b.y(), o) for o in self.heads):
-                return False
-            if strict and any(_segs_cross(a, b, c, d) for c, d in self.leads):
-                return False
-        if strict < 2:
-            return True
-        if self._arr is None:
-            self._arr = _seg_array(self._segs)
-        if _crosses(self._arr, g):
-            return False
-        if self._hard_arr is None:
-            self._hard_arr = _seg_array(self._hard)
-        segs = self._hard_arr
-        for a, b in pieces:
-            near = np.flatnonzero(
-                (segs[4] <= max(a.x(), b.x())) & (segs[5] >= min(a.x(), b.x()))
-                & (segs[6] <= max(a.y(), b.y())) & (segs[7] >= min(a.y(), b.y())))
-            if any(_segs_cross(a, b, QPointF(x0, y0), QPointF(x1, y1))
-                   for x0, y0, x1, y1 in segs[:4, near].T.tolist()):
-                return False
-        return True
+        pts = np.zeros((1, 3, 2))
+        pts[0, :len(leader)] = [(q.x(), q.y()) for q in leader]
+        return bool(self._faults(pts, np.array([len(leader)]), 1, None)[1, 0])
 
-    def add_head(self, leader: _Lead, strokes: Sequence[tuple[QPointF, QPointF]]) -> None:
-        """Hold a headed leader drawn and its head, for `head_clear`."""
+    def add_lead(self, leader: _Lead, strokes: Sequence[tuple[QPointF, QPointF]]) -> None:
+        """Hold a leader drawn, and its head where it has one (`strokes`), for `lead_faults`."""
         if strokes:
             self.heads.append(self.head_bounds(strokes))
         self.leads += list(zip(leader, leader[1:]))
+        self._lead_arr = None
 
     def crosses(self, r: QRectF) -> bool:
         """Whether a segment other than a guide passes through `r`."""
-        if self._arr is None:
-            self._arr = _seg_array(self._segs)
-        return _crosses(self._arr, r)
+        return bool(self._hits("all", _edges([r]))[0])
 
     def guide_pieces(self) -> list[tuple[QPointF, QPointF, QPen]]:
         """Each guide, broken where it passes behind a text box grown by `pad`."""
@@ -715,14 +944,94 @@ def _under(x: float, y: float, w: float, h: float) -> _Spots:
     yield x - 0.5 * w, y, None
 
 
-def _leader(r: QRectF, a: QPointF) -> tuple[QPointF, QPointF]:
-    """A leader line from just off the box `r` to the point `a`."""
-    q = QPointF(min(max(a.x(), r.left()), r.right()), min(max(a.y(), r.top()), r.bottom()))
-    d = a - q
-    n = math.hypot(d.x(), d.y())
-    if n > 1.5:
-        q += d * (1.5 / n)
-    return q, a
+def _clamp(r: QRectF, plot: QRectF) -> QRectF:
+    """`r` moved the least way into `plot`; one wider or taller than it, to its left or top."""
+    x = max(min(r.left(), plot.right() - r.width()), plot.left())
+    y = max(min(r.top(), plot.bottom() - r.height()), plot.top())
+    return QRectF(x, y, r.width(), r.height())
+
+
+def _rect_edges(b: np.ndarray) -> np.ndarray:
+    """The left, top, right and bottom edges of each of the rects `b` (x, y, width and height,
+    one row each), as `QRectF` gives them."""
+    return np.stack([b[0], b[1], b[0] + b[2], b[1] + b[3]]).reshape(4, -1)
+
+
+def _adjusted(b: np.ndarray, a: float, c: float, e: float, f: float) -> np.ndarray:
+    """`QRectF.adjusted(a, c, e, f)` of each of the rects `b` (x, y, width and height, one row
+    each), in its arithmetic."""
+    return np.stack([b[0] + a, b[1] + c, (b[2] + e) - a, (b[3] + f) - c])
+
+
+def _hypot(dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
+    """`math.hypot` of each pair of `dx` and `dy`."""
+    return np.fromiter(map(math.hypot, dx.ravel().tolist(), dy.ravel().tolist()), dtype=float,
+                       count=dx.size).reshape(dx.shape)
+
+
+def _segs_cross_v(ax, ay, bx, by, cx, cy, dx, dy) -> np.ndarray:
+    """`_segs_cross` of each pair of segments the arrays pair, broadcast elementwise, in the
+    same arithmetic: the segment from (`ax`, `ay`) to (`bx`, `by`) and that from (`cx`, `cy`)
+    to (`dx`, `dy`) meet, ends included."""
+    def side(px, py, qx, qy, rx, ry):
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    def within(px, py, qx, qy, rx, ry):
+        return ((np.minimum(px, qx) - _EPS <= rx) & (rx <= np.maximum(px, qx) + _EPS)
+                & (np.minimum(py, qy) - _EPS <= ry) & (ry <= np.maximum(py, qy) + _EPS))
+
+    d1, d2 = side(cx, cy, dx, dy, ax, ay), side(cx, cy, dx, dy, bx, by)
+    d3, d4 = side(ax, ay, bx, by, cx, cy), side(ax, ay, bx, by, dx, dy)
+    return ((((d1 > _EPS) & (d2 < -_EPS)) | ((d1 < -_EPS) & (d2 > _EPS)))
+            & (((d3 > _EPS) & (d4 < -_EPS)) | ((d3 < -_EPS) & (d4 > _EPS)))
+            | ((np.abs(d1) <= _EPS) & within(cx, cy, dx, dy, ax, ay))
+            | ((np.abs(d2) <= _EPS) & within(cx, cy, dx, dy, bx, by))
+            | ((np.abs(d3) <= _EPS) & within(ax, ay, bx, by, cx, cy))
+            | ((np.abs(d4) <= _EPS) & within(ax, ay, bx, by, dx, dy)))
+
+
+def _segs_cross(a: QPointF, b: QPointF, c: QPointF, d: QPointF) -> bool:
+    """Whether the segments from `a` to `b` and from `c` to `d` meet, ends included
+    (`_segs_cross_v`)."""
+    return bool(_segs_cross_v(np.float64(a.x()), np.float64(a.y()), np.float64(b.x()),
+                              np.float64(b.y()), np.float64(c.x()), np.float64(c.y()),
+                              np.float64(d.x()), np.float64(d.y())))
+
+
+def _leaders(left, top, right, bottom, ax, ay) -> tuple[np.ndarray, np.ndarray]:
+    """Where a leader line from just off each box (its edges) to its point (`ax`, `ay`)
+    starts: the box's point nearest it, moved 1.5 px toward it where it lies further off."""
+    qx = np.minimum(np.maximum(ax, left), right)
+    qy = np.minimum(np.maximum(ay, top), bottom)
+    dx, dy = ax - qx, ay - qy
+    n = _hypot(dx, dy)
+    far = n > 1.5
+    f = 1.5 / np.where(far, n, 1.0)
+    return np.where(far, qx + dx * f, qx), np.where(far, qy + dy * f, qy)
+
+
+def _bents(x, y, w: float, h: float, ax, ay, gap: float, run: float,
+           lean: float) -> tuple[np.ndarray, np.ndarray]:
+    """`_bent` of each box (its top-left corner `x`, `y`, `w` × `h`) and its point (`ax`,
+    `ay`): the leaders' points, shape (n, 3, 2), and how many each has (2 or 3; 0: none)."""
+    s = np.where(y + h / 2 > ay, 1.0, -1.0)
+    bottom = y + h
+    edge = np.where(s > 0, y, bottom)
+    off = s * (edge - ay)
+    gr = gap + run
+    kx, ky = ax + lean, ay + s * gr
+    c = gap / gr
+    tx, ty = ax + (kx - ax) * c, ay + (ky - ay) * c
+    over = (x <= kx) & (kx <= x + w)
+    qx, qy = _leaders(x, y, x + w, bottom, kx, ky)
+    pts = np.empty((len(x), 3, 2))
+    pts[:, 0, 0] = np.where(over, kx, qx)
+    pts[:, 0, 1] = np.where(over, edge - s * 1.5, qy)
+    two = over & (lean == 0.0)
+    pts[:, 1, 0], pts[:, 1, 1] = np.where(two, tx, kx), np.where(two, ty, ky)
+    pts[:, 2, 0], pts[:, 2, 1] = tx, ty
+    k = np.where((off <= 0.0) | (over & (off < gr - 1e-6)), 0, np.where(two, 2, 3))
+    return pts, k
 
 
 def _bent(r: QRectF, a: QPointF, gap: float, run: float, lean: float = 0.0) -> Optional[_Lead]:
@@ -731,37 +1040,39 @@ def _bent(r: QRectF, a: QPointF, gap: float, run: float, lean: float = 0.0) -> O
     `lean` px across from `a`, then straight toward `a`, ending `gap` px short of the line, so
     its last piece points at `a` and its tip lies `lean * gap / (gap + run)` px across from
     it; a box over the knee drops straight to it, a box beside it runs to it. None where a box
-    over the knee comes within `gap + run` px of the line, or the box lies across the line."""
-    s = 1.0 if r.center().y() > a.y() else -1.0
-    edge = r.top() if s > 0 else r.bottom()
-    if s * (edge - a.y()) <= 0.0:
-        return None
-    knee = QPointF(a.x() + lean, a.y() + s * (gap + run))
-    tip = a + (knee - a) * (gap / (gap + run))
-    if r.left() <= knee.x() <= r.right():
-        if s * (edge - a.y()) < gap + run - 1e-6:
-            return None
-        start = QPointF(knee.x(), edge - s * 1.5)
-        return (start, tip) if lean == 0.0 else (start, knee, tip)
-    return _leader(r, knee)[0], knee, tip
+    over the knee comes within `gap + run` px of the line, or the box lies across the line.
+    The one-box case of `_bents`."""
+    pts, k = _bents(np.array([r.x()]), np.array([r.y()]), r.width(), r.height(),
+                    np.array([a.x()]), np.array([a.y()]), gap, run, lean)
+    return _lead_of(pts[0], int(k[0]))
 
 
-def _segs_cross(a: QPointF, b: QPointF, c: QPointF, d: QPointF) -> bool:
-    """Whether the segments from `a` to `b` and from `c` to `d` meet, ends included."""
-    def side(p: QPointF, q: QPointF, r: QPointF) -> float:
-        return (q.x() - p.x()) * (r.y() - p.y()) - (q.y() - p.y()) * (r.x() - p.x())
+def _lead_of(pts: np.ndarray, k: int) -> Optional[_Lead]:
+    """The leader of `k` points of `pts` (an (n, 2) array), or None where `k` is 0."""
+    return tuple(QPointF(float(px), float(py)) for px, py in pts[:k]) if k else None
 
-    def within(p: QPointF, q: QPointF, r: QPointF) -> bool:
-        return (min(p.x(), q.x()) - _EPS <= r.x() <= max(p.x(), q.x()) + _EPS
-                and min(p.y(), q.y()) - _EPS <= r.y() <= max(p.y(), q.y()) + _EPS)
 
-    d1, d2 = side(c, d, a), side(c, d, b)
-    d3, d4 = side(a, b, c), side(a, b, d)
-    if ((d1 > _EPS and d2 < -_EPS) or (d1 < -_EPS and d2 > _EPS)) and \
-            ((d3 > _EPS and d4 < -_EPS) or (d3 < -_EPS and d4 > _EPS)):
-        return True
-    return any(abs(s) <= _EPS and within(p, q, r) for s, p, q, r in
-               ((d1, c, d, a), (d2, c, d, b), (d3, a, b, c), (d4, a, b, d)))
+def _arrowheads(ax, ay, bx, by, size: float) -> tuple[np.ndarray, np.ndarray]:
+    """The far ends of the two strokes of an open arrowhead at each (`bx`, `by`) on the line
+    from (`ax`, `ay`) (`TimingDiagram._head_strokes`), shape (2, 2, n): stroke, then x and y;
+    and whether each line has a head (one under 1e-6 px long has none)."""
+    dx, dy = bx - ax, by - ay
+    n = _hypot(dx, dy)
+    ok = n >= 1e-6
+    sz = np.minimum(size, 0.5 * n)
+    ux, uy = dx / np.where(ok, n, 1.0), dy / np.where(ok, n, 1.0)
+    return np.array([(bx - sz * ux - s * 0.6 * sz * uy, by - sz * uy + s * 0.6 * sz * ux)
+                     for s in (1.0, -1.0)]).reshape(2, 2, -1), ok
+
+
+def _head_rects(bx, by, ends: np.ndarray, pad: float) -> np.ndarray:
+    """The bounds of each arrowhead, its tip (`bx`, `by`) and its strokes' `ends`
+    (`_arrowheads`), grown by half of `pad`: x, y, width and height, one row each."""
+    xs, ys = np.stack([bx, ends[0, 0], bx, ends[1, 0]]), np.stack([by, ends[0, 1], by, ends[1, 1]])
+    g = 0.5 * pad
+    lo_x, lo_y = xs.min(axis=0), ys.min(axis=0)
+    return np.stack([lo_x - g, lo_y - g, xs.max(axis=0) - lo_x + 2.0 * g,
+                     ys.max(axis=0) - lo_y + 2.0 * g])
 
 
 class TimingDiagram(QWidget):
@@ -790,6 +1101,7 @@ class TimingDiagram(QWidget):
         self._pending: list[Callable[[], object]] = []  # its text, placed after its lines
         self._misses = 0                 # labels placed with no free spot, this paint
         self._strays = 0                 # and those placed with a leader line
+        self._widest = 0.0               # the widest label `_put` drew (`min_width`)
         self._one_line: dict[tuple[str, str], QStaticText] = {}
         self._lh_px: Optional[float] = None          # `_lh`
         # Each panel layout's placed labels, by `_paint_panel`'s key: the panel, and per
@@ -815,6 +1127,7 @@ class TimingDiagram(QWidget):
         if not same:                     # equal panels keep their placed labels
             self.panels = new
             self._spots.clear()
+            self._widest = 0.0
         self._relayout(keep_floor=same)
         self._emit_exportable()
 
@@ -862,12 +1175,14 @@ class TimingDiagram(QWidget):
         """Drop what was measured and placed with the settings or the scale in force."""
         self._lh_px = None
         self._spots.clear()
+        self._widest = 0.0
 
     def units(self) -> tuple[float, int]:
-        """The widget font's line height in px, measured as the diagram draws it (`_design`),
-        and its size in px (0 where it is set in points): what a weight of one line height and
-        a font size of one body font draw at full scale."""
-        return QFontMetricsF(_design(self.font())).height(), self.font().pixelSize()
+        """The widget font's line height and size in px, as the diagram draws it (`_design`):
+        what a weight of one line height and a font size of one body font draw at full
+        scale."""
+        f = _design(self.font())
+        return QFontMetricsF(f).height(), f.pixelSize()
 
     def set_corner_widget(self, w: QWidget) -> None:
         """Put `w` at the widget's top right."""
@@ -935,10 +1250,7 @@ class TimingDiagram(QWidget):
         f = _design(self.font())
         k = self.style_scale()
         if k != 1.0:
-            if f.pixelSize() > 0:
-                f.setPixelSize(max(round(f.pixelSize() * k), 1))
-            else:
-                f.setPointSizeF(max(f.pointSizeF() * k, 1.0))
+            f.setPixelSize(max(round(f.pixelSize() * k), 1))
         return f
 
     def _lh(self) -> float:
@@ -961,17 +1273,14 @@ class TimingDiagram(QWidget):
 
     def _font(self, key: str, k: float = 1.0) -> QFont:
         """The `diagram_style` text class `key`'s font: its family (the widget's where none
-        is set), weight, and size times `k` and `style_scale`, in pixels where the widget's
-        font is set in pixels, else in points."""
+        is set), weight, and size times `k` and `style_scale`, in whole pixels of the
+        widget's font as `_design` sizes it, at least 8."""
         family, size, weight = ds.font(key)
         f = _design(self.font())
         if family:
             f.setFamily(family)
         k = size * k * self.style_scale()
-        if f.pixelSize() > 0:
-            f.setPixelSize(max(round(f.pixelSize() * k), 8))
-        else:
-            f.setPointSizeF(max(f.pointSizeF() * k, 7.0))
+        f.setPixelSize(max(round(f.pixelSize() * k), 8))
         f.setWeight(_FONT_WEIGHT[weight])
         return f
 
@@ -1156,6 +1465,43 @@ class TimingDiagram(QWidget):
         and at least a line height."""
         return max(self._lh(), self._label_h())
 
+    def _text_h(self, key: str, html: str) -> float:
+        """The height, in px, of `html` on one line in text class `key`'s font."""
+        return self._static(html, self._text_font(key), -1.0).size().height()
+
+    def _dim_h(self) -> float:
+        """A dimension lane's height, in px: `_DIM_H` line heights, and at least room for a
+        label under its line (`_dim_spots`) clear of the next line or the axis under it."""
+        lh = self._lh()
+        return max(_DIM_H * lh,
+                   (0.5 + self._pad()) * lh + self._text_h("span", self._html("V_DD")))
+
+    def _flight_h(self) -> float:
+        """A flight's height in a flights panel, in px: `_FLIGHT_H` line heights, and at least
+        room for its label under its arrow clear of the next arrow's head."""
+        lh = self._lh()
+        return max(_FLIGHT_H * lh, (0.15 + self._pad()) * lh
+                   + self._text_h("span", self._html("V_DD")) + 0.45 * self._size("flight.head"))
+
+    def _axis_under(self) -> float:
+        """From the time axis to its numbers' top, in px: 0.4 line heights, and at least the
+        tick and the text clearance past it."""
+        lh = self._lh()
+        return max(0.4 * lh, self._size("axis.tick") + (self._pad() + 0.01) * lh)
+
+    def _axis_band(self, line: float) -> float:
+        """The time axis's band, in px, its line `line` px under the band's top: `_AXIS_H`
+        line heights, and at least room under the line for its numbers (`_axis_under`)."""
+        return max(_AXIS_H * self._lh(),
+                   line + self._axis_under() + self._text_h("axis", "0") + 1.0)
+
+    def min_width(self) -> int:
+        """The least width, in px, the diagram lays its labels out in: each column as wide as
+        the widest label it has drawn since its panels or its style changed, and the plot's
+        insets; the panels are laid out unseen at the current row height to measure them."""
+        self._paint_columns(cast(QPainter, _Unseen()), self._row_floor())
+        return math.ceil(max(len(self.columns()), 1) * (self._widest + 1.2 * self._lh()))
+
     def _row_head(self) -> float:
         """The room, in px, a signal row keeps above its highest level: the two labels
         stacked over a rail at that level (the row's name over the rail's own, `_level_spots`),
@@ -1255,10 +1601,10 @@ class TimingDiagram(QWidget):
         if pn.timeline is None:
             return 0.0
         if not pn.rows:
-            return (_FLIGHT_LEAD + _FLIGHT_H * len(pn.guides)
-                    + _DIM_H * max(len(pn.spans), 1) + 0.5) * lh
-        return ((self._mark_lines(pn) + _DIM_H * _dim_lanes(pn) + _AXIS_H) * lh
-                + len(pn.rows) * row_h)
+            return ((_FLIGHT_LEAD + 0.5) * lh + self._flight_h() * len(pn.guides)
+                    + self._dim_h() * max(len(pn.spans), 1))
+        return (self._mark_lines(pn) * lh + self._dim_h() * _dim_lanes(pn)
+                + self._axis_band(_AXIS_LINE * lh) + len(pn.rows) * row_h)
 
     def _fixed_height(self, col: list[Panel]) -> float:
         """A column's height but its signal rows, at the current frame's width."""
@@ -1287,14 +1633,19 @@ class TimingDiagram(QWidget):
         if self._floor is not None and (self._floor[0] == key or (
                 self._floor_timer.isActive() and self._floor[0][1] == lh)):
             return self._floor[1]
+        floor = self._floor_search(lh)
+        self._floor = (key, floor)
+        return floor
+
+    def _floor_search(self, lh: float) -> float:
+        """`_row_floor`'s search at line height `lh`, in px."""
         floor = self._row_steps()[0] * lh
         if any(pn.rows for pn in self.panels):
             best: Optional[tuple[int, int]] = None
 
             def tried(lines: float) -> None:
                 nonlocal best, floor
-                self._misses = self._strays = 0
-                self._paint_columns(cast(QPainter, _Unseen()), lines * lh)
+                self._lay_out_unseen(lines * lh)
                 if best is None or (self._misses, self._strays) < best:
                     best, floor = (self._misses, self._strays), lines * lh
 
@@ -1307,8 +1658,19 @@ class TimingDiagram(QWidget):
             while best is not None and best[0] and lines < _ROW_MAX:
                 lines = min(lines * _ROW_GROW, _ROW_MAX)
                 tried(lines)
-        self._floor = (key, floor)
         return floor
+
+    def _lay_out_unseen(self, row_h: float) -> None:
+        """Lay every panel out unseen at rows `row_h` px tall, counting the labels with no
+        free spot (`_misses`) and those with a leader (`_strays`)."""
+        self._misses = self._strays = 0
+        self._paint_columns(cast(QPainter, _Unseen()), row_h)
+
+    def _crossed(self, lane: Any) -> None:
+        """A label of the chain lane `lane` (None: none) was placed with a leader crossing one
+        drawn before it: outside a chain lane it counts as a label with no free spot, so the
+        rows grow."""
+        self._misses += 1
 
     def _row_steps(self) -> tuple[float, ...]:
         """The row heights, in lines, `_row_floor` tries first: `_ROW_STEPS`."""
@@ -1485,32 +1847,35 @@ class TimingDiagram(QWidget):
 
     def _seg(self, p: QPainter, a: QPointF, b: QPointF, soft: bool = False) -> None:
         """A line from `a` to `b` in the painter's pen, kept clear of the panel's text, and
-        unless `soft` (a rail or a level line) of the headed leaders (`_Ink.head_clear`)."""
+        unless `soft` (a rail or a level line) of the headed leaders (`_Ink.lead_faults`)."""
         p.drawLine(a, b)
         self._ink.line(a, b, soft)
 
     def _put(self, p: QPainter, html: str, font: QFont, col: QColor,
              spots: Callable[[float, float], _Spots],
-             need: bool = True, head: bool = False) -> Optional[QRectF]:
+             need: bool = True, head: bool = False, lane: Any = None) -> Optional[QRectF]:
         """`html` on one line at the first of `spots(width, height)` whose box is free in the
         panel's ink, with its leader line where the spot has one, ending in an open arrowhead
         the size of a span's (`span.head`) with `head`. A headed leader runs to the point on a
         horizontal line its spot names, bent so that its last piece points at it, ending
         `_leader_gap` short of the line, straight over or under it where it can (`_bent`),
         its head clear of every head drawn and the leader crossing
-        none, and where a spot of the stage allows it, the leader crossing no other leader, and
-        where one allows that, the head also clear of every line and the leader crossing no
-        line but a guide or a soft one (`_Ink.head_clear`); a spot too near the line for that
-        takes no headed leader. Only a label with no such spot clear or over the guides lets
-        its head meet another's. The spots are tried in stages, each
+        none, and where a spot of the stage allows it, the head also clear of every line and
+        the leader crossing no line but a guide or a soft one (`_Ink.lead_faults`); a spot too
+        near the line for that takes no headed leader. No leader, headed or not, crosses
+        another, but that of a label with no such spot clear or over the guides, which then
+        takes one whose leader crosses another, and after that one whose head meets
+        another's. The spots are tried in stages, each
         first clear of the guides and then over them, or where `_over_guides` does not hold
         every stage clear of them and then every stage over them: the spots with no leader,
         then those with one, the sequence's None marking a further stage's start; a guide a
         label is placed over is broken behind it. With no free spot the
-        label is drawn at the first spot where `need`, else not at all. Returns the box drawn.
+        label is drawn at the first spot, moved into the plot, where `need`, else not at all.
+        Returns the box drawn.
         A replayed layout (`_paint_panel`) gives the label the spot it took before, where its
         text and font are the same, and else searches from this label on."""
         st = self._static(html, font, -1.0)
+        self._widest = max(self._widest, st.size().width())
         placed = self._replayed(html, font)
         if placed is not None:
             chosen, missed = placed
@@ -1524,12 +1889,14 @@ class TimingDiagram(QWidget):
         r, lead = chosen
         if lead is not None:
             self._strays += 1
+            if self._ink.lead_crosses(lead):
+                self._crossed(lane)
             p.setPen(self._line("leader", col))
             for a, b in zip(lead, lead[1:]):
                 self._seg(p, a, b)
             if head:
                 self._arrowhead(p, *lead[-2:])
-                self._ink.add_head(lead, self._head_strokes(*lead[-2:]))
+            self._ink.add_lead(lead, self._head_strokes(*lead[-2:]) if head else [])
         self._ink.boxes.append(r)
         self._rich(p, r.left(), r.top(), html, font, col)
         return r
@@ -1549,85 +1916,178 @@ class TimingDiagram(QWidget):
                 need: bool, head: bool = False) -> tuple[_Chosen, bool]:
         """`_put`'s spot for a label laid out as `st`: its box and leader line (None: not
         drawn), and whether no spot was free. With `head`, a leader is bent to end short of its
-        line (`_bent`) and its arrowhead (`_head_strokes`) crosses no box placed before it, as
+        line (`_bents`) and its arrowhead (`_arrowheads`) crosses no box placed before it, as
         the leader itself does not; a stage's headed spots are tried clear of the lines
-        (`_Ink.head_clear`), then, before the stage ends, over them, and then over the other
-        leaders."""
+        (`_Ink.lead_faults`, `strict` 2), then, before the stage ends, over them, and then over
+        the other leaders. The spots are judged in order, as arrays (`_Cands`), in batches
+        doubling from 8 to `_JUDGED`, and the first free one is taken; what is judged of a
+        spot is kept for the later stages of its search."""
         w, h = st.size().width(), st.size().height()
         gap, run = self._leader_gap(), 2.0 * self._size("span.head")
-        chosen: Optional[tuple[QRectF, Optional[_Lead]]] = None
-        first: Optional[QRectF] = None
-        tried: list[tuple[QRectF, Optional[_Lead]]] = []
+        ink = self._ink
+        size = self._size("span.head") if head else None
+        # Every spot met, in order: its box's top-left corner and its point (nan: none). The
+        # lists below hold spots by their number here.
+        xs: list[float] = []
+        ys: list[float] = []
+        pxs: list[float] = []
+        pys: list[float] = []
+        # Of each spot judged, in order: its box free but over the guides, clear of the
+        # guides, and, where it is the first, its leader's faults (`_Ink.boxes_free`,
+        # `_Ink.lead_faults`), one bit each.
+        box_ok: list[bool] = []
+        guide_ok: list[bool] = []
+        faults: list[int] = []
+        tried: list[int] = []
         staged = self._over_guides()
-        held: list[tuple[QRectF, Optional[_Lead]]] = []   # every stage's
-
-        loose: list[tuple[QRectF, QPointF]] = []   # the stage's headed spots, for `over_lines`
+        held: list[int] = []     # every stage's
+        loose: list[int] = []    # the stage's headed spots, for `over_lines`
+        pending: list[int] = []  # the spots met and not yet judged
         # The knee's offsets tried after a straight drop: a head's width and two, each way.
-        leans = [k * 1.2 * self._size("span.head") + math.copysign(self._ink.pad, k)
+        leans = [k * 1.2 * self._size("span.head") + math.copysign(ink.pad, k)
                  for k in (-1, 1, -2, 2)]
 
-        def free(r: QRectF, lead: Optional[_Lead], over: bool = False,
-                 strict: int = 2) -> bool:
-            strokes = self._head_strokes(*lead[-2:]) if head and lead is not None else []
-            return self._ink.free(r, lead, over_guides=over, strokes=strokes, strict=strict)
+        def cands(idx: Sequence[int], lean: Any = 0.0) -> _Cands:
+            """The spots `idx`, each with its leader: bent with `head` (`_bents`, at `lean`,
+            one for all or one each), else straight (`_leaders`)."""
+            n = len(idx)
+            box = np.array([[xs[j] for j in idx], [ys[j] for j in idx], [w] * n, [h] * n],
+                           dtype=float).reshape(4, n)
+            ax, ay = np.array([pxs[j] for j in idx]), np.array([pys[j] for j in idx])
+            anchored = ~np.isnan(ax)
+            pts, k = np.zeros((n, 3, 2)), np.zeros(n, dtype=int)
+            a = np.flatnonzero(anchored)
+            if len(a):
+                x, y, px, py = box[0][a], box[1][a], ax[a], ay[a]
+                if head:
+                    pts[a], k[a] = _bents(x, y, w, h, px, py, gap, run,
+                                          np.broadcast_to(lean, (n,))[a])
+                else:
+                    qx, qy = _leaders(x, y, x + w, y + h, px, py)
+                    pts[a, 0, 0], pts[a, 0, 1], pts[a, 1, 0], pts[a, 1, 1] = qx, qy, px, py
+                    k[a] = 2
+            return _Cands(box, anchored, pts, k)
+
+        def chosen_at(j: int, lean: float = 0.0) -> tuple[QRectF, Optional[_Lead]]:
+            c = cands([j], lean)
+            return QRectF(xs[j], ys[j], w, h), _lead_of(c.pts[0], int(c.k[0]))
+
+        def faults_of(idx: Sequence[int]) -> np.ndarray:
+            """The leader faults kept of the spots `idx` (`_Ink.lead_faults`)."""
+            bits = np.array([faults[j] for j in idx], dtype=int)
+            return (bits[None, :] >> np.arange(4)[:, None]) & 1 == 1
+
+        def first_at(f: np.ndarray, strict: int) -> Optional[int]:
+            ok = np.flatnonzero(ink.free_at(f, strict))
+            return int(ok[0]) if len(ok) else None
+
+        def judge() -> Optional[tuple[QRectF, Optional[_Lead]]]:
+            """The first free of `pending`; those met before it are tried, and a headed one
+            held for `over_lines`."""
+            found = None
+            for k in range(0, len(pending), _JUDGED):
+                part = pending[k:k + _JUDGED]
+                c = cands(part)
+                clear, guides = ink.boxes_free(c.box)
+                f = np.zeros((4, len(part)), dtype=bool)
+                on = np.flatnonzero(clear)
+                if len(on):
+                    f[:, on] = ink.lead_faults(c.take(on), 2, size)
+                box_ok.extend(clear.tolist())
+                guide_ok.extend(guides.tolist())
+                faults.extend((f.T.astype(int) << np.arange(4)).sum(axis=1).tolist())
+                free = np.flatnonzero(clear & guides & ink.free_at(f, 2))
+                if len(free):
+                    found = k + int(free[0])
+                    break
+            for i in pending[:len(pending) if found is None else found]:
+                tried.append(i)
+                if head and not math.isnan(pxs[i]):
+                    loose.append(i)
+            j = None if found is None else pending[found]
+            pending.clear()
+            return None if j is None else chosen_at(j)
 
         def over_lines() -> Optional[tuple[QRectF, Optional[_Lead]]]:
-            found = next(((r, lead) for strict in (1, 0) for lean in (0.0, *leans)
-                          for r, a in loose
-                          if (lead := _bent(r, a, gap, run, lean)) is not None
-                          and free(r, lead, strict=strict)), None)
+            """The first of the stage's headed spots clear of everything but the lines whose
+            leader is free at `strict` 1, straight and then at each of `leans`, and then at
+            `strict` 0; each lean's faults judged `_JUDGED` spots at a time."""
+            free = [j for j in loose if box_ok[j] and guide_ok[j]]
             loose.clear()
-            return found
+            if not free:
+                return None
+            order = [(j, 0.0) for j in free]
+            judged = [faults_of(free)]
+            i = first_at(judged[0], 1)
+            leaned = [(j, lean) for lean in leans for j in free]
+            for k in range(0, len(leaned), _JUDGED):
+                if i is not None:
+                    break
+                part = leaned[k:k + _JUDGED]
+                c = cands([j for j, _ in part], np.array([lean for _, lean in part]))
+                judged.append(ink.lead_faults(c, 1, size))
+                i = first_at(judged[-1], 1)
+                i = None if i is None else len(order) + i
+                order += part
+            if i is None:
+                i = first_at(np.hstack(judged), 0)
+            return None if i is None else chosen_at(*order[i])
 
         def over_guides() -> Optional[tuple[QRectF, Optional[_Lead]]]:
             found = None
             if staged:
-                found = next(((r, lead) for r, lead in tried if free(r, lead, True)), None)
+                j = next((j for j in tried if box_ok[j] and not faults[j]), None)   # `strict` 2
+                found = None if j is None else chosen_at(j)
             else:
                 held.extend(tried)
             tried.clear()
             return found
 
+        def stage_end() -> Optional[tuple[QRectF, Optional[_Lead]]]:
+            return judge() or over_lines() or over_guides()
+
+        chosen: Optional[tuple[QRectF, Optional[_Lead]]] = None
+        last_bare = False        # the last spot judged, or to be, has no leader
+        batch = 8
         for spot in spots(w, h):
             if spot is None:                 # a stage ends: its spots, now over the guides
-                chosen = over_lines()
-                if chosen is None:
-                    chosen = over_guides()
+                chosen = stage_end()
                 if chosen is not None:
                     break
+                last_bare = False
                 continue
             x, y, anchor = spot
-            r = QRectF(x, y, w, h)
-            first = first or r
-            lead: Optional[_Lead] = None
-            if anchor is not None and head:
-                lead = _bent(r, anchor, gap, run)
-                if lead is None:             # too near its line for a straight drop
-                    loose.append((r, anchor))
+            j = len(xs)
+            xs.append(x)
+            ys.append(y)
+            pxs.append(math.nan if anchor is None else anchor.x())
+            pys.append(math.nan if anchor is None else anchor.y())
+            if anchor is not None and last_bare:
+                if head and _bent(QRectF(x, y, w, h), anchor, gap, run) is None:
+                    pending.append(j)        # too near its line for a straight drop
                     continue
-            elif anchor is not None:
-                lead = _leader(r, anchor)
-            if lead is not None and tried and tried[-1][1] is None:
-                chosen = over_guides()       # the spots with no leader, now over the guides
+                # the spots with no leader, now over the guides
+                chosen = judge() or over_guides()
                 if chosen is not None:
                     break
-            if free(r, lead):
-                chosen = (r, lead)
-                break
-            tried.append((r, lead))
-            if head and lead is not None:
-                loose.append((r, anchor))
-        if chosen is None:
-            chosen = over_lines()
-        if chosen is None:
-            chosen = over_guides()
+            pending.append(j)
+            last_bare = anchor is None
+            if len(pending) >= batch:       # judged in batches doubling to `_JUDGED`
+                chosen = judge()
+                if chosen is not None:
+                    break
+                batch = min(2 * batch, _JUDGED)
+        else:
+            chosen = stage_end()
         if chosen is None and not staged:   # no spot of any stage clear: now over the guides
-            chosen = next(((r, lead) for strict in (0, -1) for r, lead in held
-                           if free(r, lead, True, strict)), None)
+            boxed = [j for j in held if box_ok[j]]
+            f = faults_of(boxed)
+            i = next((i for strict in (1, 0, -1) if (i := first_at(f, strict)) is not None), None)
+            chosen = None if i is None else chosen_at(boxed[i])
         if chosen is None:
-            if not need or first is None:
+            if not need or not xs:
                 return None, False
-            return (first, None), True
+            return (_clamp(QRectF(xs[0], ys[0], w, h), ink.plot), None), True
         return chosen, False
 
     def _over_guides(self) -> bool:
@@ -1649,15 +2109,13 @@ class TimingDiagram(QWidget):
 
     def _head_strokes(self, a: QPointF, b: QPointF) -> list[tuple[QPointF, QPointF]]:
         """The two strokes of an open arrowhead at `b` on the line from `a`: each from `b`,
-        `span.head` long, at most half the line's length."""
-        d = b - a
-        n = math.hypot(d.x(), d.y())
-        if n < 1e-6:
+        `span.head` long, at most half the line's length (the one-line case of
+        `_arrowheads`)."""
+        ends, ok = _arrowheads(np.array([a.x()]), np.array([a.y()]), np.array([b.x()]),
+                               np.array([b.y()]), self._size("span.head"))
+        if not ok[0]:
             return []
-        size = min(self._size("span.head"), 0.5 * n)
-        ux, uy = d.x() / n, d.y() / n
-        return [(b, QPointF(b.x() - size * ux - s * 0.6 * size * uy,
-                            b.y() - size * uy + s * 0.6 * size * ux)) for s in (1.0, -1.0)]
+        return [(b, QPointF(float(ends[s, 0, 0]), float(ends[s, 1, 0]))) for s in (0, 1)]
 
     def _guide(self, p: QPainter, a: QPointF, b: QPointF) -> None:
         """A guide from `a` to `b` in the painter's pen, drawn by `_draw_guides` once the
@@ -1685,23 +2143,22 @@ class TimingDiagram(QWidget):
         i_hi = math.floor((pl.right() + e - ax - 0.5 * w) / s)
         j_lo = math.ceil((pl.top() - e - ay + 0.5 * h) / s)
         j_hi = math.floor((pl.bottom() + e - ay - 0.5 * h) / s)
-        near: list[tuple[float, int, int, int, int, float, float]] = []
-        far: list[tuple[float, int, int, int, int, float, float]] = []
-        for i in range(i_lo, i_hi + 1):
-            for j in range(j_lo, j_hi + 1):
-                cx, cy = i * s, j * s
-                d = math.hypot(max(abs(cx) - 0.5 * w, 0.0), max(abs(cy) - 0.5 * h, 0.0))
-                if d >= 0.3 * lh:
-                    (near if abs(i) <= ni and abs(j) <= nj else far).append(
-                        (d, abs(j), j, abs(i), i, ax + cx - 0.5 * w, ay + cy - 0.5 * h))
+        i, j = (g.ravel() for g in np.meshgrid(np.arange(i_lo, i_hi + 1),
+                                               np.arange(j_lo, j_hi + 1), indexing="ij"))
+        cx, cy = i * s, j * s
+        d = _hypot(np.maximum(np.abs(cx) - 0.5 * w, 0.0), np.maximum(np.abs(cy) - 0.5 * h, 0.0))
+        keep = d >= 0.3 * lh
+        i, j, cx, cy, d = i[keep], j[keep], cx[keep], cy[keep], d[keep]
+        x, y = ax + cx - 0.5 * w, ay + cy - 0.5 * h
+        near = (np.abs(i) <= ni) & (np.abs(j) <= nj)
         a = QPointF(ax, ay)
-        near.sort()
-        for c in near:
-            yield c[5], c[6], a
+
+        def ordered(part: np.ndarray) -> _Spots:
+            o = np.lexsort((i[part], np.abs(i[part]), j[part], np.abs(j[part]), d[part]))
+            return zip(x[part][o].tolist(), y[part][o].tolist(), [a] * len(o))
+        yield from ordered(near)
         yield None
-        far.sort()
-        for c in far:
-            yield c[5], c[6], a
+        yield from ordered(~near)
 
     def _level_spots(self, lab: _Label, w: float, h: float) -> _Spots:
         """A level's label's spots, a box `w` × `h`, in the module docstring's order; a
@@ -1786,8 +2243,10 @@ class TimingDiagram(QWidget):
     def _paint_panel(self, p: QPainter, pn: Panel, y0: float, row_h: float) -> float:
         """Paint `pn` from `y0` in the current frame; returns where it ends. A layout already
         painted at the same panel, `y0`, row height, frame, line height and font replays its
-        labels' spots (`_spots`) in place of searching for them."""
-        key = (id(pn), y0, row_h, self._frame, self._lh(), self._body_font().key())
+        labels' spots (`_spots`) in place of searching for them, where the lanes it lays its
+        labels in are the same (`_lane_key`)."""
+        key = (id(pn), y0, row_h, self._frame, self._lh(), self._body_font().key(),
+               self._lane_key(pn))
         hit = self._spots.get(key)
         if hit is not None and hit[0] is pn:
             self._replay = iter(hit[1])
@@ -1803,6 +2262,10 @@ class TimingDiagram(QWidget):
         finally:
             self._replay = self._record = None
         return end
+
+    def _lane_key(self, pn: Panel) -> tuple:
+        """What, beyond its geometry, a panel's layout lays its labels by: nothing here."""
+        return ()
 
     def _paint_panel_at(self, p: QPainter, pn: Panel, y0: float, row_h: float) -> float:
         """`_paint_panel`'s drawing."""
@@ -1878,8 +2341,8 @@ class TimingDiagram(QWidget):
             self._guide(p, QPointF(x, strip_top + lane * pitch), QPointF(x, dim_y))
         # Chained spans each on their own dimension line, the guides on the next.
         for k, (sp, sym) in enumerate(zip(pn.spans, pn.symbols)):
-            self._paint_span(p, pn, sp, sym, dim_y + k * _DIM_H * lh, span_font)
-        guide_y = dim_y + len(pn.spans) * _DIM_H * lh
+            self._paint_span(p, pn, sp, sym, dim_y + k * self._dim_h(), span_font)
+        guide_y = dim_y + len(pn.spans) * self._dim_h()
         for start, end_key, label in pn.guides:
             d = tl.event(end_key).t_ns - tl.event(start).t_ns
             ink_col = _colour("interval")
@@ -1892,7 +2355,7 @@ class TimingDiagram(QWidget):
                             self.x_of(pn, tl.event(end_key).t_ns), guide_y,
                             f"{self._sub(label)} {value} ns", ink_col, span_font)
         lanes = _dim_lanes(pn)
-        self._paint_axis(p, pn, dim_y + _DIM_H * lanes * lh - 0.2 * lh,
+        self._paint_axis(p, pn, dim_y + self._dim_h() * lanes - 0.2 * lh,
                          self._text_font("axis"))
         # The text, over the lines: the strip's, the dimensions' and the axis's, the rows'.
         for e, lx, lane, _, wrap in strip:
@@ -1909,7 +2372,8 @@ class TimingDiagram(QWidget):
             p.setBrush(colour)
             p.drawEllipse(at, r, r)
         p.setBrush(Qt.NoBrush)
-        return top + len(pn.rows) * row_h + (_DIM_H * lanes + _AXIS_H) * lh
+        return (top + len(pn.rows) * row_h + self._dim_h() * lanes
+                + self._axis_band(_AXIS_LINE * lh))
 
     def _paint_flights(self, p: QPainter, pn: Panel, top: float, font: QFont) -> float:
         """A term drawn as the difference of two flights from one start: each guide an arrow
@@ -1920,7 +2384,7 @@ class TimingDiagram(QWidget):
         tl = pn.timeline
         assert tl is not None
         y = top + _FLIGHT_LEAD * lh
-        bottom = y + _FLIGHT_H * len(pn.guides) * lh
+        bottom = y + self._flight_h() * len(pn.guides)
         xs = sorted({self.x_of(pn, tl.event(k).t_ns) for gd in pn.guides for k in gd[:2]})
         p.setPen(self._line("guide_dash"))
         for x in xs:
@@ -1945,10 +2409,10 @@ class TimingDiagram(QWidget):
             html = f"{self._sub(label)} {d_ns:.2f} ns"
             self._pending.append(partial(self._put, p, html, font, ink,
                                          partial(self._dim_spots, x0, x1, y - 0.15 * lh)))
-            y += _FLIGHT_H * lh
+            y += self._flight_h()
         for k, (sp, sym) in enumerate(zip(pn.spans, pn.symbols)):
-            self._paint_span(p, pn, sp, sym, bottom + (0.4 + k * _DIM_H) * lh, font)
-        return bottom + (_DIM_H * max(len(pn.spans), 1) + 0.5) * lh
+            self._paint_span(p, pn, sp, sym, bottom + 0.4 * lh + k * self._dim_h(), font)
+        return bottom + self._dim_h() * max(len(pn.spans), 1) + 0.5 * lh
 
     def _row_thresholds(self, pn: Panel, row: list[Ramp], ends: list[Event]) -> list:
         """The receivers' thresholds a row draws: those of its ramps that a detection or a
@@ -2219,7 +2683,7 @@ class TimingDiagram(QWidget):
             ticks.append((x, f"{k * step:g}"))
             k += 1
 
-        under = y + 0.4 * lh + max(0.0, tick - 0.25 * lh)    # clear of a longer tick
+        under = y + self._axis_under()
 
         def place() -> None:
             s = _STEP * lh

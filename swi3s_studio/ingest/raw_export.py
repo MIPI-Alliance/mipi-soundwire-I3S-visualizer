@@ -45,7 +45,8 @@ def export_bin(capture: Capture, path: str, *,
     ``-digital-<channel>.bin`` (Saleae exports one file per channel — a single
     ``.bin`` can't hold two). Transition times are ``edge_sample / sample_rate``
     (seconds), `begin_time = 0` (synthetic captures have no pre-trigger region).
-    `include_clock`/`include_data` select which signals to write (both by default)."""
+    `include_clock`/`include_data` select which signals to write (both by default). A
+    folder of `path` that does not exist is created."""
     if include_clock and include_data and clock_channel == data_channel:
         raise ValueError(f"clock_channel and data_channel must differ (both {clock_channel})")
     rate = int(capture.sample_rate_hz)
@@ -60,9 +61,11 @@ def export_bin(capture: Capture, path: str, *,
     if not signals:
         raise ValueError("export_bin: no signals selected")
     written: list[str] = []
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     for (ch, edges, init), p in zip(signals, bin_paths(path, [ch for ch, _e, _i in signals])):
         times = np.ascontiguousarray(edges, dtype=np.float64) / rate
-        saleae_binary.write_channel(p, bool(init), times, begin_time=0.0)
+        saleae_binary.write_channel(p, bool(init), times, begin_time=0.0,
+                                    end_time=capture.duration_s)
         written.append(p)
     return written
 
@@ -77,6 +80,12 @@ def _levels_at(samples: np.ndarray, edges: np.ndarray, initial: bool) -> np.ndar
     return (int(bool(initial)) ^ (counts & 1)).astype(np.int8)
 
 
+def time_decimals(rate: int) -> int:
+    """The decimals of a Time cell in seconds at `rate`: three past the first digit of the
+    sample period, so a cell is within a thousandth of a sample of its time."""
+    return len(str(int(rate) - 1)) + 3 if rate > 1 else 3
+
+
 def export_csv(capture: Capture, path: str, *,
                clock_channel: int = 0, data_channel: int = 1,
                clock_name: str = "Channel 0", data_name: str = "Channel 1",
@@ -87,12 +96,13 @@ def export_csv(capture: Capture, path: str, *,
     edge samples — each row giving every included line's level at that sample,
     preceded by a capture-start row (sample 0) carrying the initial states when the
     first edge is past 0. `include_clock`/`include_data` select which signals become
-    columns (both by default). Times are `sample / sample_rate`, written
-    full-precision so `round(time * rate)` recovers the exact sample. With both
+    columns (both by default). Times are `sample / sample_rate`, written with one fixed number
+    of decimals, three past the sample period's first digit (`time_decimals`), so a reader
+    sees their precision and `round(time * rate)` recovers the exact sample. With both
     signals it round-trips through
     `digital_csv.load_capture(path, clock_col=1, data_col=2, sample_rate_hz=rate)`.
     Two edges of one line at the same sample cannot be written as rows: that raises
-    ValueError."""
+    ValueError. A folder of `path` that does not exist is created."""
     rate = int(capture.sample_rate_hz)
     if rate <= 0:
         raise ValueError(f"export_csv: capture.sample_rate_hz must be > 0 (got {rate})")
@@ -127,6 +137,7 @@ def export_csv(capture: Capture, path: str, *,
     names = [name for name, _, _ in cols]
     level_lists = [lv.tolist() for lv in levels]     # native ints once, not per-row int()
     tvals = times.tolist()
+    d = time_decimals(rate)
     n = len(tvals)
     ncol = len(level_lists)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -142,12 +153,12 @@ def export_csv(capture: Capture, path: str, *,
             end = min(base + CHUNK, n)
             if ncol == 1:
                 l0 = level_lists[0]
-                rows = [f"{tvals[i]:.15g},{l0[i]}" for i in range(base, end)]
+                rows = [f"{tvals[i]:.{d}f},{l0[i]}" for i in range(base, end)]
             elif ncol == 2:
                 l0, l1 = level_lists
-                rows = [f"{tvals[i]:.15g},{l0[i]},{l1[i]}" for i in range(base, end)]
+                rows = [f"{tvals[i]:.{d}f},{l0[i]},{l1[i]}" for i in range(base, end)]
             else:
-                rows = [",".join([f"{tvals[i]:.15g}", *[str(ll[i]) for ll in level_lists]])
+                rows = [",".join([f"{tvals[i]:.{d}f}", *[str(ll[i]) for ll in level_lists]])
                         for i in range(base, end)]
             f.write("\r\n".join(rows))
             f.write("\r\n")

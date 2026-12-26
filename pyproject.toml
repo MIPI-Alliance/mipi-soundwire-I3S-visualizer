@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swi3s-studio"
-version = "3.3.1"
+version = "3.4.0"
 description = "Desktop MIPI SoundWire I3S (SWI3S) bus analyzer + visualizer + timing suite"
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -23,7 +23,6 @@ dependencies = [
     "PySide6>=6.6",
     "pyqtgraph>=0.13",
     "numpy>=1.24",
-    "pyarrow>=14.0",
     "psutil>=5.9",     # actual-free-memory for the large-capture open guard
 ]
 
@@ -61,18 +60,19 @@ packages = [
     "swi3s_studio.swviz.utils",
     "swi3s_studio.swviz.viz",
 ]
-# The register map (data/registers.json) is installed alongside the app and located at
-# runtime via sys.prefix/share (see model/registers.py _default_registers_json).
-# Bundled peripheral register-map examples ship under share/swi3s-studio/regmaps
-# (see model/regmap_import.py library_dir), the demo workspaces under
-# share/swi3s-studio/demos (see workspace.py demo_dir), and the User Guide under
-# share/swi3s-studio/docs.
-# (init.csv is a user-supplied local file, not packaged.)
+# The installed layout mirrors the checkout under share/swi3s-studio/ (paths.data_file); each
+# data folder is flat and ships whole. Data files are named, not globbed: setuptools expands a
+# data-files glob below the unescaped checkout path, so a path holding `[...]` matches nothing.
+# tests/test_release_gate.py fails while a file of data/regmaps/ or data/demos/ is not named.
 [tool.setuptools.data-files]
-"share/swi3s-studio" = ["data/registers.json"]
-"share/swi3s-studio/regmaps" = ["data/regmaps/example_amp.json"]
-"share/swi3s-studio/demos" = ["data/demos/phy1.swi3s", "data/demos/phy2.swi3s",
-                              "data/demos/phy2_flow_control.swi3s", "data/demos/phy3.swi3s"]
+"share/swi3s-studio/data" = ["data/registers.json"]
+"share/swi3s-studio/data/regmaps" = ["data/regmaps/README.md", "data/regmaps/example_amp.json"]
+"share/swi3s-studio/data/demos" = [
+    "data/demos/phy1.swi3s",
+    "data/demos/phy2.swi3s",
+    "data/demos/phy2_flow_control.swi3s",
+    "data/demos/phy3.swi3s",
+]
 "share/swi3s-studio/docs" = ["docs/USER_GUIDE.md"]
 
 # The theme's icons are read from beside ui/theme.py, so they ship inside the package.
@@ -80,7 +80,10 @@ packages = [
 "swi3s_studio.ui" = ["assets/*.svg"]
 
 [tool.pytest.ini_options]
+# The suite passes test files to pytest as `@path` (tools/proctree.arg_file), read from 8.2.
+minversion = "8.2"
 testpaths = ["tests"]
+norecursedirs = [".*", "__pycache__", "*.egg-info"]
 # A bare `pytest` is the functional suite. The perf ceilings are wall clocks and are only
 # meaningful in their own process (`pytest -m perf`, as the gate and CI run them). An explicit
 # -m on the command line overrides this.
@@ -101,15 +104,24 @@ markers = [
     "platform: depends on the OS, filesystem, encodings, subprocesses, Qt style or DPI, or the Python version",
     "perf: performance-regression benchmark with a wall-clock ceiling (run: -m perf)",
     "smoke: a test in a core file the platform scope runs whole (tests/conftest.py, CORE_SMOKE)",
+    "slow: a family test's long tier, skipped unless SWI3S_SLOW is set (tests/conftest.py)",
 ]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-# `scratch` is local debris (gitignored). It is listed here as well because ruff only honours
-# .gitignore inside a git repository, and a copied tree without .git must lint the same.
-# Ruff's own defaults cover .venv / build / dist / __pycache__ / .mypy_cache.
-extend-exclude = ["native/build", "build", "dist", "scratch"]
+# Every exclude or ignore pattern (here, .gitignore, package_smoke's copy without git) is
+# anchored at the output it names (`./build` is the root's build/ only) or names only a
+# never-source name: a dot-name, __pycache__, *.egg-info, dev_docs and the like
+# (tests/test_exclude_patterns.py). `exclude` is ruff's default list with its bare build-output
+# names anchored, plus the root's local output, so a copied tree without .git lints the same.
+exclude = [
+    ".bzr", ".direnv", ".eggs", ".git", ".git-rewrite", ".hg", ".ipynb_checkpoints",
+    ".mypy_cache", ".nox", ".pants.d", ".pyenv", ".pytest_cache", ".pytype", ".ruff_cache",
+    ".svn", ".tox", ".venv", ".vscode", "__pypackages__", "./_build", "buck-out", "./dist",
+    "node_modules", "site-packages", "./venv",
+    "./build", "./native/build", "./scratch", "./env",
+]
 
 
 [tool.ruff.lint]
@@ -124,16 +136,14 @@ ignore = ["E501", "E402", "E741", "E701", "E702", "E731"]
 # 3.12, not the 3.11 floor: mypy follows imports into installed stubs, and newer stubs
 # (numpy's, for one) use 3.12+ syntax such as the `type` statement.
 python_version = "3.12"
-ignore_missing_imports = true       # PySide6 / pyqtgraph / pyarrow ship partial stubs
+ignore_missing_imports = true       # PySide6 / pyqtgraph ship partial stubs
 check_untyped_defs = true           # function bodies are checked whether or not annotated
 warn_unused_ignores = false
-exclude = ["native/build", "build", "dist", "scratch"]
 
 [tool.coverage.run]
 # The package and the tools the gate and the publish run. Branches are measured, and a
 # subprocess a test starts (the CLI, the tools, a clean-process memory check) is measured too.
 source = ["swi3s_studio", "tools"]
-omit = ["*/tests/*"]
 branch = true
 patch = ["subprocess"]
 

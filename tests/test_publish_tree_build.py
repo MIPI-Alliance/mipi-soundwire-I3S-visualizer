@@ -1,5 +1,6 @@
 """tools/publish_tree.py: the export `_build` writes, the listing and comparison of check 7,
-the diff `_hunks` reads, the command line, and a graft that shadows a file.
+check 3b on a path git quotes and under any diff configuration, the command line, and a graft
+that shadows a file.
 
 The export, listing, hunks and graft tests run on throwaway git repositories, with the git
 settings that change `git` output (prefixes, colour, attributes, line-end conversion) set the
@@ -13,6 +14,7 @@ import subprocess
 import sys
 
 import pytest
+import revert_shapes
 from conftest import commit_files, git_in, publish_release_repo, symlink_or_skip
 
 # The throwaway repositories, and the tool's git, read none of the machine's git settings.
@@ -141,65 +143,30 @@ def test_an_assembled_file_or_directory_that_cannot_be_read_is_named_not_missing
                         "sealed/: could not be read in the assembled tree"]
 
 
-# ------------------------------------------------------------------------------ _hunks
-
-_BEFORE = "alpha line of the file that is long enough\n-- a rule line that starts with dashes\n"
-_AFTER = "alpha line of the file that is long enough\n++ a plus line that starts with plusses\n"
-
-
-@pytest.mark.parametrize("settings", [
-    {},
-    {"diff__noprefix": "true"},
-    {"diff__mnemonicPrefix": "true"},
-    {"color__ui": "always"},
-    {"color__diff": "always"},
-    {"core__quotePath": "false"},
-])
-def test_the_hunks_read_the_same_whatever_git_is_configured_to_print(
-        repo, monkeypatch, settings):
-    _commit(repo, {"docs/é guide.md": _BEFORE, "b.md": "keep\n"})
-    sha = _commit(repo, {"docs/é guide.md": _AFTER})
+# ----------------------------------------------------------------------------- check 3b
+@pytest.mark.parametrize("settings", [{}, {"diff__noprefix": "true"}, {"color__ui": "always"},
+                                      {"core__quotePath": "false"}, {"merge__conflictStyle": "zdiff3"}])
+def test_a_revert_is_caught_whatever_git_is_configured_to_print(tmp_path, monkeypatch, settings):
+    h = revert_shapes.History(str(tmp_path / "h"), PT)
+    h.release({"docs/é guide.md": "Record a deferred finding in the register.\n"})
+    h.land("push")
+    h.upstream({"docs/é guide.md": "Open an issue for a deferred finding.\n"})
     if settings:
         _git_settings(monkeypatch, **settings)
-    hunks = PT._hunks(sha, str(repo))
-    assert hunks == {"docs/é guide.md": [(["-- a rule line that starts with dashes"],
-                                           ["++ a plus line that starts with plusses"])]}
+    problems = PT.check_upstream_sync(h.tree(str(tmp_path / "dest")), "up", h.root)
+    assert len(problems) == 1 and "docs/é guide.md" in problems[0]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a Windows file name holds no tab or quote")
 @pytest.mark.parametrize("name", ['docs/a"b.md', "docs/tab\tname.md", "docs/back\\slash é.md",
-                                  "docs/a \"quoted\" name.md"])
-def test_the_hunks_read_a_path_git_quotes(repo, name):
-    _commit(repo, {name: _BEFORE, "b.md": "keep\n"})
-    sha = _commit(repo, {name: _AFTER})
-    assert PT._hunks(sha, str(repo)) == {name: [(["-- a rule line that starts with dashes"],
-                                                 ["++ a plus line that starts with plusses"])]}
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="a Windows file name holds no tab or quote")
-def test_a_revert_of_a_file_whose_path_git_quotes_is_caught(repo, tmp_path):
-    name = 'docs/tab\t"guide".md'
-    old = "Record a deferred finding in the maintainers' register meanwhile.\n"
-    new = "Open an issue with the tech-debt label for a deferred finding.\n"
-    _commit(repo, {name: old})
-    change = _commit(repo, {name: new}, "contribution")
-    reverted = tmp_path / "tree"
-    (reverted / "docs").mkdir(parents=True)
-    (reverted / name).write_text(old, encoding="utf-8")
-    assert PT._undone(change, str(reverted), str(repo)) != []
-
-
-def test_a_revert_is_caught_on_a_machine_that_prints_diffs_without_prefixes(
-        repo, tmp_path, monkeypatch):
-    old = "Record a deferred finding in the maintainers' register meanwhile.\n"
-    new = "Open an issue with the tech-debt label for a deferred finding.\n"
-    _commit(repo, {"docs/guide.md": old})
-    change = _commit(repo, {"docs/guide.md": new}, "contribution")
-    reverted = tmp_path / "tree"
-    (reverted / "docs").mkdir(parents=True)
-    (reverted / "docs" / "guide.md").write_text(old, encoding="utf-8")
-    _git_settings(monkeypatch, diff__noprefix="true", color__ui="always")
-    assert PT._undone(change, str(reverted), str(repo)) != []
+                                  'docs/tab\t"guide".md'])
+def test_a_revert_of_a_file_whose_path_git_quotes_is_caught(tmp_path, name):
+    h = revert_shapes.History(str(tmp_path / "h"), PT)
+    h.release({name: "Record a deferred finding in the register.\n"})
+    h.land("push")
+    h.upstream({name: "Open an issue for a deferred finding.\n"})
+    problems = PT.check_upstream_sync(h.tree(str(tmp_path / "dest")), "up", h.root)
+    assert len(problems) == 1 and problems[0].startswith(name)
 
 
 # ------------------------------------------------------------------------- command line
@@ -217,7 +184,7 @@ def test_a_single_dash_argument_is_an_unknown_option(arg):
 
 
 @pytest.mark.parametrize("option", ["--message-out=m.txt", "--approve-names=abc", "--preview",
-                                    "--record-sync"])
+                                    "--approve-conflicts=abc"])
 def test_check_published_refuses_an_option_only_the_other_checks_read(option):
     problems = PT._usage_problems(["abc123", "--check-published=public/x", option])
     assert problems == [f"--check-published runs check 7 alone, which reads no "
@@ -226,11 +193,8 @@ def test_check_published_refuses_an_option_only_the_other_checks_read(option):
                                "--keep"]) == []
 
 
-@pytest.mark.parametrize("argv", [["--keep"], ["abc123"], ["--message-out=m.txt"]])
-def test_record_sync_refuses_anything_but_the_upstream_ref(argv):
-    assert PT._usage_problems(["--record-sync", "--upstream=u"]) == []
-    problems = PT._usage_problems(["--record-sync", *argv])
-    assert len(problems) == 1 and problems[0].startswith("--record-sync reads --upstream only")
+def test_the_sync_record_option_is_gone():
+    assert PT._usage_problems(["--record-sync"])[0].startswith("unknown option --record-sync")
 
 
 def test_a_single_dash_argument_exits_with_a_usage_error_not_a_traceback():

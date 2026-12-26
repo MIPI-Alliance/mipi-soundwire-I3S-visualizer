@@ -82,7 +82,7 @@ def test_a_bus_write_of_zero_to_the_skipping_denominator_reads_as_one():
     def rates(denominator):
         levels = swi3score.make_skipping_levels(40, 1, denominator)
         d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                              swi3score.DecoderSettings())
+                              swi3score.DecoderSettings(starts_at_cold_start=True))
         d.run()
         return dict(d.audio_sample_rates())
 
@@ -108,7 +108,7 @@ def test_changing_the_skipping_numerator_high_byte_of_a_running_port_is_flagged(
     def flagged(value):
         levels = swi3score.make_running_port_write_levels(32, 0x0D, value)
         d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                              swi3score.DecoderSettings())
+                              swi3score.DecoderSettings(starts_at_cold_start=True))
         d.run()
         [w] = [c for c in d.commands() if c["command"] == "WriteA32" and c["crc_valid"]
                and c["address"] == 0x200D]
@@ -125,7 +125,7 @@ def test_an_immediate_skipping_denominator_write_updates_the_decoded_config(addr
     skipping, so this pins the config the decode reports, not the payload placement."""
     levels = swi3score.make_running_port_write_levels(32, address, value, base=0x1000)
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                          swi3score.DecoderSettings())
+                          swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     assert [c for c in d.commands() if c["command"] == "WriteA32" and c["crc_valid"]
             and c["address"] == 0x1000 + address]
@@ -153,7 +153,7 @@ def _commit_row(offset):
     cds = cp._idle(4)
     for p in phases:
         cds += p + cp._idle(2)
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.forced_column_count, st.decode_audio = 4, False
     d = swi3score.Decoder(swi3score.MemorySampleSource(cp._bus(4, {0: cds + cp._idle(4)}),
                                                        98_304_000, 4), st)

@@ -30,8 +30,40 @@ the design, and [`docs/TESTING.md`](docs/TESTING.md) for the test strategy.
 
 ## Running
 
-Needs **Python 3.11 or newer**. Everything else — the virtualenv, the data stack (`numpy`,
-`pyarrow`), the Qt stack (`PySide6`, `pyqtgraph`) and the C++ decode core — is set up for you:
+### Downloads
+
+From v3.4.0 on, each release on the
+[Releases](https://github.com/MIPI-Alliance/mipi-soundwire-I3S-visualizer/releases) page
+carries a standalone bundle for macOS, Windows and Linux on arm64, and a `SHA256SUMS` file.
+The bundles are unsigned.
+
+To check a download on macOS or Linux, run this in the folder holding it; the line for the
+downloaded archive must read `OK`:
+
+```bash
+shasum -a 256 -c --ignore-missing SHA256SUMS
+```
+
+On Windows, run this and compare the hash it prints with the archive's line in `SHA256SUMS`
+(it prints the same hash in capitals):
+
+```powershell
+(Get-FileHash <archive> -Algorithm SHA256).Hash
+```
+
+To open it the first time:
+
+- **macOS:** Control-click the app and choose Open, or open System Settings › Privacy &
+  Security and click Open Anyway.
+- **Windows:** when SmartScreen stops it, click More info, then Run anyway.
+
+The bundles are arm64 only: on an Intel Mac or an x86_64 Windows or Linux machine, run from
+source as below.
+
+### From source
+
+Needs **Python 3.11 or newer**. Everything else — the virtualenv, the data stack (`numpy`),
+the Qt stack (`PySide6`, `pyqtgraph`) and the C++ decode core — is set up for you:
 
 ```bash
 ./run.sh                              # macOS / Linux
@@ -188,11 +220,12 @@ an "out of date" message for an older core and a "newer than this app" message f
 
 **A `swi3score*.so` at the checkout's root is imported first.** `bash native/build_local.sh`
 is the offline build that `tests/gate.sh` runs on macOS and Linux. It needs pybind11
-(`python3 -m pip install -r requirements-dev.txt`, or `pip install "pybind11>=2.12"`;
+(`python3 -m pip install -r requirements-dev.txt`, or `pip install "pybind11>=3.0,<4"`;
 `pip install ./native` fetches its own) and writes the module at the checkout's root.
 `PYTHONPATH=.`, which `./run.sh` and the recipe above both set, puts it ahead of
 the one pip installed. If that file exists, rebuild it with `bash native/build_local.sh`
-after pulling `native/` changes, or delete it so the installed build is used.
+after pulling `native/` changes, or delete it so the installed build is used. A bundle build
+stops on it, naming it (docs/PACKAGING.md, section 3).
 `python3 -c 'import swi3score; print(swi3score.__file__)'`, run from the checkout's root,
 names the module in use.
 
@@ -252,9 +285,9 @@ Exit codes, for scripting:
 - **Use the `py` launcher** to get a supported version if several Pythons are installed.
   `run.ps1` auto-selects the newest **3.11–3.15** and refuses a newer one.
 - **Windows on ARM (Parallels, Surface Pro X).** Install the **x64** build of Python, not
-  the arm64 one: `pyarrow` ships no `win_arm64` wheel, so pip would try (and fail) to
-  build Arrow from source. Windows-on-ARM runs x64 Python fine under emulation, and all
-  wheels resolve as `win_amd64`. Get it from python.org (the "Windows installer (64-bit)")
+  the arm64 one: x64 is the build the Windows CI and the release gate run, and every
+  dependency installs from a `win_amd64` wheel. Windows-on-ARM runs x64 Python fine under
+  emulation. Get it from python.org (the "Windows installer (64-bit)")
   or `winget install --id Python.Python.3.12 --architecture x64`.
 - **Long paths / OneDrive.** Cloning under a deeply nested or cloud-synced folder can
   trip the build or file locks; a short local path like `C:\src\swi3s-studio` is safest.
@@ -265,8 +298,8 @@ Exit codes, for scripting:
 
 ## Tech
 
-PySide6 (Qt 6) + pyqtgraph UI · pybind11 C++ decode core · Apache Arrow command cache + NumPy
-audio pyramids, results held in memory · macOS-first, cross-platform.
+PySide6 (Qt 6) + pyqtgraph UI · pybind11 C++ decode core · NumPy audio pyramids, results
+held in memory · macOS-first, cross-platform.
 
 ## Layout
 
@@ -366,7 +399,7 @@ or set `PYTHON=<venv python> bash tests/gate.sh` (`$env:PYTHON = "<venv python>"
 
 ```bash
 bash tests/gate.sh                    # the commit gate: ABI, suite (in parallel), perf, ruff, mypy, leak scan, screenshots
-bash tests/gate.sh --release          # the release gate: also the single-process run
+bash tests/gate.sh --release          # the release gate: also the gui tests in one process
 python3 tools/changed_tests.py --run  # dev loop: the test files your change touches
 python3 tools/screenshots.py          # just the screenshots check (build/screenshots/)
 bash tests/gate.sh --quick            # the commit gate without the perf ceilings
@@ -380,7 +413,8 @@ bash tests/run_all.sh --native        # also run the external native C++ suite (
 `gate.sh --release` is what a release must pass: on each test guest (Windows and Linux) before the
 tag, and again on the development machine at the release commit (`docs/DEVELOPMENT.md`, Release
 checklist, steps 2–4). It rebuilds the native core and asserts `score_abi`, then runs the suite (each file in
-its own process, several at once, and once more in a single process), the perf gate, the
+its own process, several at once, and the `gui` tests once more in a single process, under
+that stage's own cap), the perf gate, the
 diagrams' cover check, `ruff`, a mypy non-regression check, the leak scan, the screenshots check
 and the native coverage, reporting every failure rather than stopping at the first. On a test
 guest it is `--release --on-guest`, which leaves the single-process run, the native coverage
@@ -416,7 +450,7 @@ Version numbers, branches and tags follow [`GOVERNANCE.md`](GOVERNANCE.md): a mi
 release adds functionality, and a sub-minor release carries fixes only.
 
 **Supported:** 3.x, the current major version. Fixes are made on its latest minor
-version, currently 3.3; within a major version releases stay compatible, so moving up to
+version, currently 3.4; within a major version releases stay compatible, so moving up to
 the latest minor version is how an older 3.x install gets a fix. The SWI3S Traffic
 Visualizer's `v1.*` and `v2.*` releases are no longer maintained.
 

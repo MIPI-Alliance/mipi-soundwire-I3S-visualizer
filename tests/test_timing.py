@@ -602,7 +602,7 @@ def test_every_displayed_symbol_follows_one_naming_scheme():
         its qualifiers in that order.
       * `<pair>` ∈ MP / PM / PP / K, named for a single crossing's direction, driver then
         receiver: a Peripheral's detection of the Manager's clock is `X_MP`
-        (`calculator.clock_detection_symbol`), `X_PM` a Peripheral's data crossing at the
+        (`calculator.clock_detection`), `X_PM` a Peripheral's data crossing at the
         Manager or a Sigma_cross,PM sum's addend, `X_PP` A's data crossing at B on a P→P data
         leg, on `Per_t_RF,DATA` only, and `X_K` the data's crossing of the keeper's threshold.
       * `<device>` is P→P's device letter: `A` or `B` on `X_MP` (A drives, B samples), `B` on
@@ -2068,3 +2068,20 @@ def test_a_keeper_timeline_draws_the_corner_its_leg_is_priced_on(ede, monkeypatc
                  and t.corner.bound in calculator.keeper_threshold_names(at)]
         assert drawn and all(any(d is c for c in returned) for d in drawn), \
             (leg, drawn, returned)
+
+
+def test_a_lane_decomposition_off_its_envelope_is_refused(monkeypatch):
+    """Every crossing envelope equals the sum of its lane decomposition to the sum's
+    precision; an envelope off by more raises AssertionError, under `python -O` too."""
+    import dataclasses
+
+    from swi3s_studio.timing import calculator
+    real = calculator._crossing_lanes
+
+    def off(*args, **kwargs):
+        x = real(*args, **kwargs)
+        return dataclasses.replace(x, delta_MP={k: v + 1e-6 for k, v in x.delta_MP.items()})
+    monkeypatch.setattr(calculator, "_crossing_lanes", off)
+    with pytest.raises(AssertionError, match=r"lane decomposition \S+ != envelope \S+; a "
+                                             r"displayed coefficient x t_RF must equal"):
+        calculator.compute(CalcInputs())

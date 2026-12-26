@@ -1,8 +1,14 @@
-# The Qt for Python release a PyInstaller bundle is built with: a release series that
-# data/licenses/Qt-for-Python/NOTICE.txt names. swi3s-studio.spec stops on any other.
-#
-#     python3 -m pip install -c tools/bundle_constraints.txt -r requirements.txt
+# The release of each distribution a PyInstaller bundle is built with: every distribution with a
+# reviewed identity in tools/bundle_review.toml, at the version its fingerprints were read from.
+# The Qt for Python release is of a series data/licenses/Qt-for-Python/NOTICE.txt names.
+# docs/PACKAGING.md, section 3, installs with it.
+colorama==0.4.6
+numpy==2.4.4
+psutil==7.2.2
+pyqtgraph==0.14.0
 PySide6==6.11.1
 PySide6_Essentials==6.11.1
 PySide6_Addons==6.11.1
 shiboken6==6.11.1
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11

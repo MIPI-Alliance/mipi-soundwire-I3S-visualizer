@@ -37,7 +37,7 @@ def test_a_commit_promotes_only_the_devices_its_mask_selects_in_every_view():
             _write(NEXT, [5], mask=0b10, sample=2),
             _commit(0b0001, mask=0b10, sample=3)]
     pane = _pane(cmds)
-    model = apply_commands(RegisterMap.load(), cmds)
+    model = apply_commands(RegisterMap.default(), cmds)
     assert pane[0].curr_value(NEXT) == model[0].curr_value(NEXT) == 0
     assert pane[1].curr_value(NEXT) == model[1].curr_value(NEXT) == 5
     assert pane[0].value(NEXT) == 3                       # staged, not promoted
@@ -53,7 +53,7 @@ def test_the_register_model_takes_unicast_writes_and_multicast_reads():
             _read(0x1010, [0x5A], mask=0b11, sample=3),
             _commit(0b0001, mask=0b01, sample=4)]
     pane = _pane(cmds)
-    model = apply_commands(RegisterMap.load(), cmds)
+    model = apply_commands(RegisterMap.default(), cmds)
     assert pane[0].curr_value(NEXT) == model[0].curr_value(NEXT) == 3
     assert pane[1].curr_value(NEXT) == model[1].curr_value(NEXT) == 0
     assert pane[1].value(NEXT) == model[1].value(NEXT) == 0
@@ -69,7 +69,7 @@ def test_the_register_model_takes_unicast_writes_and_multicast_reads():
 def test_a_multicast_write_alone_gives_a_commit_nothing_to_promote():
     cmds = [_write(NEXT, [7], mask=0b11, sample=1), _commit(0b0001, mask=0b01, sample=2)]
     pane = _pane(cmds)
-    model = apply_commands(RegisterMap.load(), cmds)
+    model = apply_commands(RegisterMap.default(), cmds)
     assert 0 not in pane and model[0].curr_value(NEXT) == 0
     assert [(e.access, e.value, e.applied) for e in register_history(cmds, 0, CURR)] == [
         ("Write (NEXT)", 7, False), ("Commit", None, False)]
@@ -81,8 +81,8 @@ def test_a_write_to_a_curr_alias_sets_next_too_in_every_view():
     cmds = [_write(NEXT, [3], sample=1), _write(CURR, [9], sample=2),
             _commit(0b0001, sample=3)]
     pane = _pane(cmds)
-    model = apply_commands(RegisterMap.load(), cmds)
-    before = apply_commands(RegisterMap.load(), cmds[:2])
+    model = apply_commands(RegisterMap.default(), cmds)
+    before = apply_commands(RegisterMap.default(), cmds[:2])
     assert (pane[0].value(NEXT), pane[0].curr_value(NEXT)) == (9, 9)
     assert (model[0].value(NEXT), model[0].curr_value(NEXT)) == (9, 9)
     assert (before[0].value(NEXT), before[0].curr_value(NEXT)) == (9, 9)
@@ -103,7 +103,7 @@ def test_a_commit_with_no_device_mask_promotes_no_device():
             _write(NEXT, [5], mask=0b10, sample=2),
             _commit(0b0001, mask=0, sample=3)]
     pane = _pane(cmds)
-    model = apply_commands(RegisterMap.load(), cmds)
+    model = apply_commands(RegisterMap.default(), cmds)
     assert (pane[0].curr_value(NEXT), pane[1].curr_value(NEXT)) == (0, 0)
     assert (model[0].curr_value(NEXT), model[1].curr_value(NEXT)) == (0, 0)
     assert _commits_in(register_history(cmds, 0, CURR)) == []

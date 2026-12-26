@@ -319,7 +319,7 @@ def test_a_whole_valued_fraction_reads_as_a_registers_width_and_device():
     _app()
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     view = RegisterView(rmap)
     try:
         view.set_files({0: DeviceRegisterFile(rmap, 0), 1: DeviceRegisterFile(rmap, 1)})
@@ -338,7 +338,7 @@ def test_a_registers_filter_missing_or_malformed_leaves_the_panes_filter(hidden)
     _app()
     from swi3s_studio.model import DeviceRegisterFile, Provenance, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     view = RegisterView(rmap)
     try:
         view.set_files({0: DeviceRegisterFile(rmap, 0)})
@@ -450,12 +450,13 @@ def test_whole_number_reads_a_json_number_with_no_fraction(value, whole):
     assert view_state.whole_number(value) == whole
 
 
-def test_bounded_number_and_valid_width_include_both_ends():
+def test_bounded_number_and_saved_width_include_both_ends():
     assert view_state.bounded_number(0, 0, 3) == 0 and view_state.bounded_number(3, 0, 3) == 3
     assert view_state.bounded_number(-1, 0, 3) is None
     assert view_state.bounded_number(4, 0, 3) is None
-    assert view_state.valid_width(1) and view_state.valid_width(view_state.MAX_PX)
-    assert not view_state.valid_width(0) and not view_state.valid_width(view_state.MAX_PX + 1)
+    assert view_state.saved_width(1) == 1
+    assert view_state.saved_width(view_state.MAX_PX) == view_state.MAX_PX
+    assert view_state.saved_width(0) is None and view_state.saved_width(view_state.MAX_PX + 1) is None
 
 
 @pytest.mark.parametrize("entry, bad", [({"errors_only": "false"}, "errors_only"),
@@ -708,7 +709,7 @@ def test_the_device_and_group_filters_pass_a_command_matching_any_one_selected()
             _cmd(command="SSCR", phase="Commit", is_commit=True, group_mask=0b100,
                  start_sample=50)]
     proxy = CommandFilterProxy()
-    proxy.setSourceModel(CommandTableModel(cmds, RegisterMap.load(), 1_000_000))
+    proxy.setSourceModel(CommandTableModel(cmds, RegisterMap.default(), 1_000_000))
 
     def shown():
         return [proxy.mapToSource(proxy.index(r, 0)).row() for r in range(proxy.rowCount())]
@@ -720,11 +721,11 @@ def test_the_device_and_group_filters_pass_a_command_matching_any_one_selected()
 
 
 def test_a_parenthesised_term_after_a_term_is_an_implicit_and():
-    from swi3s_studio.ui.command_table import eval_filter, parse_filter
+    from swi3s_studio.ui.command_table import compile_filter, parse_filter
     node = parse_filter("write (data)")
     assert node[0] == "and"
-    assert eval_filter(node, "write data") and not eval_filter(node, "write x")
-    assert not eval_filter(node, "read data")
+    assert compile_filter(node)("write data") and not compile_filter(node)("write x")
+    assert not compile_filter(node)("read data")
 
 
 @pytest.mark.parametrize("text,ok", [("12", True), ("0012", True), ("0x1F", True), ("0b101", True),
@@ -958,36 +959,6 @@ def _ribbon(rate=1e6, total=2_000_000, width=1016):
     return tl
 
 
-@pytest.mark.parametrize("x, step", [(1, 1), (2, 2), (3, 5), (5, 5), (6, 10), (10, 10),
-                                     (20, 20), (21, 50), (99, 100), (0.3, 0.5), (0, 0.0),
-                                     (-4, 0.0)])
-def test_the_ruler_step_is_the_next_1_2_or_5_times_a_power_of_10(x, step):
-    from swi3s_studio.ui.timeline import TimelineRibbon
-    assert TimelineRibbon._nice(x) == pytest.approx(step)
-
-
-@pytest.mark.parametrize("rate, total, sample, step_s, text", [
-    (1e6, 2_000_000, 1_500_000, 0.5, "1.5 s"),
-    (1e6, 1_000_000, 500_000, 0.5, "0.5 s"),              # exactly 1 s long reads in s
-    (1e6, 999_999, 250_000, 0.25, "250 ms"),
-    (1e6, 1_000, 500, 1e-4, "0.5 ms"),                    # exactly 1 ms long reads in ms
-    (1e6, 5_000, 2_500, 5e-4, "2.5 ms"),
-    (1e6, 10_000, 5_000, 1e-3, "5 ms"),
-    (1e6, 999, 500, 1e-4, "500 µs"),                      # under 1 ms reads in µs
-    (1e9, 1_000, 500, 1e-7, "0.5 µs"),                    # exactly 1 µs long reads in µs
-    (1e9, 999, 500, 1e-7, "500 ns"),
-    (1e12, 999, 500, 1e-10, "0.5 ns"),
-    (1e6, 2_000_000, 1_000_000, 1e-12, "1.000000 s"),     # at most 6 decimals
-    (0.0, 1234, 1234, 1.0, "1,234")])
-def test_a_ruler_label_takes_the_captures_unit_and_the_steps_decimals(rate, total, sample,
-                                                                       step_s, text):
-    tl = _ribbon(rate=rate, total=total)
-    try:
-        assert tl._fmt_axis(sample, step_s) == text
-    finally:
-        tl.deleteLater()
-
-
 def test_the_view_slice_takes_both_margin_edges_and_nothing_past_them():
     """The view plus a 5 % margin each side, both ends inclusive."""
     import numpy as np
@@ -1101,7 +1072,7 @@ def test_the_authoring_entries_read_a_dot_and_no_separator_in_a_comma_locale():
 # rows without one (no register holds S0 width, the S1 tail, the row rate or the rows to
 # draw) are listed so a new row has to be classified here.
 _AUTHORING_FIELDS = {
-    "device_number": "DeviceNumber", "sample_size": "SampleSize",
+    "device": "DeviceNumber", "sample_size": "SampleSize",
     "sample_grouping": "SampleGrouping", "channel_grouping": "ChannelGrouping",
     "spacing": "Spacing", "interval": "Interval", "offset": "Offset",
     "horizontal_start": "HorizontalStart", "horizontal_count": "HorizontalCount",
@@ -1194,7 +1165,7 @@ def test_a_refused_force_value_says_what_reads_and_names_the_prefix(monkeypatch)
 
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     view = RegisterView(rmap)
     try:
         view.set_files({0: DeviceRegisterFile(rmap, 0)})
@@ -1223,7 +1194,7 @@ def test_force_value_survives_a_rebuild_while_its_prompt_is_open(monkeypatch):
 
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     view = RegisterView(rmap)
     try:
         files = {0: DeviceRegisterFile(rmap, 0)}
@@ -1254,7 +1225,7 @@ def test_force_value_refuses_what_is_not_a_byte_and_asks_again(monkeypatch, type
 
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     view = RegisterView(rmap)
     try:
         view.set_files({0: DeviceRegisterFile(rmap, 0)})
@@ -1279,7 +1250,7 @@ def test_force_value_cancelled_after_a_refusal_emits_nothing(monkeypatch):
 
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     view = RegisterView(rmap)
     try:
         view.set_files({0: DeviceRegisterFile(rmap, 0)})
@@ -1302,7 +1273,7 @@ def test_every_registers_address_cell_tips_its_full_address():
 
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     view = RegisterView(rmap)
     try:
         view.set_files({0: DeviceRegisterFile(rmap, 0)})
@@ -1331,7 +1302,7 @@ def test_the_compare_tooltip_names_the_bus_only_for_a_value_the_bus_carried():
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.model.registers import SLC_BASE, Provenance
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     f = DeviceRegisterFile(rmap, 0)
     written = SLC_BASE + 0x81
     f.apply_write(written, bytes([0x05]))
@@ -1375,7 +1346,7 @@ def test_an_imported_config_value_without_a_compare_overlay_tips_no_expected_con
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.model.registers import SLC_BASE, Provenance
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     f = DeviceRegisterFile(rmap, 0)
     imported = SLC_BASE + 0x81
     f.apply_write(imported, bytes([0x05]), Provenance.CSV)
@@ -1399,7 +1370,7 @@ def test_a_registers_column_the_user_widened_keeps_its_width_through_rebuilds():
     _app()
     from swi3s_studio.model import DeviceRegisterFile, RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     view = RegisterView(rmap)
     try:
         assert view.column_widths() == RegisterView.DEFAULT_WIDTHS

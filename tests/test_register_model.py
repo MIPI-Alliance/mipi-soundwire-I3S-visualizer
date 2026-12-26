@@ -10,7 +10,7 @@ from swi3s_studio.model import DeviceRegisterFile, Provenance, RegisterMap, appl
 
 
 def test_load_and_resolve():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     assert "SLC" in rm.blocks and "DP" in rm.blocks
 
     # SLC NumColumns @ 0x1081 (dual-ranked _NEXT), excess-1 ColumnCount field.
@@ -35,7 +35,7 @@ def test_load_and_resolve():
 
 
 def test_field_summary():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     # Write of 0x03 to NumColumns -> ColumnCount = 3+1 reported as raw field=3.
     s = rm.field_summary(0x1081, 0x03)
     assert "NumColumns=3" in s
@@ -45,7 +45,7 @@ def test_field_summary():
 
 
 def test_enum_decode():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     # PM_Action enum: link state-machine actions decode to names (the "Effect of Explicitly
     # Commiting a Peripheral Management Action" table).
     assert "PM_Action=Enter_Dormant" in rm.field_summary(0x1011, 0x04)
@@ -56,7 +56,7 @@ def test_enum_decode():
 
 
 def test_phy_and_cds_blocks_resolve():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     assert {"CDS", "PHY1", "PHY2", "PHY3"} <= set(rm.blocks)
     # CDS transport: DriveType (0x1186) enum, and the dual-ranked _CURR alias.
     assert "CDS_DriveType=Normal" in rm.field_summary(0x1186, 0x80)
@@ -72,7 +72,7 @@ def test_phy_and_cds_blocks_resolve():
 
 def test_link_events():
     from swi3s_studio.analysis import link_events
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     cmds = [
         {"command": "WriteA32", "crc_valid": True, "has_address": True,
          "address": 0x1011, "data": bytes([0x04]), "device_mask": 0b10,
@@ -88,7 +88,7 @@ def test_link_events():
 
 
 def test_reset_seed_and_provenance():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     dev = DeviceRegisterFile(rm, 0)
     # Reset seed: ScramblerEn defaults to 1 (DP0 PortControl @ 0x200B bit3).
     assert dev.value(0x200B) & 0x08, "ScramblerEn reset bit not seeded"
@@ -107,7 +107,7 @@ def test_decode_reset_table_matches_spec():
     import swi3score
 
     from swi3s_studio.model.registers import DP_BASE
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     for r in rm.blocks.get("DP", []):
         spec = r.reset_byte()
         cpp = swi3score.register_reset(DP_BASE + r.offset)
@@ -122,7 +122,7 @@ def test_decode_reset_table_matches_spec():
 
 def test_apply_decoded_commands():
     res = decode_capture(transitions.demo_capture(8))
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     files = apply_commands(rm, res.commands)
     assert 0 in files, "device 0 should have register writes"
     dev0 = files[0]
@@ -366,10 +366,10 @@ def test_commit_takes_effect_at_ssp_not_command():
     # command's row start = pre-commit state), NOT at the SSP. The RSP is the rising edge
     # opening the command's Column 0 (spec: a command phase begins at a Row Sync Point).
     cmd_cur = s.command_cursor_sample(commit)
-    assert cmd_cur == s._sample_at_bus_row(int(commit["bus_row"]))
+    assert cmd_cur == s.sample_at_bus_row(int(commit["bus_row"]))
     assert s.bus_row_for_sample(cmd_cur) == int(commit["bus_row"])
     # The RSP the cursor lands on is STRICTLY BEFORE the command's Column-0 closing edge
-    # (start_sample). The check above (cmd_cur == _sample_at_bus_row) cannot see a move to
+    # (start_sample). The check above (cmd_cur == sample_at_bus_row) cannot see a move to
     # the closing edge, since both sides move together.
     assert cmd_cur < int(commit["start_sample"]), (
         f"command cursor {cmd_cur} must precede the Column-0 closing edge "
@@ -396,7 +396,7 @@ def test_commit_point_uses_core_effective_row():
     assert eff_row >= 0, "core must record the SSP row the sync-commit fired at"
     assert eff_row >= int(commit["bus_row"]), "the SSP is at/after the commit command"
     eff = s._effective_commit_sample(commit)
-    assert eff == s._sample_at_bus_row(eff_row), "marker must be the core's effective row, not an estimate"
+    assert eff == s.sample_at_bus_row(eff_row), "marker must be the core's effective row, not an estimate"
     assert s.bus_row_for_sample(eff) == eff_row
 
 
@@ -424,7 +424,7 @@ def test_commit_and_command_cursor_land_on_rsp():
 def test_segment_selection_is_rsp_aligned():
     """A width-changing sync-point commit takes effect at its SSP row's Row Sync Point (the
     rising edge opening Column 0), one UI before the segment's closing-edge start_sample.
-    The bus grid forces the column count from _segment_for_sample, so that selection must
+    The bus grid forces the column count from row_clock.segment_of, so that selection must
     treat the RSP as already IN the new segment — else the grid draws the OLD width for one
     UI after the commit (register map updated at the RSP, grid lagging). The single-segment
     demo does not exercise the force path, so the test sets a synthetic two-width geometry."""
@@ -442,22 +442,22 @@ def test_segment_selection_is_rsp_aligned():
     rsp_b = int(ce[99])            # seg B's first-row RSP: opening edge, one UI before start_sample
     assert rsp_b < int(ce[100])
     # At the RSP the cursor is already in seg B (where the width-changing commit takes effect).
-    assert s._segment_for_sample(rsp_b)["column_count"] == 16
+    assert s.column_count_at(rsp_b) == 16
     assert s.segment_index_for_sample(rsp_b) == 1
     assert s.column_count_at(rsp_b) == 16
     # One UI earlier it's still seg A (the old width).
-    assert s._segment_for_sample(int(ce[98]))["column_count"] == 2
+    assert s.row_clock.segment_of(int(ce[98])).columns == 2
     assert s.column_count_at(int(ce[98])) == 2
 
 
 def test_sample_at_bus_row_roundtrips():
-    """_sample_at_bus_row inverts bus_row_for_sample: row -> its Column-0 sample -> row."""
+    """sample_at_bus_row inverts bus_row_for_sample: row -> its Column-0 sample -> row."""
     from swi3s_studio.session import Session
     s = Session.from_demo(16)
     edges = s.capture.clock_edges
     for smp in (int(edges[len(edges) // 4]), int(edges[len(edges) // 2]), int(edges[-2])):
         r = s.bus_row_for_sample(smp)
-        assert s.bus_row_for_sample(s._sample_at_bus_row(r)) == r, r
+        assert s.bus_row_for_sample(s.sample_at_bus_row(r)) == r, r
 
 
 def test_windowed_bit_samples_match_full_decode():
@@ -475,7 +475,7 @@ def test_windowed_bit_samples_match_full_decode():
 
     # Oracle: a full-capture collect through the same core.
     src = s.capture.sample_source()
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.collect_bit_samples = True
     d = swi3score.Decoder(src, st)
     d.run()
@@ -547,7 +547,7 @@ def test_a_register_array_expands_to_one_register_per_index():
     Map for Data Port (DPn_*)" table's "0x20-0x2F  EC_TestFailCh<c>" is sixteen whole-byte
     per-channel counters, one per address. The loader expands such a row to one register
     per address."""
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     for ch in (0, 3, 15):
         r = rm.resolve(0x2020 + ch)
         assert r and r.dp_index == 0 and r.register.name == f"EC_TestFailCh{ch}"
@@ -561,7 +561,7 @@ def test_a_bit_array_numbers_its_members_ascending_from_the_lowest_address():
     0x4C-0x4F, ascending: the lowest-numbered member is at the LOWEST address and at bit 0
     (the "Peripheral Register Map for System and Link Control (SLC_*)" table's own column
     layout)."""
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     assert "IntStat_SDCA00=1" in rm.field_summary(0x1040, 0x01)
     assert "IntStat_SDCA07=1" in rm.field_summary(0x1040, 0x80)
     assert "IntStat_SDCA63=1" in rm.field_summary(0x1047, 0x80)
@@ -576,7 +576,7 @@ def test_the_dp_interrupt_cascade_corrects_a_spec_typo():
     """Table 169 prints `IntCascade_DP11` at 0x2A bit 1 — a duplicate of the label at 0x29
     bit 3. Every other bit of both bytes ascends unbroken, so bit 1 of 0x2A is DP17, and
     the generated names say so rather than reproducing the defect."""
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     assert "IntCascade_DP17=1" in rm.field_summary(0x102A, 0x02)
     assert "IntCascade_DP11=1" in rm.field_summary(0x1029, 0x08)   # the correct DP11
     assert "IntCascade_DP31=1" in rm.field_summary(0x102B, 0x80)
@@ -587,7 +587,7 @@ def test_filler_ranges_resolve_without_flooding_the_register_list():
     table shows (the register view lists them once, not forty-eight times) while every
     address inside still resolves — a write into Reserved space is then identifiable as
     Reserved instead of unknown."""
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     for addr in (0x2040, 0x2055, 0x206F):                  # DP 0x40-0x6F, 48 Reserved bytes
         r = rm.resolve(addr)
         assert r and r.register.name == "Reserved"
@@ -632,7 +632,7 @@ def test_a_cds_curr_alias_write_changes_nothing():
     write = {"is_write": True, "device_mask": 0b1, "address": 0x11C6, "data": bytes([0x3C])}
     row = _cur_next(swi3score.registers_from_commands([write]), 0, 0x1186)
     assert row is None or (not (row[1] and row[0] == 0x3C) and row[2] != 0x3C), row
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     assert rm.resolve(0x11C6).register.access == "Dual-CURR-RO"
     assert rm.read_only(0x11C6) and not rm.read_only(0x1186)
     assert not rm.read_only(0x01C1) and not rm.read_only(0xFFFFFF)
@@ -656,7 +656,7 @@ def test_a_phy_curr_alias_write_is_immediate_and_mirrors_next():
     write = {"is_write": True, "device_mask": 0b1, "address": 0x01C1, "data": bytes([0x3C])}
     cur, has_cur, nxt = _cur_next(swi3score.registers_from_commands([write]), 0, 0x0181)
     assert has_cur and cur == 0x3C and nxt == 0x3C
-    dev = DeviceRegisterFile(RegisterMap.load(), 0)
+    dev = DeviceRegisterFile(RegisterMap.default(), 0)
     dev.apply_write(0x01C1, bytes([0x3C]))
     assert dev.curr_value(0x0181) == 0x3C and dev.value(0x0181) == 0x3C
 
@@ -674,7 +674,7 @@ def test_read_only_and_rw1c_tables_match_spec():
     """CRegisterModel::IsReadOnly / Rw1cMask match RegisterMap.read_only / rw1c_mask, read
     from data/registers.json, at every address of the modelled blocks."""
     import swi3score
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     n_ro = n_rw1c = 0
     for a in _block_addresses():
         assert swi3score.register_read_only(a) == rm.read_only(a), f"read-only 0x{a:04X}"
@@ -729,7 +729,7 @@ def test_read_only_and_rw1c_writes_agree_across_engines():
 
 def test_a_read_of_a_curr_alias_updates_curr_only_and_a_next_read_leaves_curr_alone():
     """SLC NumColumns: _NEXT 0x1081, _CURR 0x10C1."""
-    dev = DeviceRegisterFile(RegisterMap.load(), 0)
+    dev = DeviceRegisterFile(RegisterMap.default(), 0)
     dev.apply_read(0x10C1, bytes([0x40]))
     assert dev.curr_value(0x1081) == 0x40
     assert dev.curr_provenance(0x1081) == Provenance.READ
@@ -741,7 +741,7 @@ def test_a_read_of_a_curr_alias_updates_curr_only_and_a_next_read_leaves_curr_al
 def test_a_data_port_with_no_commit_group_write_is_in_commit_group_zero():
     """DP1 BitWidth_HorizontalStart: _NEXT 0x2180, _CURR 0x21C0. CommitGroupMemb resets to
     CG0; a write of CG1 moves the port out of it."""
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     dev = DeviceRegisterFile(rm, 0)
     dev.apply_write(0x2180, bytes([7]))
     dev.commit(0b0010)
@@ -774,7 +774,7 @@ def _oracle_read(address, data, sample, crc_ok, mask=1):
 
 
 def test_the_replay_promotes_next_to_curr_only_on_a_confirmed_commit():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     nxt = 0x1081                                           # NumColumns_NEXT, reset 0
     reset = DeviceRegisterFile(rm, 0).curr_value(nxt)
     staged = [_oracle_write(nxt, b"\x05", 10)]
@@ -785,7 +785,7 @@ def test_the_replay_promotes_next_to_curr_only_on_a_confirmed_commit():
 
 
 def test_the_replay_ignores_a_read_whose_data_failed_its_crc():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     addr = 0x1081
     bad = apply_commands(rm, [_oracle_read(addr, b"\x07", 10, crc_ok=False)])
     assert not bad
@@ -794,7 +794,7 @@ def test_the_replay_ignores_a_read_whose_data_failed_its_crc():
 
 
 def test_the_replay_as_of_a_sample_includes_a_command_starting_exactly_there():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     addr = 0x1081
     cmds = [_oracle_write(addr, b"\x01", 100), _oracle_write(addr, b"\x02", 200),
             _oracle_write(addr, b"\x03", 201)]

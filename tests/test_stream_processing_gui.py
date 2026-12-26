@@ -283,7 +283,8 @@ def test_a_re_decode_keeps_the_streams_setting(win):
     proc = StreamProcessing(highpass_hz=200.0, gain_db=-3.0)
     win.set_stream_processing(dev, dp, proc)
     old = win._audio_store
-    win.load_session(win._session)                     # what an SSP step or an override does
+    win._session._redecode()                           # what an SSP step or an override does
+    win.load_session(win._session)
     assert win._audio_store is not old and win._audio_store.processing(dev, dp) == proc
     assert _marked(win, dev, dp, "HPF 200 Hz, -3.0 dB")
 
@@ -341,14 +342,15 @@ def test_a_setting_that_only_allows_clipping_is_saved_and_reopens_the_dialog_wit
     pump_loads(again)
     assert again.links[0].view.stream_processing == {(dev, dp): only}
     assert _dialog_for(again._audio_store, dev, dp)._clip.isChecked()
-    assert processing_from_json([[1, 2, {"allow_clipping": True}]]) == {(1, 2): only}
+    assert processing_from_json([[1, 2, {"allow_clipping": True}]]) == ({(1, 2): only}, 0)
 
 
-def test_a_damaged_setting_in_a_workspace_is_skipped():
+def test_a_damaged_setting_in_a_workspace_is_skipped_and_counted():
+    """Rows whose keys LinkSpec.from_dict has read: a setting that does not read is counted,
+    one that reads as no processing is left out uncounted."""
     from swi3s_studio.ui.workspace_controller import processing_from_json as _processing_from_json
-    rows = [[1, 2, {"gain_db": 3}], ["x", 2, {}], [1, 3, {"highpass_hz": -1}], [4, 0],
-            [5, 1, {"gain_db": 0}]]
-    assert _processing_from_json(rows) == {(1, 2): StreamProcessing(gain_db=3.0)}
+    rows = [[1, 2, {"gain_db": 3}], [1, 3, {"highpass_hz": -1}], [5, 1, {"gain_db": 0}]]
+    assert _processing_from_json(rows) == ({(1, 2): StreamProcessing(gain_db=3.0)}, 1)
 
 
 def _audio_menu_entries(win):

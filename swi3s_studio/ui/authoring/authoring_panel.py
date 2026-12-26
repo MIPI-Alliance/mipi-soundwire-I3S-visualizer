@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -38,13 +37,12 @@ from PySide6.QtWidgets import (
 )
 
 from ...analysis.issues import Issue
-from ...model.bus_config import NUM_DATA_PORTS, BusConfig
+from ...model.bus_config import NUM_DATA_PORTS, BusConfig, Device, Manager, device_label
 from ...swviz.config.constants import InterfaceRanges
-from .. import timers
+from .. import plain, timers
 from ..grid_view import _DP_PALETTE
 from ..theme import VizTheme, authoring_stylesheet
 from .dialogs import (
-    MANAGER,
     CdsSettingsDialog,
     ChannelSelectorDialog,
     DataPortIdentityDialog,
@@ -121,7 +119,7 @@ class _ClickLineEdit(QLineEdit):
 # (the channel count → low-N-bits of EnableCh). A row that sets a register field allows
 # only what that field holds (data/registers.json).
 _NUMERIC_ROWS = [
-    ("Device (0-11,Manager)", "device_number", 0, 11),
+    ("Device (0-11,Manager)", "device", 0, 11),
     ("Num Channels (0-16)", "num_channels", 0, 16),
     ("Sample Size (0-31)", "sample_size", 0, 31),
     ("Sample Grouping (0-7)", "sample_grouping", 0, 7),
@@ -152,7 +150,7 @@ _CHECK_ROWS = [
 ]
 
 # Data-port cells that open a picker dialog instead of being typed in.
-_CLICK_NUMERIC = {"device_number", "num_channels"}
+_CLICK_NUMERIC = {"device", "num_channels"}
 
 # Interface ("Other Parameters") rows: (label, attr, kind, min, max, phy3_only). A row
 # that sets a register field allows only what that field holds (data/registers.json).
@@ -307,7 +305,7 @@ class AuthoringPanel(QWidget):
         entry_host.setLayout(entry_grid)
 
         def add_label(text: str, row: int) -> None:
-            lab = QLabel(text)
+            lab = plain.label(text)
             lab.setAlignment(Qt.AlignCenter)
             lab.setFixedHeight(_ROW_H)
             label_grid.addWidget(lab, row, 0)
@@ -338,7 +336,7 @@ class AuthoringPanel(QWidget):
                 if attr in _CLICK_NUMERIC:
                     e = _ClickLineEdit()
                     e.setFixedWidth(_ENTRY_W)
-                    kind = "device" if attr == "device_number" else "channels"
+                    kind = "device" if attr == "device" else "channels"
                     e.clicked.connect(lambda k=kind, col=c: self._open_dp_dialog(k, col))
                 else:
                     e = QLineEdit()
@@ -445,7 +443,7 @@ class AuthoringPanel(QWidget):
         form = QGridLayout()
         form.setVerticalSpacing(3)
         for i, (label, attr, kind, lo, hi, _phy3) in enumerate(_IFACE_ROWS):
-            lab = QLabel(label)
+            lab = plain.label(label)
             lab.setAlignment(Qt.AlignCenter)
             form.addWidget(lab, i, 0)
             if kind == "bool":
@@ -488,13 +486,13 @@ class AuthoringPanel(QWidget):
             self._iface[attr] = (lab, w)
         # Derived readouts share the form's value column so the numbers line up
         # directly under the text boxes / checkboxes.
-        self._bw_value = QLabel("0")
-        self._ssp_value = QLabel("1")
+        self._bw_value = plain.label("0")
+        self._ssp_value = plain.label("1")
         base = len(_IFACE_ROWS)
         for off, (text, val) in enumerate(
                 (("Raw Bus Bandwidth [Mbps]", self._bw_value),
                  ("System SSP Interval [Rows]", self._ssp_value))):
-            lab = QLabel(text)
+            lab = plain.label(text)
             lab.setAlignment(Qt.AlignCenter)
             form.addWidget(lab, base + off, 0)
             val.setAlignment(Qt.AlignCenter)
@@ -613,7 +611,7 @@ class AuthoringPanel(QWidget):
         col.addWidget(self._notifications)
         # Last loaded / saved file, shown like the Visualizer's file status, under
         # Notifications.
-        self._file_status = QLabel("")
+        self._file_status = plain.label("")
         self._file_status.setAlignment(Qt.AlignCenter)
         self._file_status.setWordWrap(True)
         # Selectable so the user can copy the Loaded:/Saved: file path.
@@ -664,14 +662,16 @@ class AuthoringPanel(QWidget):
         for c in range(NUM_DATA_PORTS):
             dp = self._cfg.dataports[c]
             self._show_chip(c, self._chip_text(dp, c))
-            self._dp_name[c].setToolTip(
+            self._dp_name[c].setToolTip(plain.literal(
                 f"Data port {dp.number(c)}" + (f" — {dp.name}" if dp.name else "")
-                + "\nClick to edit number / name")
+                + "\nClick to edit number / name"))
             for _, attr, _, _ in _NUMERIC_ROWS:
                 if attr == "num_channels":
                     text = str(dp.num_channels())
-                elif attr == "device_number":
-                    text = "M" if dp.device_number == MANAGER else str(dp.device_number)
+                elif attr == "device":
+                    ref = dp.device
+                    text = ("M" if isinstance(ref, Manager)
+                            else str(ref.number) if isinstance(ref, Device) else ref.text)
                 else:
                     text = str(int(getattr(dp, attr)))
                 self._dp_num[attr][c].setText(text)
@@ -786,16 +786,16 @@ class AuthoringPanel(QWidget):
                 # message reports the kept (reverted) number, not the rejected one.
                 if c in self._cfg.duplicate_dp_numbers():
                     dp.dp_number = prev
-                    dev = "Manager" if dp.device_number == MANAGER else f"Device {dp.device_number}"
-                    QMessageBox.warning(
+                    dev = device_label(dp.device)
+                    plain.warning(
                         self, "Duplicate data-port number",
                         f"{dev} already uses data-port number {dlg.dp_number}. "
                         f"Numbers must be unique within a device — keeping {dp.number(c)}.")
                 dp.name = dlg.name
         elif kind == "device":
-            dlg = DeviceSelectorDialog(self, dp.device_number, c)
+            dlg = DeviceSelectorDialog(self, dp.device, c)
             if dlg.exec():
-                dp.device_number = dlg.device
+                dp.device = dlg.device
         elif kind == "channels":
             dlg = ChannelSelectorDialog(self, dp.enable_ch, c)
             if dlg.exec():

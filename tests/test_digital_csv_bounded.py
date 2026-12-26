@@ -24,6 +24,7 @@ import tempfile
 
 import numpy as np
 import pytest
+from conftest import without_divisor
 
 from swi3s_studio import import_notes
 from swi3s_studio.ingest import digital_csv, timebase
@@ -86,7 +87,7 @@ def test_a_bad_time_cell_is_dropped_whichever_batch_it_lands_in(monkeypatch):
                     "(first at line 203: 'not-a-time')"]
         with import_notes.collect() as notes:
             whole = _load(path)
-        assert [str(n) for n in notes] == bad_note
+        assert [str(n) for n in without_divisor(notes)] == bad_note
         assert np.array_equal(whole.clock_edges, want.clock_edges)
         assert np.array_equal(whole.data_edges, want.data_edges)
         assert whole.initial_clock == want.initial_clock
@@ -94,7 +95,7 @@ def test_a_bad_time_cell_is_dropped_whichever_batch_it_lands_in(monkeypatch):
             monkeypatch.setattr(digital_csv, "_ROW_CHUNK", chunk)
             with import_notes.collect() as notes:
                 got = _load(path)
-            assert [str(n) for n in notes] == bad_note, f"chunk={chunk}"
+            assert [str(n) for n in without_divisor(notes)] == bad_note, f"chunk={chunk}"
             assert np.array_equal(got.clock_edges, want.clock_edges), f"chunk={chunk}"
             assert np.array_equal(got.data_edges, want.data_edges), f"chunk={chunk}"
 
@@ -219,10 +220,36 @@ def test_the_largest_sample_rate_is_accepted_and_just_above_it_is_not(tmp_path):
 
 
 def test_timestamps_that_give_a_rate_beyond_the_maximum_are_refused_by_name(tmp_path):
+    """Times 1e-17 s apart, each within 0.5e-17 s: no rate up to the limit separates them,
+    so the read is refused naming the limit and Open Capture; 1e-15 s apart they are read."""
     p = tmp_path / "tiny.csv"
     p.write_text("Time,A,B\n" + "".join(f"{i * 1e-17:.17f},{i % 2},{(i // 2) % 2}\n"
                                         for i in range(8)))
-    with pytest.raises(ValueError, match=r"tiny\.csv: the timestamps give a sample rate"):
+    with pytest.raises(ValueError, match=r"tiny\.csv: the timestamps give a sample rate of at "
+                                         r"least 5e\+16 Hz, above the 1,000,000,000,000,000 Hz "
+                                         r"limit .*Open Capture"):
+        digital_csv.load_capture(str(p), 1, 2)
+    p.write_text("Time,A,B\n" + "".join(f"{i * 1e-15:.17f},{i % 2},{(i // 2) % 2}\n"
+                                        for i in range(40)))      # enough times to decide
+    assert digital_csv.load_capture(str(p), 1, 2).sample_rate_hz == timebase.MAX_RATE_HZ
+
+
+@pytest.mark.parametrize("rows, gap, at", [
+    (["0,0,0", "0.000001,1,0", "0.0000010000000000005,1,1", "0.000002,0,1"], "5e-19", "1e-06"),
+    (["0,0,0", "0.0000000000000005,1,0", "0.000000000000001,1,1", "0.000001,0,1"], "5e-16",
+     "0"),
+])
+def test_two_times_of_two_lines_closer_than_the_limit_are_refused_by_name(tmp_path, rows,
+                                                                          gap, at):
+    """A clock change and a data change (or the first row) on two rows closer than the
+    limit's period, widened by both their intervals, are refused as two times of one line
+    are: the times of every line are merged in time order."""
+    p = tmp_path / "close.csv"
+    p.write_text("Time [s],A,B\n" + "\n".join(rows) + "\n")
+    with pytest.raises(ValueError, match=r"close\.csv: the timestamps give a sample rate of at "
+                                         r"least .* Hz, above the 1,000,000,000,000,000 Hz "
+                                         rf"limit \(two times of two lines {gap} s apart at "
+                                         rf"{at} s\); set the sample rate in the Open Capture"):
         digital_csv.load_capture(str(p), 1, 2)
 
 
@@ -234,7 +261,7 @@ def _merge_note(tmp_path, rows, rate):
     p.write_text("\n".join(rows) + "\n")
     with import_notes.collect() as notes:
         cap = digital_csv.load_capture(str(p), 1, 2, sample_rate_hz=rate)
-    return cap, [str(n) for n in notes if "sample grid" not in str(n)]
+    return cap, [str(n) for n in notes if "grid" not in str(n)]
 
 
 def test_the_same_sample_warning_counts_a_data_line_that_alone_merged(tmp_path):
@@ -313,23 +340,26 @@ def test_a_lone_cr_file_over_budget_is_refused_before_it_is_read(tmp_path):
 
 # ---- the off-grid warning ---------------------------------------------------------------
 
-def test_times_off_the_sample_grid_are_reported_as_the_binary_reader_reports_them(tmp_path):
-    """Each time is rounded to the nearest sample at the rate given; when they sit more than
-    a quarter sample off that grid, the user is told, in `saleae_binary.grid_note`'s words."""
-    from swi3s_studio.ingest import saleae_binary
+def test_times_off_the_grid_of_a_typed_rate_are_counted_and_located(tmp_path):
+    """Each time is read at the nearest sample of the rate given, at the phase that holds the
+    most times (the times do not fix it); the times off that grid are counted as rows (a row
+    changing both channels counts once), the first and the farthest named, and a line most of
+    whose times are off is named with the rate the times give."""
     rows = ["Time [s],Channel 0,Channel 1", "0.000,0,0", "0.015,1,1", "0.030,0,1",
             "0.045,1,0", "0.060,0,0"]
     p = tmp_path / "g.csv"
     p.write_text("\n".join(rows) + "\n")
     with import_notes.collect() as notes:
-        digital_csv.load_capture(str(p), 1, 2, sample_rate_hz=100)
+        cap = digital_csv.load_capture(str(p), 1, 2, sample_rate_hz=100)
     got = [str(n) for n in notes]
-    assert len(got) == 2 and all(s.startswith("g.csv: ") for s in got), got
-    assert "clock column 1: the transition times do not sit on the 100 Hz sample grid" in got[0]
-    assert "data column 2: the transition times do not sit on the 100 Hz sample grid" in got[1]
-    times = np.array([0.015, 0.030, 0.045, 0.060])
-    assert saleae_binary.grid_note(times, 100, 0.0) in got[0]
-    assert saleae_binary.grid_note(np.array([0.015, 0.045]), 100, 0.0) in got[1]
+    # five rows, each counted once: the grid at 0 ms holds three, so two are off it, half a
+    # sample each; they are both of column 2's times
+    assert got[0] == ("g.csv: 2 of the 5 times are off the 100 Hz grid of the rate given (the "
+                      "first at 0.015 s, the farthest 0.500 of a sample from it); each is read "
+                      "at its nearest sample"), got
+    assert len(got) == 2 and got[1].startswith(
+        "g.csv: most times of column 2 are off the 100 Hz grid; the times give "), got
+    assert cap.sample_rate_hz == 100
 
 
 def test_times_on_the_sample_grid_raise_no_grid_warning(tmp_path):
@@ -340,4 +370,23 @@ def test_times_on_the_sample_grid_raise_no_grid_warning(tmp_path):
     for rate in (None, 1000):
         with import_notes.collect() as notes:
             digital_csv.load_capture(str(p), 1, 2, sample_rate_hz=rate)
-        assert not [n for n in notes if "sample grid" in str(n)]
+        assert not [n for n in without_divisor(notes) if "grid" in str(n)]
+
+
+def test_times_moved_to_the_grid_are_counted_as_rows(tmp_path):
+    """Five stray rows that each change both channels, among 1,000 rows: the moved note
+    counts five of the 1,000 times, a row on several lines once."""
+    rows, a, b = ["Time [s],Channel 0,Channel 1"], 0, 0
+    for k in range(1000):
+        t = k * 3 / 48e6
+        if k in (101, 303, 505, 707, 909):
+            t, a, b = t + 0.37 / 48e6, a ^ 1, b ^ 1
+        else:
+            a, b = a ^ 1, b ^ (k % 7 == 0)
+        rows.append(f"{t:.12f},{a},{b}")
+    p = tmp_path / "strays.csv"
+    p.write_text("\n".join(rows) + "\n")
+    with import_notes.collect() as notes:
+        digital_csv.load_capture(str(p), 1, 2)
+    (moved,) = [str(n) for n in notes if "moved" in str(n)]
+    assert "5 of the 1,000 times are off the " in moved, moved

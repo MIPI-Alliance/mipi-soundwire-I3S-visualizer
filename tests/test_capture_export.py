@@ -29,7 +29,7 @@ def _demo_session():
 def test_subcapture_rebases_and_keeps_level():
     cap = Capture(clock_edges=np.array([10, 20, 30, 40], dtype=np.uint64),
                   data_edges=np.array([15, 25], dtype=np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000, source="test")
     sub = cap.subcapture(16, 35)
     np.testing.assert_array_equal(sub.clock_edges, np.array([4, 14], dtype=np.uint64))   # 20,30 - 16
     np.testing.assert_array_equal(sub.data_edges, np.array([9], dtype=np.uint64))         # 25 - 16
@@ -105,7 +105,7 @@ def test_subcapture_folds_edge_at_window_start():
     would otherwise become a zero-gap edge at sample 0 that the .sal v3 codec rejects)."""
     cap = Capture(clock_edges=np.array([15, 25], dtype=np.uint64),
                   data_edges=np.array([40], dtype=np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000, source="test")
     sub = cap.subcapture(15, 35)
     np.testing.assert_array_equal(sub.clock_edges, np.array([10], dtype=np.uint64))  # 25-15; 15 folded
     assert 0 not in sub.clock_edges.tolist()
@@ -118,7 +118,7 @@ def test_export_sal_tolerates_leading_zero_edge():
     from swi3s_studio.ingest import sal_export, saleae_sal
     cap = Capture(clock_edges=np.array([0, 100, 200], dtype=np.uint64),
                   data_edges=np.array([50, 150], dtype=np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000, source="test")
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "z.sal")
         sal_export.export_sal(cap, p)                                 # must not raise
@@ -159,3 +159,35 @@ def test_partial_dlv_grid_shows_frame():
     syncs = {c["slot"]: c["col"] for c in cells if c["row"] == r0 and c.get("slot") in (7, 8)}
     assert syncs.get(8) == 0                                          # slot 8 = Sync1 at Column 0
     assert syncs.get(7) == s.column_count - 1                         # slot 7 = Sync0 at last column
+
+
+@pytest.mark.parametrize("fmt", ["sal", "bin", "csv"])
+def test_export_capture_into_a_folder_that_does_not_exist_creates_it(tmp_path, fmt):
+    """Every Export Capture format creates the folders of its path that do not exist and
+    writes its files there."""
+    s = _demo_session()
+    path = tmp_path / "new" / "deeper" / f"cap.{fmt}"
+    written = getattr(s, f"export_{fmt}")(str(path))
+    files = written if fmt == "bin" else [str(path)]
+    assert files and all(os.path.getsize(f) > 0 for f in files)
+    assert all(os.path.dirname(f) == str(path.parent) for f in files)
+
+
+@pytest.mark.parametrize("export", ["bin", "csv"])
+def test_export_refuses_a_capture_with_no_sample_rate(tmp_path, export):
+    cap = Capture(np.array([1, 2], np.uint64), np.array([1], np.uint64), False, False, 0,
+                  source="x")
+    with pytest.raises(ValueError, match=f"export_{export}: capture.sample_rate_hz must be > 0 "
+                                         r"\(got 0\)"):
+        getattr(raw_export, f"export_{export}")(cap, str(tmp_path / f"x.{export}"))
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("export", ["bin", "csv"])
+def test_export_refuses_no_signal_selected(tmp_path, export):
+    cap = Capture(np.array([1, 2], np.uint64), np.array([1], np.uint64), False, False, 1000,
+                  source="x")
+    with pytest.raises(ValueError, match=f"export_{export}: no signals selected"):
+        getattr(raw_export, f"export_{export}")(cap, str(tmp_path / f"x.{export}"),
+                                                include_clock=False, include_data=False)
+    assert list(tmp_path.iterdir()) == []

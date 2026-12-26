@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import diagram_style, line_style
+from . import diagram_style, line_style, plain
 from .diagram_style_page import DiagramStylePage
 from .theme import _PALETTES, analyzer_stylesheet, contrast
 
@@ -149,7 +149,7 @@ class PreferencesDialog(QDialog):
                 btn.setFixedSize(_SWATCH * (3 if kind == "timing" else 1), _SWATCH)
                 btn.clicked.connect(lambda _c=False, m=mode, k=kind, j=i: self._pick(m, k, j))
                 warn = QLabel()
-                cl.addWidget(QLabel(text))
+                cl.addWidget(plain.label(text))
                 cl.addWidget(btn)
                 cl.addWidget(warn)
                 grid.addWidget(cell, i // per_row, i % per_row)
@@ -157,7 +157,7 @@ class PreferencesDialog(QDialog):
                 self._warnings[(mode, kind, i)] = warn
                 self._paint(mode, kind, i)
             lay.addWidget(box)
-        note = QLabel(f"Swatches sit on this theme's plot background ({bg}); "
+        note = plain.label(f"Swatches sit on this theme's plot background ({bg}); "
                       f"⚠ marks a colour below {MIN_CONTRAST:g}:1 on it.")
         note.setWordWrap(True)
         lay.addWidget(note)

@@ -43,7 +43,7 @@ def _decode(cap):
     src = swi3score.TransitionSampleSource(cap.clock_edges, cap.data_edges,
                                            bool(cap.initial_clock), bool(cap.initial_data),
                                            cap.sample_rate_hz)
-    settings = swi3score.DecoderSettings()
+    settings = swi3score.DecoderSettings(starts_at_cold_start=True)
     settings.collect_bit_samples = True
     d = swi3score.Decoder(src, settings)
     d.run()
@@ -153,7 +153,7 @@ def test_the_bit_dump_keeps_its_limit_across_reconfigures(monkeypatch, tmp_path)
     path = tmp_path / "dump.txt"
     monkeypatch.setenv("SWI3S_DUMP_PATH", str(path))
     monkeypatch.setenv("SWI3S_DUMP_MAX", "1000")
-    settings = swi3score.DecoderSettings()
+    settings = swi3score.DecoderSettings(starts_at_cold_start=True)
     settings.collect_bit_samples = True
     d = swi3score.Decoder(swi3score.MemorySampleSource(swi3score.make_demo_levels(32), _RATE, _SPU),
                           settings)

@@ -7,6 +7,7 @@ Commands sort, no Visualizer or Timing settings, and no paths.
 import json
 import os
 import re
+import tomllib
 
 import pytest
 from PySide6.QtWidgets import QApplication
@@ -155,14 +156,12 @@ def test_a_shipped_workspace_holds_only_the_demo_and_its_view(key):
 
 
 def test_the_shipped_workspaces_are_packaged():
-    """pip data-files and the PyInstaller spec both carry every file demo_dir reads."""
+    """pip data-files carry every file demo_dir reads (the bundle carries what they name:
+    test_bundle_notices.py::test_the_wheel_and_the_bundle_carry_the_same_data)."""
     with open(os.path.join(_ROOT, "pyproject.toml"), encoding="utf-8") as f:
         pyproject = f.read()
-    with open(os.path.join(_ROOT, "swi3s-studio.spec"), encoding="utf-8") as f:
-        spec = f.read()
     assert os.path.normpath(demo_dir()) == os.path.join(_ROOT, "data", "demos")
     assert sorted(os.listdir(demo_dir())) == sorted(DEMO_WORKSPACES.values())
-    for name in DEMO_WORKSPACES.values():
-        assert f'"data/demos/{name}"' in pyproject, name
-    assert '"share/swi3s-studio/demos"' in pyproject
-    assert 'os.path.join(HERE, "data", "demos")' in spec
+    named = tomllib.loads(pyproject)["tool"]["setuptools"]["data-files"]
+    assert sorted(named["share/swi3s-studio/data/demos"]) == sorted(
+        f"data/demos/{name}" for name in DEMO_WORKSPACES.values())

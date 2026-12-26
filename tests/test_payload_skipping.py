@@ -28,7 +28,7 @@ _INTERVAL_HZ = 96_000.0
 def _decode(samples=200, numerator=13, denominator=160, misaligned_sspa=False):
     levels = swi3score.make_skipping_levels(samples, numerator, denominator, misaligned_sspa)
     src = swi3score.MemorySampleSource(levels, _RATE_HZ, _SAMPLES_PER_UI)
-    dec = swi3score.Decoder(src, swi3score.DecoderSettings())
+    dec = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
     dec.run()
     return dec
 
@@ -143,7 +143,7 @@ def test_a_commit_that_rebuilds_the_ports_part_way_through_the_skip_pattern_is_r
     levels = swi3score.make_demo_levels(300)
     flagged = {}
     for denominator in (160, 150):
-        settings = swi3score.DecoderSettings()
+        settings = swi3score.DecoderSettings(starts_at_cold_start=True)
         settings.register_overrides = [(1, 0, 0x1013, denominator)]   # SLC_SkippingDenominator
         dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, _RATE_HZ, _SAMPLES_PER_UI),
                                 settings)
@@ -162,7 +162,7 @@ def test_an_immediate_skipping_denominator_write_reaches_a_running_port():
     samples and 64 at 1/8 carry 56."""
     levels = swi3score.make_immediate_skipping_denominator_levels(64, 1, 4, 8)
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, _RATE_HZ, _SAMPLES_PER_UI),
-                            swi3score.DecoderSettings())
+                            swi3score.DecoderSettings(starts_at_cold_start=True))
     dec.run()
     values = _ramp(dec)
     assert _prefix_len(values) == len(values) == 48 + 56

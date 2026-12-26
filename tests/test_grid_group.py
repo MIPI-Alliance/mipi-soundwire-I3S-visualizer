@@ -108,7 +108,7 @@ def test_a_bottom_pick_leaves_the_grid_alone(two, monkeypatch):
 def test_a_layout_saved_before_the_split_puts_the_grid_on_the_bottom_s_link(two):
     win, first, second = two
     win.set_group_link("grid", 1)
-    win._apply_link_view_prefs({"pane_links": {"commands": 1, "right": 1, "bottom": 0}}, 1)
+    _apply_pane_links(win, {"pane_links": {"commands": 1, "right": 1, "bottom": 0}}, 1)
     assert win._pane_link["grid"] == 0 == win._pane_link["bottom"]
 
 
@@ -125,3 +125,13 @@ def test_renaming_a_port_redraws_the_grid_s_link_not_the_active_one(two, monkeyp
     assert asked and set(asked) <= {first}
     names = {k: v.get("name") for k, v in win._grid_view._dp_display.items() if v.get("name")}
     assert names == {(0, 0): "First's port"}
+
+
+def _apply_pane_links(win, view: dict, active: int) -> None:
+    """What applying a workspace's `view` sets of the pane Links and scopes, every Link
+    loaded as itself."""
+    from swi3s_studio.ui.workspace_controller import _Reading
+    r = _Reading("")
+    where = {i: i for i in range(len(win._links))}
+    win._workspace_ctl._read_pane_links(r, view, where, active, len(win._links))
+    win._workspace_ctl._commit_pane_links(r.entries.get, active)

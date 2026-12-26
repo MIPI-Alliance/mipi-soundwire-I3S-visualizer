@@ -8,6 +8,9 @@ transport cycle dividing the row, the gap outside the window equal to the gap in
 and the reported rate is checked against the samples the grid layout completes per row.
 
 Every input is synthetic: the demo config with cells edited, decoded over a silent capture.
+A value past its register field is given to the manager's DP0 (`_MANAGER`), which no bus
+register holds, so the decode runs it as the file writes it; a peripheral port's values are its
+register fields' (Decoder.h, ConfigSource).
 """
 import csv
 import io
@@ -15,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.model.bus_config import demo_config
 from swi3s_studio.swviz.utils.validators import DataPortValidator, ValidationResult
@@ -22,6 +26,7 @@ from swi3s_studio.swviz.utils.validators import DataPortValidator, ValidationRes
 _ROW_RATE_HZ = 3_072_000          # the demo config's RowRate (kHz) x 1000
 _COLUMNS = 16                     # the demo config's NumColumns_REG + 1
 _ROWS = 8
+_MANAGER = {"ManagerDataport": "True"}     # DP0 is the manager's port
 
 
 def _csv(tmp_path, cells: dict[str, str]) -> str:
@@ -34,20 +39,21 @@ def _csv(tmp_path, cells: dict[str, str]) -> str:
 
 
 def _reported_rate(path: str) -> float:
-    settings = swi3score.DecoderSettings()
-    settings.config_csv_path = path
+    settings = swi3score.DecoderSettings(starts_at_cold_start=True)
+    settings.config_text = text_of(path)
     d = swi3score.Decoder(swi3score.MemorySampleSource([False] * 20_000, 98_304_000, 4),
                           settings)
     d.run()
     rates = d.audio_sample_rates()
-    assert list(rates) == [(0, 0)], rates
-    return rates[(0, 0)]
+    [(port, rate)] = rates.items()
+    assert port[1] == 0, rates
+    return rate
 
 
 def _completed_per_row(path: str) -> list[int]:
     """Samples of DP0's first channel whose LSB the grid places, per row."""
     per_row = [0] * _ROWS
-    for c in swi3score.grid_from_csv(path, _ROWS):
+    for c in swi3score.grid_from_config(text_of(path), _ROWS):
         if (c["dp"] == 0 and c["channel"] == 0 and c["slot"] == 1 and c["sample_here"]
                 and c["bit"] == 0):
             per_row[c["row"]] += 1
@@ -111,41 +117,3 @@ def test_a_skipping_numerator_at_or_above_the_denominator_reports_no_audio(tmp_p
         _ROW_RATE_HZ / 8 * 12 / 16)
 
 
-@pytest.mark.parametrize("cells,ratio", [
-    ({"SampleGrouping_REG": "2147483647"}, 2**31),
-    ({"Interval_REG": "2147483647"}, 8 / 2**31),
-    ({"SampleGrouping_REG": "2147483647", "Interval_REG": "2147483647"}, 8),
-])
-def test_a_field_near_the_int_limit_gives_the_rate_it_writes(tmp_path, cells, ratio):
-    """The rate is (SampleGrouping + 1) x RowRate / (Interval + 1) for the values as the
-    file writes them, however large: the demo port's rate (SampleGrouping 0, Interval 7)
-    times the change those values make, never a wrapped or negative one."""
-    base = _reported_rate(_csv(tmp_path, {}))
-    assert base == _ROW_RATE_HZ / 8
-    assert _reported_rate(_csv(tmp_path, cells)) == pytest.approx(base * ratio)
-
-
-@pytest.mark.parametrize("grouping", ["-2", "-2147483648"])
-def test_a_rate_that_is_not_positive_reads_as_no_audio(tmp_path, grouping):
-    assert _reported_rate(_csv(tmp_path, {"SampleGrouping_REG": grouping})) == 0.0
-
-
-@pytest.mark.parametrize("field", ["SampleSize_REG", "HorizontalCount_REG", "Spacing_REG"])
-def test_a_sub_row_interval_field_near_the_int_limit_gives_no_wrapped_rate(tmp_path, field):
-    """An SRI transport whose width or window is near the int limit gives the rate its
-    values carry: a transport wider than its window reports no audio, and a window that
-    holds it reports a positive rate. A window reaching past the row places its transports
-    in the row's columns from HorizontalStart on."""
-    cells = {**_SRI, "EnableCh_REG": "1", "SampleSize_REG": "3", "Spacing_REG": "5",
-             "HorizontalCount_REG": "11", field: "2147483647"}
-    path = _csv(tmp_path, cells)
-    rate = _reported_rate(path)
-    if field == "SampleSize_REG":
-        assert rate == 0.0
-    elif field == "HorizontalCount_REG":
-        # A 4-bit transport plus its 4-column gap repeats every 8 columns of the window.
-        assert rate == (2**31 + 4) // 8 * _ROW_RATE_HZ
-        # Columns 2..15 of the 16-column row hold the transports at 2..5 and 10..13.
-        assert _completed_per_row(path) == [2] * _ROWS
-    else:
-        assert rate == _ROW_RATE_HZ

@@ -30,15 +30,18 @@ holding every setting; `from_json` reports anything it skips or clamps through
 from __future__ import annotations
 
 import json
-import math
 from typing import Any, Dict, Optional
 
-from .. import import_notes
+from PySide6.QtCore import QSettings
+
+from .. import import_notes, untrusted
+from ..untrusted import shown
 from .theme import _PALETTES, VizTheme
 
 STYLE_KEY = "timing_diagrams/style"   # QSettings: JSON {"colors": {mode: {key: hex}}, "values": {}}
 FILE_FORMAT = "SWI3S Studio timing diagram settings"
 FILE_VERSION = 1
+MAX_CHARS = 1 << 20         # the longest settings text read, stored or imported
 
 # (key, label, the theme token it defaults to).
 COLORS: tuple[tuple[str, str, str], ...] = (
@@ -166,25 +169,24 @@ def _valid_hex(v) -> bool:
 
 
 def _value(key: str, v, report) -> Any:
-    """`v` as `key`'s setting, clamped to its range; None where it cannot be one. `report`
-    is told of each value skipped or clamped."""
+    """`v` as `key`'s setting, a number held to its range (`untrusted.real`); None where it
+    cannot be one. `report` is told of each value skipped or clamped. Never raises."""
     dflt, kind, lo, hi = VALUES[key]
     if kind == "dash":
-        ok = v in DASHES
+        ok = isinstance(v, str) and v in DASHES
     elif kind == "font_weight":
-        ok = v in FONT_WEIGHTS
+        ok = isinstance(v, str) and v in FONT_WEIGHTS
     elif kind == "family":
         ok = isinstance(v, str) and len(v) <= FAMILY_MAX
     else:
-        ok = (isinstance(v, (int, float)) and not isinstance(v, bool)
-              and math.isfinite(float(v)))
-        if ok:
-            got = min(max(float(v), lo), hi)
-            if got != float(v):
-                report(f"{key} = {v:g} is outside {lo:g} to {hi:g}; read as {got:g}")
-            return got
+        got, note = untrusted.real(v, lo, hi)
+        if got is None:
+            report(f"{key} = {shown(v)} is not a number; the default is kept")
+        elif note:
+            report(f"{key} = {shown(v)} is {note}")
+        return got
     if not ok:
-        report(f"{key} = {json.dumps(v)[:40]} is not a {kind.replace('_', ' ')} setting; "
+        report(f"{key} = {shown(v)} is not a {kind.replace('_', ' ')} setting; "
                f"the default is kept")
         return None
     return v
@@ -205,15 +207,15 @@ def _clean(raw, report=None) -> dict:
         stored = {}
     for mode, entries in stored.items():
         if mode not in _PALETTES or not isinstance(entries, dict):
-            say(f"colors: {str(mode)[:40]} is not a theme (dark or light); skipped")
+            say(f"colors: {shown(mode)} is not a theme (dark or light); skipped")
             continue
         for key, v in entries.items():
             if key in RETIRED:
                 continue
             if key not in COLOR_KEYS:
-                say(f"colors.{mode}: {str(key)[:40]} is not a diagram colour; skipped")
+                say(f"colors.{mode}: {shown(key)} is not a diagram colour; skipped")
             elif not _valid_hex(v):
-                say(f"colors.{mode}.{key} = {json.dumps(v)[:40]} is not a #rrggbb colour; "
+                say(f"colors.{mode}.{key} = {shown(v)} is not a #rrggbb colour; "
                     f"the default is kept")
             else:
                 colors.setdefault(mode, {})[key] = v.lower()
@@ -226,7 +228,7 @@ def _clean(raw, report=None) -> dict:
         if key in RETIRED:
             continue
         if key not in VALUES:
-            say(f"values: {str(key)[:40]} is not a diagram setting; skipped")
+            say(f"values: {shown(key)} is not a diagram setting; skipped")
             continue
         got = _value(key, v, say)
         if got is not None:
@@ -246,13 +248,16 @@ def _strip_defaults(clean: dict) -> dict:
 
 
 def _load() -> dict:
+    """The stored settings, each entry read alone (`_clean`); a store that is not readable
+    JSON (`untrusted.loads`) reads as the defaults."""
     global _prefs
     if _prefs is None:
         try:
-            from PySide6.QtCore import QSettings
-            _prefs = _clean(json.loads(str(QSettings().value(STYLE_KEY, "{}"))))
-        except Exception:
-            _prefs = _clean({})
+            raw, _ = untrusted.loads(str(QSettings().value(STYLE_KEY, "{}")),
+                                     source="the stored diagram settings", max_chars=MAX_CHARS)
+        except ValueError:
+            raw = {}
+        _prefs = _clean(raw)
     return _prefs
 
 
@@ -271,11 +276,7 @@ def set_preferences(prefs: dict) -> None:
     stored as unset, so a later change to the default still reaches it."""
     global _prefs
     _prefs = _strip_defaults(_clean(prefs))
-    try:
-        from PySide6.QtCore import QSettings
-        QSettings().setValue(STYLE_KEY, json.dumps(_prefs))
-    except Exception:
-        pass
+    QSettings().setValue(STYLE_KEY, json.dumps(_prefs))
 
 
 def set_preview(prefs: Optional[dict]) -> None:
@@ -345,16 +346,26 @@ def to_json(prefs: dict) -> str:
 
 def from_json(text: str, source: str = "") -> dict:
     """The settings a file written by `to_json` holds, as `set_preferences` takes them.
-    Each entry skipped or clamped is an import warning from `source`. Raises ValueError
-    where the text is not a JSON object."""
-    try:
-        raw = json.loads(text)
-    except ValueError as exc:
-        raise ValueError(f"the file is not valid JSON ({exc})") from None
+    Each entry skipped or clamped is an import warning from `source`, and so is a version
+    that is not a whole number or is newer than `FILE_VERSION`. Raises ValueError naming
+    `source` where the text is not JSON or is nested past `untrusted.MAX_DEPTH`, and where it
+    is not a settings object or names another `format`."""
+    raw, _ = untrusted.loads(text, source=source or "the file", max_chars=MAX_CHARS)
     if not isinstance(raw, dict):
         raise ValueError("the file does not hold a settings object")
+    if "format" in raw and raw["format"] != FILE_FORMAT:
+        raise ValueError(f"the file names the format {shown(raw['format'])}: not a diagram "
+                         f"settings file")
+    version = untrusted.whole(raw.get("version", FILE_VERSION))
+    if version is None:
+        import_notes.warn(source, "the saved format version is not a whole number; the file "
+                                  "is read as the current format")
+    elif version > FILE_VERSION:
+        import_notes.warn(source, f"saved in format {shown(version)}, newer than the "
+                                  f"{FILE_VERSION} this version reads: what that format adds "
+                                  f"is not restored")
     for key in raw:
         if key not in ("format", "version", "colors", "values"):
-            import_notes.warn(source, f"{str(key)[:40]} is not a section of a diagram "
+            import_notes.warn(source, f"{shown(key)} is not a section of a diagram "
                                       f"settings file; skipped")
     return _strip_defaults(_clean(raw, lambda msg: import_notes.warn(source, msg)))

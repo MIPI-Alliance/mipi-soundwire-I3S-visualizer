@@ -24,7 +24,7 @@ N = 32
 def _decode(row_delay):
     levels = swi3score.make_dscr_enable_levels(N, dscr_row_delay=row_delay)
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                          swi3score.DecoderSettings())
+                          swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     return d
 
@@ -66,7 +66,7 @@ def test_a_dscr_with_a_row_delay_of_14_or_15_is_not_flagged(row_delay):
 def test_an_sscr_with_a_row_delay_outside_14_15_is_flagged_and_starts_nothing(row_delay):
     levels = swi3score.make_dscr_enable_levels(N, sscr_row_delay=row_delay)
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                          swi3score.DecoderSettings())
+                          swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     sscr = next(c for c in d.commands() if c["command"] == "SSCR" and c["crc_valid"])
     assert sscr["commit_confirmed"] and sscr["row_delay"] == row_delay
@@ -88,7 +88,7 @@ def test_an_sspa_with_a_row_delay_outside_14_15_is_flagged_and_does_not_re_ancho
     an unexpected SSP and break the ramp; with its Row_Delay rejected neither happens."""
     levels = swi3score.make_skipping_levels(400, misaligned_sspa=True, sspa_row_delay=row_delay)
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                          swi3score.DecoderSettings())
+                          swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     sspas = [c for c in d.commands() if c["command"] == "SSPA" and c["crc_valid"]]
     assert sspas
@@ -104,14 +104,14 @@ def test_an_sspa_with_a_row_delay_outside_14_15_is_flagged_and_does_not_re_ancho
 def test_an_sscr_or_sspa_with_a_row_delay_of_14_or_15_is_not_flagged(row_delay):
     d = swi3score.Decoder(swi3score.MemorySampleSource(
         swi3score.make_dscr_enable_levels(N, sscr_row_delay=row_delay), 98_304_000, 4),
-        swi3score.DecoderSettings())
+        swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     sscr = next(c for c in d.commands() if c["command"] == "SSCR")
     assert not sscr["row_delay_error"] and sscr["effective_row"] >= 0
     assert any(a["dp"] == 0 for a in d.audio())
     d = swi3score.Decoder(swi3score.MemorySampleSource(
         swi3score.make_skipping_levels(400, misaligned_sspa=True, sspa_row_delay=row_delay),
-        98_304_000, 4), swi3score.DecoderSettings())
+        98_304_000, 4), swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     sspas = [c for c in d.commands() if c["command"] == "SSPA"]
     assert sspas and not any(c["row_delay_error"] for c in sspas)

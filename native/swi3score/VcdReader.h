@@ -34,6 +34,7 @@
 // The scanner returns facts; the Python side words every warning and error.
 #pragma once
 
+#include "Guard.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -80,6 +81,9 @@ private:
 
 class VcdScanner {
 public:
+    mutable Guarded guard;   // the binding's state claim (Guard.h)
+    bool captureMode() const { return capture_; }
+
     static constexpr std::size_t kMaxTokenChars = 1 << 16;
     static constexpr int kMaxDeclWords = 16;
 

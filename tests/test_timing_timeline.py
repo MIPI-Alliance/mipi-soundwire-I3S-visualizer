@@ -1277,3 +1277,16 @@ def test_the_wire_past_a_release_holds_the_level_the_driver_left():
             assert r.wire(kept.t_ns) != pytest.approx(r.level(kept.t_ns)), leg
             t = 0.5 * (r.start_ns + r.off_ns)
             assert r.wire(t) == r.level(t), leg
+
+
+def test_clock_edges_not_their_numbers_uis_apart_are_refused(monkeypatch):
+    """A leg whose clock edges at one pin are not their edge numbers' UIs apart raises
+    AssertionError naming the leg and the pin: here every edge number is tripled, which
+    keeps each edge's polarity and moves its UI."""
+    from swi3s_studio.timing import timeline
+    real = timeline._edge_number
+    monkeypatch.setattr(timeline, "_edge_number", lambda r: 3 * real(r))
+    assert "MP_setup" in INEQUALITIES
+    with pytest.raises(AssertionError, match="MP_setup: the clock edges at the Peripheral are "
+                                             "not their numbers' UIs apart"):
+        timeline.leg_timeline(CalcInputs(), "MP_setup")

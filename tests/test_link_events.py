@@ -13,7 +13,7 @@ def _write(address, data):
 
 
 def test_a_multi_byte_write_through_pm_action_is_an_event():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     alone = link_events([_write(0x1011, [0x02])], rm)
     through = link_events([_write(0x1010, [0x00, 0x02])], rm)
     assert len(alone) == 1 and len(through) == 1
@@ -28,6 +28,6 @@ def test_without_a_register_map_an_action_reads_as_its_hex_value():
 
 
 def test_writes_that_stop_short_of_or_start_after_pm_action_are_not_events():
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     assert link_events([_write(0x1010, [0x02]), _write(0x1012, [0x02]),
                         _write(0x100F, [0x01, 0x02])], rm) == []

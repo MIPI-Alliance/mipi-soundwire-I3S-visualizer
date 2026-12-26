@@ -3,13 +3,13 @@ window chrome's stylesheets, Preferences (the waveforms, and the Timing Diagrams
 preview), and the re-theme of every colour-caching view on a switch.
 
 `ThemeController` holds the appearance preference. It is a QObject child of the window, so
-its connection to the OS scheme signal goes with the window.
+its connection to the OS scheme signal ends when the window closes.
 """
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QMetaObject, QObject
 from PySide6.QtWidgets import QApplication
 
 from . import diagram_style, line_style
@@ -47,6 +47,7 @@ class ThemeController(QObject):
         super().__init__(win)
         self._win = win
         self.pref = saved_preference()
+        self._os_scheme_link: QMetaObject.Connection | None = None
 
     def apply_chrome(self) -> None:
         """(Re)apply the window-chrome stylesheets that bake VizTheme colours: the
@@ -144,14 +145,23 @@ class ThemeController(QObject):
 
     def follow_os_scheme(self) -> None:
         """Re-apply the appearance whenever the OS light/dark scheme changes, while the
-        preference is 'system'."""
+        preference is 'system' and until the window closes: a closed window follows no
+        scheme change."""
         app = QApplication.instance()
         if app is None:
             return
         try:
-            app.styleHints().colorSchemeChanged.connect(self._on_os_scheme_changed)
+            self._os_scheme_link = app.styleHints().colorSchemeChanged.connect(
+                self._on_os_scheme_changed)
         except (AttributeError, RuntimeError):       # older Qt without the signal
-            pass
+            return
+        self._win.closed.connect(self._stop_following_os_scheme)
+
+    def _stop_following_os_scheme(self) -> None:
+        """Disconnect from the OS scheme signal; the window has closed."""
+        link, self._os_scheme_link = self._os_scheme_link, None
+        if link is not None:
+            QObject.disconnect(link)
 
     def _on_os_scheme_changed(self, *_a) -> None:
         """OS light/dark switched — re-apply only when following the system."""

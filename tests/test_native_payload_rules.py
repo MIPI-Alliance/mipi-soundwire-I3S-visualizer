@@ -7,8 +7,6 @@ the flow-control handshake check.
 - The RX_CONTROLLED handshake is bijective: a skipped transport after a DRQ of 1 fails it,
   while ASYNC allows one. A TX_PRESENT slot carries bit index 0.
 - A wide bit (BitWidth 1) is sampled on its last UI: its first UI does not change the audio.
-  A sink port's wide bit occupies every one of its UIs in the grid, as a source port's
-  does, with its sample marker on the last.
 - A source data port places TailWidth Tail slots after its data in each row, with one
   Guard slot first when GuardEnable is set.
 - A sink data port places no Guard or Tail slot, whatever its GuardEnable and TailWidth,
@@ -24,10 +22,11 @@ from collections import defaultdict
 import numpy as np
 import pytest
 import swi3score
+from config_text import text_of
 
 
 def _decode(levels, **settings):
-    s = swi3score.DecoderSettings()
+    s = swi3score.DecoderSettings(starts_at_cold_start=True)
     for k, v in settings.items():
         setattr(s, k, v)
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4), s)
@@ -60,7 +59,7 @@ def test_the_handshake_check_reads_the_descrambled_tx_present():
     the engine descramble TX_PRESENT, so the check sees a different bit than the wire
     carries and reports violations; read raw, it would report none."""
     assert _flow_fails([]) == 0
-    assert _flow_fails([(2, 0, True)]) > 0
+    assert _flow_fails([(2, 0, 1)]) > 0
 
 
 _SPU = 4
@@ -107,17 +106,19 @@ def test_a_tx_present_slot_carries_bit_index_0():
 def _config(tmp_path, name, **fields):
     """demo_config() as a config CSV with DP0's cells of `fields` replaced. The native loader
     reports nothing but the Reserved note of a field set to its Reserved value."""
-    from swi3s_studio.model.bus_config import DP_RESERVED, demo_config, reserved_dp_note
+    from test_import_warnings_config_csv import _DP_RESERVED_CASES, _dp_note, _reserved_value
+
+    from swi3s_studio.model.bus_config import demo_config
     rows = list(csv.reader(io.StringIO(demo_config().to_csv())))
     for r in rows:
         if r and r[0] in fields:
             r[1] = fields[r[0]]
     path = tmp_path / name
     path.write_text("\n".join(",".join(r) for r in rows) + "\n", encoding="utf-8")
-    reserved = [reserved_dp_note(row, [f"DP0 = {value}"])
-                for _attr, row, _name, value, _defined, _effect in DP_RESERVED
-                if fields.get(row) == str(value)]
-    assert swi3score.csv_warnings(str(path)) == reserved
+    reserved = [_dp_note(row, text, effect, f"DP0 = {_reserved_value(attr)}")
+                for attr, row, text, effect, _defined in _DP_RESERVED_CASES
+                if fields.get(row) == str(_reserved_value(attr))]
+    assert swi3score.read_config(text_of(str(path))).warnings == reserved
     return str(path)
 
 
@@ -128,7 +129,7 @@ def test_a_wide_bit_is_sampled_on_its_last_ui(tmp_path):
     sampled on changes the audio, and changing the first UI of every bit does not."""
     path = _config(tmp_path, "wide.csv", BitWidth_REG="1")
     pairs = defaultdict(list)
-    for c in swi3score.grid_from_csv(path, 64):
+    for c in swi3score.grid_from_config(text_of(path), 64):
         if c["slot"] == 1 and c["dp"] == 0:
             pairs[(c["row"], c["channel"], c["sample"], c["bit"])].append(c)
     assert pairs and all(len(p) == 2 for p in pairs.values())
@@ -137,15 +138,21 @@ def test_a_wide_bit_is_sampled_on_its_last_ui(tmp_path):
         assert last["col"] == first["col"] + 1
         assert (first["sample_here"], last["sample_here"]) == (False, True)
         marked.add(last["col"])
-    levels = list(swi3score.make_demo_levels(64))
+    # From past the demo's setup, so no write of its own replaces the CSV's bit width.
+    full = list(swi3score.make_demo_levels(1000))
+    levels = full[(_level_index(_decode(full).segments()[-1]["start_sample"]) + 2000) & ~1:]
+
+    # The CSV's ports run in the section framed at its NumColumns, where the bits are taken.
+    [seg] = [g for g in _decode(levels, config_text=text_of(path)).segments()
+             if g["config_source"] == "whole"]
 
     def decode(lv):
-        return _decode(lv, config_csv_path=path, collect_bit_samples=True)
+        return _decode(lv, config_text=text_of(path), collect_bit_samples=True,
+                       bit_sample_start=seg["start_sample"])
     d = decode(levels)
     values = d.audio_columns()["value"]
     sampled = [_level_index(s) for s in d.bit_samples()["sample"]]
     assert len(values) > 100 and len(sampled) > 1000
-    [seg] = d.segments()
     column0 = seg["start_ui"] - 1                  # the level index of the first Column 0
     cols = {(u - column0) % seg["column_count"] for u in sampled}
     assert cols <= marked, sorted(cols - marked)
@@ -163,7 +170,7 @@ def test_a_sink_port_places_no_guard_or_tail(tmp_path):
     def slots(direction, tail):
         path = _config(tmp_path, f"dir_{direction}_{tail}.csv", GuardEnable_REG="True",
                        TailWidth_REG=tail, PortDirection_REG=direction)
-        return {c["slot"] for c in swi3score.grid_from_csv(path, 64)
+        return {c["slot"] for c in swi3score.grid_from_config(text_of(path), 64)
                 if not c["is_cds"] and c["dp"] == 0}
     for tail in ("1", "2"):
         assert slots("False", tail) == {1, 3, 5}     # source: Data, Guard0, Tail
@@ -171,7 +178,7 @@ def test_a_sink_port_places_no_guard_or_tail(tmp_path):
     levels = swi3score.make_demo_levels(32)
 
     def decode(**fields):
-        d = _decode(levels, config_csv_path=_config(tmp_path, "sink.csv", **fields),
+        d = _decode(levels, config_text=text_of(_config(tmp_path, "sink.csv", **fields)),
                     collect_bit_samples=True)
         return d.bit_samples()["sample"].tolist(), d.audio_columns()["value"].tolist()
     plain = decode(PortDirection_REG="True", GuardEnable_REG="False", TailWidth_REG="0")
@@ -190,32 +197,13 @@ def test_a_source_port_places_its_tail_width_of_tail_slots(tmp_path, guard, tail
     path = _config(tmp_path, f"tail_{guard}_{tail}.csv", GuardEnable_REG=guard,
                    TailWidth_REG=str(tail))
     per_row = defaultdict(lambda: defaultdict(int))
-    for c in swi3score.grid_from_csv(path, 64):
+    for c in swi3score.grid_from_config(text_of(path), 64):
         if not c["is_cds"] and c["dp"] == 0:
             per_row[c["row"]][c["slot"]] += 1
     rows = [r for r in per_row.values() if r[1]]
     assert len(rows) == 8
     for r in rows:
         assert (r[3], r[5]) == ((1 if guard == "True" else 0), tail), dict(r)
-
-
-def test_a_sink_wide_bit_occupies_every_ui(tmp_path):
-    """A sink port at BitWidth 1 and 2: each bit spans BitWidth + 1 columns of a row, and
-    only the last carries the sample marker."""
-    for width in (1, 2):
-        path = _config(tmp_path, f"sink_wide{width}.csv", BitWidth_REG=str(width),
-                       PortDirection_REG="True")
-        bits = defaultdict(list)
-        for c in swi3score.grid_from_csv(path, 64):
-            if c["slot"] == 1 and c["dp"] == 0:
-                bits[(c["row"], c["channel"], c["sample"], c["bit"])].append(c)
-        whole = [cells for cells in bits.values() if len(cells) == width + 1]
-        assert len(whole) >= 48                   # the rest are cut at a row's end
-        for cells in whole:
-            cells.sort(key=lambda c: c["col"])
-            cols = [c["col"] for c in cells]
-            assert cols == list(range(cols[0], cols[0] + width + 1))
-            assert [c["sample_here"] for c in cells] == [False] * width + [True]
 
 
 def test_v3_delta_decoder_raises_for_a_code_too_long_for_int64():

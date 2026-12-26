@@ -6,9 +6,10 @@
 
 using namespace swi3s;
 
-void CRegisterModel::Reset()
+void CRegisterModel::Reset(bool resetKnown)
 {
     mDev.clear();
+    mResetKnown = resetKnown;
 }
 
 // The per-device blocks with a dual-ranked window: SLC, CDS and the three PHY Control
@@ -321,6 +322,29 @@ void CRegisterModel::Restore(
     }
 }
 
+bool CRegisterModel::KnownNext(int dev, U32 baseAddr) const
+{
+    if (mResetKnown) return true;
+    auto it = mDev.find(dev);
+    return it != mDev.end() && it->second.next.count(baseAddr) != 0;
+}
+
+std::optional<U8> CRegisterModel::HeldNext(int dev, U32 baseAddr) const
+{
+    auto it = mDev.find(dev);
+    if (it == mDev.end()) return std::nullopt;
+    auto ni = it->second.next.find(baseAddr);
+    if (ni == it->second.next.end()) return std::nullopt;
+    return ni->second;
+}
+
+void CRegisterModel::Infer(int dev, U32 baseAddr, U8 value)
+{
+    DeviceRegs& d = mDev[dev];
+    d.next[baseAddr] = value;
+    d.nextSrc[baseAddr] = SrcInferred;
+}
+
 bool CRegisterModel::has(int dev, U32 baseAddr) const
 {
     auto it = mDev.find(dev);
@@ -360,6 +384,13 @@ bool CRegisterModel::PortRunning(int dev, int dp) const
            get(dev, reg::DpAddr(dp, reg::kDpEnableCh8_15_N)) != 0;
 }
 
+bool CRegisterModel::EnableKnown(int dev, int n) const
+{
+    return Known(dev, reg::DpAddr(n, reg::kDpEnableCh0HCount_N)) &&
+           Known(dev, reg::DpAddr(n, reg::kDpEnableCh1_7_N)) &&
+           Known(dev, reg::DpAddr(n, reg::kDpEnableCh8_15_N));
+}
+
 int CRegisterModel::CurrentInterval(int dev, int dp) const
 {
     U8 oilo = get(dev, reg::DpAddr(dp, reg::kDpOffIntLo_N));
@@ -373,69 +404,111 @@ bool CRegisterModel::ShortProtocolSpacer() const
     return (get(rep, reg::kShortSpacer_Next) & 1) != 0;
 }
 
-SwI3sDpConfig CRegisterModel::decodeDp(int dev, int n) const
+SwI3sDpConfig CRegisterModel::decodeDp(int dev, int n, std::vector<FieldRead>* reads) const
 {
     SwI3sDpConfig c;
     c.deviceNum = dev;
     c.dpNumber = n;
+    const auto read = [&](const char* name, std::initializer_list<U32> offsets, int value) {
+        if (!reads) return value;
+        FieldRead f{name, dev, {}, value};
+        for (U32 o : offsets) f.addrs.push_back(reg::DpAddr(n, o));
+        reads->push_back(std::move(f));
+        return value;
+    };
+    const auto at = [&](U32 offset) { return get(dev, reg::DpAddr(n, offset)); };
 
-    U8 sg_ss = get(dev, reg::DpAddr(n, reg::kDpSampleSizeGrouping));
-    c.SampleSize = sg_ss & 0x1F;
-    c.SampleGrouping = (sg_ss >> 5) & 0x7;
+    const U8 sg_ss = at(reg::kDpSampleSizeGrouping);
+    c.SampleSize = read("SampleSize", {reg::kDpSampleSizeGrouping}, sg_ss & 0x1F);
+    c.SampleGrouping = read("SampleGrouping", {reg::kDpSampleSizeGrouping}, (sg_ss >> 5) & 0x7);
 
     // PortControl (ScramDirMode): un-written, ScramblerEn reads its reset (1, see
     // resetOf) so the descrambler runs by default — matching the spec reset.
-    U8 sdm = get(dev, reg::DpAddr(n, reg::kDpScramDirMode));
-    c.ScramblerEn = (sdm >> 3) & 1;
-    c.PortDirection = (sdm >> 2) & 1;
-    c.PortMode = sdm & 0x3;
+    const U8 sdm = at(reg::kDpScramDirMode);
+    c.ScramblerEn = read("ScramblerEn", {reg::kDpScramDirMode}, (sdm >> 3) & 1);
+    c.PortDirection = read("PortDirection", {reg::kDpScramDirMode}, (sdm >> 2) & 1);
+    c.PortMode = read("PortMode", {reg::kDpScramDirMode}, sdm & 0x3);
 
-    c.SkippingNumerator = get(dev, reg::DpAddr(n, reg::kDpSkipNumLo)) |
-                          ((get(dev, reg::DpAddr(n, reg::kDpSkipNumHi)) & 0xF) << 8);
-    c.FlowMode = get(dev, reg::DpAddr(n, reg::kDpFlowMode)) & 0x3;
-    c.FlowControlDelay = (get(dev, reg::DpAddr(n, reg::kDpFlowMode)) >> 7) & 0x1;  // 0x0E bit7
-    c.FCP_ScramblerEn = (get(dev, reg::DpAddr(n, reg::kDpFlowMode)) >> 3) & 0x1;   // 0x0E bit3
+    c.SkippingNumerator = read("SkippingNumerator", {reg::kDpSkipNumLo, reg::kDpSkipNumHi},
+                               at(reg::kDpSkipNumLo) | ((at(reg::kDpSkipNumHi) & 0xF) << 8));
+    const U8 flow = at(reg::kDpFlowMode);
+    c.FlowMode = read("FlowMode", {reg::kDpFlowMode}, flow & 0x3);
+    c.FlowControlDelay = read("FlowControlDelay", {reg::kDpFlowMode}, (flow >> 7) & 0x1);
+    c.FCP_ScramblerEn = read("FCP_ScramblerEn", {reg::kDpFlowMode}, (flow >> 3) & 0x1);
 
-    U8 bw_hs = get(dev, reg::DpAddr(n, reg::kDpBitWidthHStart_N));
-    c.BitWidth = (bw_hs >> 6) & 0x3;
-    c.HorizontalStart = bw_hs & 0x1F;
+    const U8 bw_hs = at(reg::kDpBitWidthHStart_N);
+    c.BitWidth = read("BitWidth", {reg::kDpBitWidthHStart_N}, (bw_hs >> 6) & 0x3);
+    c.HorizontalStart = read("HorizontalStart", {reg::kDpBitWidthHStart_N}, bw_hs & 0x1F);
 
-    U8 en_hc = get(dev, reg::DpAddr(n, reg::kDpEnableCh0HCount_N));
-    c.HorizontalCount = en_hc & 0x1F;
-    U16 enable = 0;
-    if (en_hc & 0x80) enable |= (1u << 0);                       // EnableCh0
-    enable |= (U16)((get(dev, reg::DpAddr(n, reg::kDpEnableCh1_7_N)) >> 1) & 0x7F) << 1;  // ch1..7
-    enable |= (U16)get(dev, reg::DpAddr(n, reg::kDpEnableCh8_15_N)) << 8;                  // ch8..15
-    c.EnableCh = enable;
+    const U8 en_hc = at(reg::kDpEnableCh0HCount_N);
+    c.HorizontalCount = read("HorizontalCount", {reg::kDpEnableCh0HCount_N}, en_hc & 0x1F);
+    const U16 ch0 = static_cast<U16>(read("EnableCh0", {reg::kDpEnableCh0HCount_N},
+                                          (en_hc >> 7) & 1));
+    const U16 ch1_15 = static_cast<U16>(read(
+        "EnableCh", {reg::kDpEnableCh1_7_N, reg::kDpEnableCh8_15_N},
+        (((at(reg::kDpEnableCh1_7_N) >> 1) & 0x7F) << 1) | (at(reg::kDpEnableCh8_15_N) << 8)));
+    c.EnableCh = static_cast<U16>(ch0 | ch1_15);
 
-    U8 tsi = get(dev, reg::DpAddr(n, reg::kDpTailSubSpacing_N));
-    c.TailWidth = (tsi >> 6) & 0x3;
-    c.SubRowInterval = (tsi >> 5) & 1;
-    c.Spacing = tsi & 0xF;
+    const U8 tsi = at(reg::kDpTailSubSpacing_N);
+    c.TailWidth = read("TailWidth", {reg::kDpTailSubSpacing_N}, (tsi >> 6) & 0x3);
+    c.SubRowInterval = read("SubRowInterval", {reg::kDpTailSubSpacing_N}, (tsi >> 5) & 1);
+    c.Spacing = read("Spacing", {reg::kDpTailSubSpacing_N}, tsi & 0xF);
 
-    U8 oilo = get(dev, reg::DpAddr(n, reg::kDpOffIntLo_N));
-    c.Interval = (oilo & 0xF) | (get(dev, reg::DpAddr(n, reg::kDpIntHi_N)) << 4);
-    c.Offset = ((oilo >> 4) & 0xF) | (get(dev, reg::DpAddr(n, reg::kDpOffHi_N)) << 4);
+    const U8 oilo = at(reg::kDpOffIntLo_N);
+    c.Interval = read("Interval", {reg::kDpOffIntLo_N, reg::kDpIntHi_N},
+                      (oilo & 0xF) | (at(reg::kDpIntHi_N) << 4));
+    c.Offset = read("Offset", {reg::kDpOffIntLo_N, reg::kDpOffHi_N},
+                    ((oilo >> 4) & 0xF) | (at(reg::kDpOffHi_N) << 4));
 
-    c.ChannelGrouping = get(dev, reg::DpAddr(n, reg::kDpChannelGrouping_N)) & 0xF;
+    c.ChannelGrouping = read("ChannelGrouping", {reg::kDpChannelGrouping_N},
+                             at(reg::kDpChannelGrouping_N) & 0xF);
 
-    U8 guard = get(dev, reg::DpAddr(n, reg::kDpGuard_N));
-    c.GuardEnable = (guard >> 1) & 1;
-    c.GuardPolarity = guard & 1;
+    const U8 guard = at(reg::kDpGuard_N);
+    c.GuardEnable = read("GuardEnable", {reg::kDpGuard_N}, (guard >> 1) & 1);
+    c.GuardPolarity = read("GuardPolarity", {reg::kDpGuard_N}, guard & 1);
 
-    U8 fbw = get(dev, reg::DpAddr(n, reg::kDpFcpBwHStart_N));
-    c.FCP_BitWidth = (fbw >> 6) & 0x3;
-    c.FCP_HorizontalStart = fbw & 0x1F;
-    c.FCP_TailWidth = (get(dev, reg::DpAddr(n, reg::kDpFcpTail_N)) >> 6) & 0x3;
-    c.FCP_Offset = ((get(dev, reg::DpAddr(n, reg::kDpFcpOffLo_N)) >> 4) & 0xF) |
-                   (get(dev, reg::DpAddr(n, reg::kDpFcpOffHi_N)) << 4);
-    U8 fg = get(dev, reg::DpAddr(n, reg::kDpFcpGuard_N));
-    c.FCP_GuardEnable = (fg >> 1) & 1;
-    c.FCP_GuardPolarity = fg & 1;
+    const U8 fbw = at(reg::kDpFcpBwHStart_N);
+    c.FCP_BitWidth = read("FCP_BitWidth", {reg::kDpFcpBwHStart_N}, (fbw >> 6) & 0x3);
+    c.FCP_HorizontalStart = read("FCP_HorizontalStart", {reg::kDpFcpBwHStart_N}, fbw & 0x1F);
+    c.FCP_TailWidth = read("FCP_TailWidth", {reg::kDpFcpTail_N},
+                           (at(reg::kDpFcpTail_N) >> 6) & 0x3);
+    c.FCP_Offset = read("FCP_Offset", {reg::kDpFcpOffLo_N, reg::kDpFcpOffHi_N},
+                        ((at(reg::kDpFcpOffLo_N) >> 4) & 0xF) | (at(reg::kDpFcpOffHi_N) << 4));
+    const U8 fg = at(reg::kDpFcpGuard_N);
+    c.FCP_GuardEnable = read("FCP_GuardEnable", {reg::kDpFcpGuard_N}, (fg >> 1) & 1);
+    c.FCP_GuardPolarity = read("FCP_GuardPolarity", {reg::kDpFcpGuard_N}, fg & 1);
 
     // A dataport is considered enabled once any channel is enabled.
     c.Enabled = (c.EnableCh != 0);
     return c;
+}
+
+int CRegisterModel::skippingDenominatorOf(int rep, int unheld) const
+{
+    if (!has(rep, reg::kSkippingDenomLo) && !has(rep, reg::kSkippingDenomHi)) return unheld;
+    const int d = get(rep, reg::kSkippingDenomLo) | ((get(rep, reg::kSkippingDenomHi) & 0xF) << 8);
+    return d == 0 ? 1 : d;
+}
+
+std::vector<CRegisterModel::FieldRead> CRegisterModel::PortFieldReads(int dev, int n) const
+{
+    std::vector<FieldRead> all;
+    const SwI3sDpConfig c = decodeDp(dev, n, &all);
+    // The payload engine reads the flow-control fields only for a port with a FlowMode, and
+    // a polarity only where its guard is enabled.
+    std::vector<FieldRead> reads;
+    for (FieldRead& f : all) {
+        const bool fcp = f.name.rfind("FCP_", 0) == 0 || f.name == "FlowControlDelay";
+        if ((fcp && c.FlowMode == 0) || (f.name == "GuardPolarity" && !c.GuardEnable) ||
+            (f.name == "FCP_GuardPolarity" && !c.FCP_GuardEnable))
+            continue;
+        reads.push_back(std::move(f));
+    }
+    const int rep = representativeDevice();
+    if (c.SkippingNumerator != 0 && rep >= 0)
+        reads.push_back({"SkippingDenominator", rep, {reg::kSkippingDenomLo, reg::kSkippingDenomHi},
+                         skippingDenominatorOf(rep, SwI3sConfig{}.SkippingDenominator)});
+    return reads;
 }
 
 int CRegisterModel::representativeDevice() const
@@ -457,11 +530,7 @@ bool CRegisterModel::BuildConfig(SwI3sConfig& out) const
     if (has(rep, reg::kNumColumns_Next)) {
         out.NumColumns = get(rep, reg::kNumColumns_Next) & 0x1F;
     }
-    if (has(rep, reg::kSkippingDenomLo) || has(rep, reg::kSkippingDenomHi)) {
-        out.SkippingDenominator = get(rep, reg::kSkippingDenomLo) |
-                                  ((get(rep, reg::kSkippingDenomHi) & 0xF) << 8);
-        if (out.SkippingDenominator == 0) out.SkippingDenominator = 1;
-    }
+    out.SkippingDenominator = skippingDenominatorOf(rep, out.SkippingDenominator);
 
     // --- Control Data Stream, recovered PER DEVICE ---
     //

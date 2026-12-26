@@ -492,22 +492,22 @@ def test_add_link_with_nothing_loaded_is_a_plain_open(monkeypatch):
 
 def test_the_load_queue_supersedes_only_what_a_request_makes_pointless():
     """With a decode in flight: an added Link is never dropped by a re-decode, a re-decode
-    replaces only an earlier re-decode of the SAME session that sets the same thing (an
-    equal `supersede` key), one without a key replaces nothing, and an open replaces all."""
+    replaces only an earlier re-decode of the SAME session whose inputs it all sets, one
+    that sets nothing replaces nothing, and an open replaces all."""
     win, first, second = _with_added_link()
     win._load_thread = object()                         # pretend a decode is running
     try:
         f = [lambda **kw: None for _ in range(8)]
         win._load_async(f[0], kind="add")
-        win._load_async(f[1], kind="redecode", supersede="ssp")   # Link 2's SSP (active)
+        win._load_async(f[1], kind="redecode", sets={"ssp_row": 3})   # Link 2's SSP (active)
         win.links.set_active(0)
-        win._load_async(f[2], kind="redecode", supersede="ssp")   # Link 1's SSP
-        win._load_async(f[3], kind="redecode", supersede=("csv", 0))
-        win._load_async(f[4], kind="redecode")          # no key: drops nothing
-        win._load_async(f[5], kind="redecode", supersede="ssp")   # supersedes f[2] only
-        assert [r[0] for r in win._load_pending] == [f[0], f[1], f[3], f[4], f[5]]
+        win._load_async(f[2], kind="redecode", sets={"ssp_row": 4})   # Link 1's SSP
+        win._load_async(f[3], kind="redecode", sets={("config_csv", 0): "a.csv"})
+        win._load_async(f[4], kind="redecode")          # sets nothing: drops nothing
+        win._load_async(f[5], kind="redecode", sets={"ssp_row": 5})   # supersedes f[2] only
+        assert [r.factory for r in win._load_pending] == [f[0], f[1], f[3], f[4], f[5]]
         win._load_async(f[6])                           # an open: supersedes everything
-        assert [r[0] for r in win._load_pending] == [f[6]]
+        assert [r.factory for r in win._load_pending] == [f[6]]
     finally:
         win._load_thread = None
         win._load_pending = []
@@ -562,7 +562,7 @@ def test_the_timeline_stacks_a_band_per_link_on_one_time_scale():
     win, first, second = _with_added_link()
     assert len(win._ribbons) == 2
     assert all(not lbl.isHidden() for lbl in win._ribbon_labels)
-    assert "<b>" in win._ribbon_labels[1].text()           # the Link on screen is marked
+    assert [lb.font().bold() for lb in win._ribbon_labels] == [False, True]  # on screen
     assert all(r.maximumHeight() > 92 for r in win._ribbons)   # resizable in a stack
     # Each band draws its OWN Link, and both show the same instants.
     assert win._ribbons[0]._commands is first.commands
@@ -1140,10 +1140,10 @@ def test_remove_link_asks_first_and_names_the_bookmarks_it_takes(monkeypatch):
 
 def test_exports_are_named_for_their_link_once_there_are_two():
     win = _win()
-    assert win._link_stem() == ""
+    assert win._stem() == ""
     win.load_session(_flow_control(win), add_link=True)
     win.links.rename(1, "Amp bus / L")
-    assert win._link_stem() == "_Amp_bus_L"
+    assert win._stem() == "_Amp_bus_L"
 
 
 def test_removing_a_link_while_commands_shows_all_links_keeps_the_merge_consistent():
@@ -1160,7 +1160,8 @@ def test_removing_a_link_while_commands_shows_all_links_keeps_the_merge_consiste
 
 def test_a_re_decode_of_a_removed_link_is_discarded_not_loaded_as_a_new_capture():
     win, first, second = _with_added_link()
-    win._load_pending = [(lambda **kw: second, None, "redecode", second, None)]
+    from swi3s_studio.ui.link_intent import LoadRequest
+    win._load_pending = [LoadRequest(lambda **kw: second, None, "redecode", second)]
     win.remove_link(1, confirm=False)
     assert win._load_pending == []                       # its queued re-decode is purged
     win._load_kind, win._load_after = "redecode", None   # one already running lands now
@@ -1223,7 +1224,7 @@ def test_a_workspace_whose_first_link_fails_adds_nothing_to_the_open_analysis(
 
 def test_a_re_decode_keeps_bookmarks_placed_while_it_ran():
     win, first, second = _with_added_link()
-    win._redecode_preserving(lambda fork: fork)
+    win._load_async(lambda fork: fork, kind="redecode")
     added = win._bookmarks.add(123, link=0)              # placed while the decode runs
     pump_loads(win)
     assert added in list(win._bookmarks)
@@ -1722,8 +1723,8 @@ def test_export_audio_writes_the_link_the_dialog_was_opened_on(tmp_path, monkeyp
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(tmp_path))
     told = []
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: told.append(a[1]))
-    stem = win._link_stem(1)
-    assert stem and stem != win._link_stem(0)
+    stem = win._stem(1)
+    assert stem and stem != win._stem(0)
     streams = list(win.links[1].view.audio_store.streams())
     win.export_audio()
     assert win.links.active_index == 0
@@ -1806,7 +1807,7 @@ def test_export_commands_writes_the_link_its_file_is_named_for(tmp_path, monkeyp
     monkeypatch.setattr(QFileDialog, "getSaveFileName", save)
     win.export_commands()
     assert win.links.active_index == 0
-    assert named == [f"commands{win._link_stem(1)}.csv"]
+    assert named == [f"commands{win._stem(1)}.csv"]
     want = tmp_path / "want.csv"
     write_commands_csv(second.commands, str(want), win._rmap, second.peripheral_maps)
     assert (tmp_path / "out.csv").read_bytes() == want.read_bytes()
@@ -1864,10 +1865,10 @@ def test_a_re_decode_asked_for_a_session_re_decodes_that_session_not_the_active_
         forks.append(fork.marker)
         return fork
 
-    win._redecode_preserving(build, session=first)
+    win._load_async(build, kind="redecode", session=first)
     pump_loads(win)
     assert forks == ["first"]
-    win._redecode_preserving(build)
+    win._load_async(build, kind="redecode")
     pump_loads(win)
     assert forks == ["first", "second"]
 
@@ -1908,3 +1909,19 @@ def test_the_samples_and_cds_windows_are_read_from_the_active_links_panel_state(
     win.links.add(win._session, view=LinkPanelState())
     win.links.set_active(len(win.links) - 1)
     assert win._sample_range is None and win._symbol_range is None
+
+
+def test_rename_link_to_a_blank_name_is_refused_and_keeps_the_name(monkeypatch):
+    """A blank name shows "Rename Link" with the reason; the Link keeps its name."""
+    from PySide6.QtWidgets import QInputDialog
+
+    from swi3s_studio.ui import plain
+    win, first, second = _with_added_link()
+    before = win.links[1].name
+    shown: list = []
+    monkeypatch.setattr(plain, "warning", lambda _p, title, text, *a, **k:
+                        shown.append((title, text)))
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("   ", True))
+    win.rename_link()
+    assert shown == [("Rename Link", "a Link name cannot be empty")]
+    assert win.links[1].name == before and win._link_combo.itemText(1) == before

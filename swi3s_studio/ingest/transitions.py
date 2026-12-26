@@ -81,6 +81,7 @@ def build_capture_from_levels(levels, samples_per_ui: float = DEFAULT_SAMPLES_PE
         initial_clock=False,
         initial_data=False,                       # the leading alignment UI is data-low
         sample_rate_hz=sample_rate_hz,
+        source="generated levels",
     )
 
 
@@ -115,7 +116,8 @@ def build_dlv_capture_from_levels(levels, row_columns,
     if cpr.size == 0 or lv.size == 0:
         empty = np.zeros(0, dtype=np.uint64)
         return Capture(clock_edges=empty, data_edges=empty.copy(),
-                       initial_clock=False, initial_data=True, sample_rate_hz=sample_rate_hz)
+                       initial_clock=False, initial_data=True, sample_rate_hz=sample_rate_hz,
+                       source="generated levels")
     row_period = spu * float(cpr.max())           # constant across the capture (may be non-integer)
     # Per-UI absolute sample position, fully vectorised. Row r's Column 0 is at
     # (r+1)*row_period (a leading-low row precedes Row 0); its column c is
@@ -137,6 +139,7 @@ def build_dlv_capture_from_levels(levels, row_columns,
         initial_clock=False,                      # DP initial level (leading low)
         initial_data=True,                        # DN = complement of DP
         sample_rate_hz=sample_rate_hz,
+        source="generated levels",
     )
 
 
@@ -206,7 +209,12 @@ def prepend_cold_start(capture: Capture, phy_number: int = 2) -> Capture:
     dat = np.concatenate(parts)
     return Capture(clock_edges=clk, data_edges=dat,
                    initial_clock=False, initial_data=False,
-                   sample_rate_hz=capture.sample_rate_hz)
+                   sample_rate_hz=capture.sample_rate_hz, source=capture.source)
+
+
+def _from_reset(cap: Capture) -> Capture:
+    cap.starts_at_reset = True
+    return cap
 
 
 def demo_capture(audio_samples_per_channel: int = 32,
@@ -231,7 +239,10 @@ def demo_capture(audio_samples_per_channel: int = 32,
     NON-integer and edges land on a jittered grid. A caller can pin a specific
     ``sample_rate_hz`` and/or ``samples_per_ui`` to override this, e.g. for the fine-eye
     tests: giving either pins both, the other taking ``DEFAULT_SAMPLE_RATE_HZ`` or
-    ``DEFAULT_SAMPLES_PER_UI``."""
+    ``DEFAULT_SAMPLES_PER_UI``.
+
+    Every demo's stream is written from the register reset, so the capture says it starts
+    at reset (``Capture.starts_at_reset``)."""
     pinned = sample_rate_hz is not None or samples_per_ui is not None
     rate = ((DEFAULT_SAMPLE_RATE_HZ if sample_rate_hz is None else sample_rate_hz)
             if pinned else ANALYZER_SAMPLE_RATE_HZ)
@@ -242,7 +253,7 @@ def demo_capture(audio_samples_per_channel: int = 32,
         levels = swi3score.make_demo_levels_flow_control(audio_samples_per_channel)
         spu = samples_per_ui if pinned else rate / FBCSE_UI_RATE_HZ
         cap = build_capture_from_levels(levels, spu, rate)
-        return prepend_cold_start(cap, phy_number=2) if cold_start else cap
+        return _from_reset(prepend_cold_start(cap, phy_number=2) if cold_start else cap)
     if int(phy) == 3:
         d = swi3score.make_demo_levels_phy3(audio_samples_per_channel)
         # DLV: constant row period across the Safe-Lock-4 -> 16 commit, so the bit clock
@@ -250,17 +261,17 @@ def demo_capture(audio_samples_per_channel: int = 32,
         # sizes the OPERATIONAL UI (row_period / 16 columns) at the analyzer rate.
         spu = samples_per_ui if pinned else (rate / DLV_ROW_RATE_HZ) / 16.0
         cap = build_dlv_capture_from_levels(d["levels"], d["row_columns"], spu, rate)
-        return prepend_cold_start(cap, phy_number=3) if cold_start else cap
+        return _from_reset(prepend_cold_start(cap, phy_number=3) if cold_start else cap)
     if int(phy) == 1:
         levels = swi3score.make_demo_levels_phy1(audio_samples_per_channel)
         # Slow FBCSE: 4-column bus at 1.536 MRows/s -> 6.144 MHz UI.
         spu = samples_per_ui if pinned else rate / PHY1_UI_RATE_HZ
         cap = build_capture_from_levels(levels, spu, rate)
-        return prepend_cold_start(cap, phy_number=1) if cold_start else cap
+        return _from_reset(prepend_cold_start(cap, phy_number=1) if cold_start else cap)
     levels = swi3score.make_demo_levels(audio_samples_per_channel)
     spu = samples_per_ui if pinned else rate / FBCSE_UI_RATE_HZ   # 24.576 MHz PHY2 UI
     cap = build_capture_from_levels(levels, spu, rate)
-    return prepend_cold_start(cap, phy_number=2) if cold_start else cap
+    return _from_reset(prepend_cold_start(cap, phy_number=2) if cold_start else cap)
 
 
 # The two-Link demo: the PHY2 FBCSE demo as Link 1 and the flow-control demo as Link 2,
@@ -277,4 +288,6 @@ def delay_capture(capture: Capture, samples: int) -> Capture:
     return Capture(clock_edges=capture.clock_edges + shift,
                    data_edges=capture.data_edges + shift,
                    initial_clock=capture.initial_clock, initial_data=capture.initial_data,
-                   sample_rate_hz=capture.sample_rate_hz)
+                   sample_rate_hz=capture.sample_rate_hz,
+                   starts_at_reset=capture.starts_at_reset, source=capture.source,
+                   rate_how=capture.rate_how)

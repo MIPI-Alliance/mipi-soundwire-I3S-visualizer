@@ -86,10 +86,10 @@ class RegisterHistoryDialog(QDialog):
             self._rate = float(sample_rate_hz) or 1.0
         n_failed = sum(1 for e in self._events if e.failed)
         title = html.escape(self._title)        # a Link's name is text, never markup
-        self._summary.setText(
-            f"<b>{title}</b> · {len(self._events)} access(es)"
-            + (f" · {n_failed} did not land as asked" if n_failed else "")
-            if self._events else f"<b>{title}</b> · not written or read in this capture")
+        rest = (f"{len(self._events)} access(es)"
+                + (f" · {n_failed} did not land as asked" if n_failed else "")
+                if self._events else "not written or read in this capture")
+        self._summary.setText(f"<b>{title}</b> · {html.escape(rest)}")
         blocked = self._failed_only.blockSignals(True)
         if not n_failed:
             self._failed_only.setChecked(False)

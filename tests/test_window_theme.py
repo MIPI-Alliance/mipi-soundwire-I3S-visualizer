@@ -1,8 +1,8 @@
 """The window's appearance, through the window: View ▸ Appearance's three exclusive items
 and the one checked at start, what a switch re-applies (the palette, the saved preference,
 the chrome's stylesheets, the dock title bars, every colour-caching view and both grids),
-an OS scheme change followed only under Follow System, and Preferences re-styling only on
-OK. Offscreen Qt."""
+an OS scheme change followed only under Follow System and never by a closed window, and
+Preferences re-styling only on OK. Offscreen Qt."""
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -106,6 +106,24 @@ def test_an_os_scheme_change_is_followed_only_under_follow_system(monkeypatch, p
     win.close()
 
 
+def test_a_closed_window_follows_no_os_scheme_change_and_an_open_one_still_does(monkeypatch):
+    closed = _win("system", load=True)
+    assert closed._audio_lanes.views                       # the capture has an Audio view
+    closed.close()                                         # held, so not yet freed
+    restyled: list = []
+    real_restyle = closed._theme_ctl.restyle
+    monkeypatch.setattr(closed._theme_ctl, "restyle",
+                        lambda: restyled.append("closed") or real_restyle())
+    win = _win("system")
+    seen: list = []
+    real = win._timing_page.retheme
+    monkeypatch.setattr(win._timing_page, "retheme", lambda: seen.append(1) or real())
+    hints = QApplication.instance().styleHints()
+    hints.colorSchemeChanged.emit(hints.colorScheme())
+    assert restyled == [] and seen
+    win.close()
+
+
 @pytest.mark.parametrize("accepted", [True, False])
 def test_preferences_re_styles_the_window_only_on_ok(monkeypatch, accepted):
     from swi3s_studio.ui import line_style
@@ -128,4 +146,17 @@ def test_preferences_re_styles_the_window_only_on_ok(monkeypatch, accepted):
     win.show_preferences()
     assert titles == [(True, "dark")]
     assert len(stored) == (1 if accepted else 0) and bool(seen) == accepted
+    win.close()
+
+
+def test_a_qt_with_no_scheme_signal_builds_the_window_following_no_scheme(monkeypatch):
+    """Where the style hints have no scheme-change signal, the window is built and closes
+    without following one."""
+    from types import SimpleNamespace
+    QApplication.instance() or QApplication([])
+    real = QApplication.instance().styleHints()
+    hints = SimpleNamespace(colorScheme=real.colorScheme)
+    monkeypatch.setattr(QApplication, "styleHints", staticmethod(lambda: hints))
+    win = _win("dark")
+    assert win._theme_ctl._os_scheme_link is None
     win.close()

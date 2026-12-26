@@ -128,7 +128,7 @@ def test_a_capture_the_workspace_cannot_find_skipped_or_cancelled_opens_nothing(
     win = _win(load=False)
     asked: list = []
     monkeypatch.setattr(win, "_ask_missing_capture",
-                        lambda name, saved, others: asked.append((name, os.path.basename(saved),
+                        lambda name, saved, others, what: asked.append((name, os.path.basename(saved),
                                                                   others)) or answer)
     win.open_workspace()
     pump_loads(win)
@@ -181,13 +181,13 @@ def test_the_workspaces_name_is_held_only_while_it_is_applied(monkeypatch):
     from swi3s_studio.workspace import Workspace
     win = _win()
     seen: list = []
-    real = win._restore_window
+    real = win._put_window
 
-    def restore(saved, report=True):
+    def restore(*layout):
         seen.append(win._ws_source)
-        return real(saved, report)
+        return real(*layout)
 
-    monkeypatch.setattr(win, "_restore_window", restore)
+    monkeypatch.setattr(win, "_put_window", restore)
     ws = Workspace.single(source=win._session.source, view={"window": {"geometry": "",
                                                                        "docks": ""}})
     assert win._ws_source is None
@@ -198,7 +198,7 @@ def test_the_workspaces_name_is_held_only_while_it_is_applied(monkeypatch):
     def fail(*_a, **_k):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(win, "_restore_window", fail)
+    monkeypatch.setattr(win, "_put_window", fail)
     with pytest.raises(RuntimeError), import_notes.collect():
         win.apply_workspace(ws, source="w.swi3s")
     assert win._ws_source is None

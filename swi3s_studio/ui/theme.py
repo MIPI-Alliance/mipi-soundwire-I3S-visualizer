@@ -217,21 +217,15 @@ DEFAULT_PREF = "system"             # follow the OS until the user chooses
 def saved_preference() -> str:
     """The persisted appearance preference ('dark'|'light'|'system'); defaults to
     'system'. Reads QSettings (org/app set by app.py before the QApplication)."""
-    try:
-        from PySide6.QtCore import QSettings
-        pref = str(QSettings().value(PREF_KEY, DEFAULT_PREF))
-        return pref if pref in ("dark", "light", "system") else DEFAULT_PREF
-    except Exception:
-        return DEFAULT_PREF
+    from PySide6.QtCore import QSettings
+    pref = str(QSettings().value(PREF_KEY, DEFAULT_PREF))
+    return pref if pref in ("dark", "light", "system") else DEFAULT_PREF
 
 
 def save_preference(pref: str) -> None:
     """Persist the appearance preference for next launch."""
-    try:
-        from PySide6.QtCore import QSettings
-        QSettings().setValue(PREF_KEY, pref)
-    except Exception:
-        pass
+    from PySide6.QtCore import QSettings
+    QSettings().setValue(PREF_KEY, pref)
 
 
 def resolve_mode(pref: str) -> str:
@@ -239,14 +233,11 @@ def resolve_mode(pref: str) -> str:
     colour scheme (Qt 6.5+ QStyleHints.colorScheme), defaulting to dark."""
     if pref in ("dark", "light"):
         return pref
-    try:
-        from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QApplication
-        app = QApplication.instance()
-        if app is not None:
-            return "light" if app.styleHints().colorScheme() == Qt.ColorScheme.Light else "dark"
-    except Exception:
-        pass
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance()
+    if app is not None:
+        return "light" if app.styleHints().colorScheme() == Qt.ColorScheme.Light else "dark"
     return "dark"
 
 

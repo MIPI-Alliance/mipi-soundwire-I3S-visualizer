@@ -30,10 +30,14 @@ from collections import defaultdict
 
 import pytest
 import swi3score
+from config_text import text_of
 from demo_samples import sine_at
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _FIXTURES = os.path.join(_HERE, "fixtures")
+# A flow-demo sample past its setup commit's SSP: from there no write of the capture's
+# replaces a whole config CSV's value.
+_PAST_THE_SETUP = 64_000
 
 # Per-(device, channel) tone table. MUST match Demo.cpp flowDemoFreq() exactly.
 _FLOW_FREQ = {
@@ -55,7 +59,7 @@ def _decode_flow(samples_per_channel: int = 200, fcp_scrambled: bool = False):
     levels = swi3score.make_demo_levels_flow_control(samples_per_channel,
                                                      fcp_scrambled=fcp_scrambled)
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    dec = swi3score.Decoder(src, swi3score.DecoderSettings())
+    dec = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
     dec.run()
     return dec
 
@@ -147,11 +151,11 @@ def test_flow_all_modes_deliver_full_rate():
 
 
 def test_flow_display_dejittered_uniform():
-    """Flow-controlled audio is de-jittered for display: the audio store lays each
-    stream's samples on a UNIFORM capture-sample grid (a receiver FIFO clocks out at the
-    average input rate), so a bit-exact sine renders clean. The per-sample gaps of a
-    flow-controlled stream must be uniform (max-min <= 1 tick of rounding), even though
-    the raw transport gaps swing 2:1+."""
+    """Flow-controlled audio is de-jittered for display: the audio store lays each run of a
+    stream between its transport gaps on a UNIFORM capture-sample grid (a receiver FIFO
+    clocks out at the average input rate), so a bit-exact sine renders clean. Within each
+    run the per-sample steps are uniform (max-min <= 1 tick of rounding), even though the
+    raw transport steps swing 2:1+."""
     import numpy as np
 
     from swi3s_studio.session import Session
@@ -160,9 +164,11 @@ def test_flow_display_dejittered_uniform():
     for (dev, dp, ch) in [(1, 0, 5), (2, 0, 7), (3, 0, 7)]:   # TX, RX, ASYNC
         pos = st.sample_positions(dev, dp, ch)
         assert pos is not None and len(pos) > 10
-        gaps = np.diff(np.asarray(pos, dtype=np.int64))
-        assert int(gaps.max() - gaps.min()) <= 1, \
-            f"dev{dev} not de-jittered: gap spread {int(gaps.max()-gaps.min())}"
+        bounds = np.concatenate(([0], st.transport_gaps(dev, dp, ch) + 1, [len(pos)]))
+        for lo, hi in zip(bounds[:-1], bounds[1:]):
+            if hi - lo > 2:
+                steps = np.diff(np.asarray(pos[lo:hi], dtype=np.int64))
+                assert int(steps.max() - steps.min()) <= 1, f"dev{dev} not de-jittered"
 
 
 def test_flow_drq_cells_on_bus_grid():
@@ -237,11 +243,11 @@ def test_flow_delay_decoded_from_registers():
 
 def test_a_config_csv_keeps_the_flow_control_delay_reset():
     """A config CSV has no FlowControlDelay field, so the config keeps the register reset
-    (FlowControlDelay 1) on the DRQ-mode ports."""
-    levels = swi3score.make_demo_levels_flow_control(60)
+    (FlowControlDelay 1) on the DRQ-mode ports of a capture that does not write it."""
+    levels = swi3score.make_demo_levels_flow_control(120)[_PAST_THE_SETUP:]
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    settings = swi3score.DecoderSettings()
-    settings.config_csv_path = os.path.join(_FIXTURES, "flow_control_demo.csv")
+    settings = swi3score.DecoderSettings(starts_at_cold_start=False)
+    settings.config_text = text_of(os.path.join(_FIXTURES, "flow_control_demo.csv"))
     dec = swi3score.Decoder(src, settings)
     dec.run()
     dps = {dp["device_number"]: dp for dp in dec.config_dataports()["dataports"] if dp["enabled"]}
@@ -263,7 +269,7 @@ def test_registers_from_csv_carry_the_flow_control_delay_reset():
     import swi3score
     csv = os.path.join(_FIXTURES, "flow_control_demo.csv")
     assert os.path.isfile(csv), f"missing fixture {csv}"
-    regs = swi3score.registers_from_csv(csv)
+    regs = swi3score.registers_from_config(text_of(csv))
     flow0e = [(dev, val) for dev, addr, val in regs if (addr & 0xFF) == 0x0E]
     assert flow0e, "no 0x0E (FlowMode) registers emitted"
     # RX/ASYNC ports (mode 2/3 in the low bits) must carry FlowControlDelay=1 (bit 7).
@@ -308,21 +314,22 @@ def test_a_scrambled_fcp_decodes_to_its_generator():
         assert seq == [_flow_expected(dev, ch, i) for i in range(len(seq))], (dev, ch)
 
 
-def test_a_config_csv_leaves_fcp_scrambler_en_at_its_reset():
-    """A config CSV has no FCP_ScramblerEn field: the config keeps the register's reset
-    (1), registers_from_csv emits 0x0E with bit 3 set for every port, and a decode under
-    the CSV descrambles the DRQ, so the plain demo's raw DRQ fails the handshake."""
+def test_a_config_csv_leaves_fcp_scrambler_en_unknown_and_its_handshakes_unchecked():
+    """A config CSV has no FCP_ScramblerEn field: registers_from_csv emits the register's
+    reset (0x0E bit 3 set) for every port. A decode under the CSV checks a DRQ port's
+    handshakes only from the capture's own write of its FlowControl register: the demo
+    writes it, so they are checked from there and none fails."""
     csv = os.path.join(_FIXTURES, "flow_control_demo.csv")
-    regs = swi3score.registers_from_csv(csv)
+    regs = swi3score.registers_from_config(text_of(csv))
     flow0e = [val for _dev, addr, val in regs if (addr & 0xFF) == 0x0E]
     assert flow0e and all(val & 0x08 for val in flow0e), [hex(v) for v in flow0e]
-    settings = swi3score.DecoderSettings()
-    settings.config_csv_path = csv
+    settings = swi3score.DecoderSettings(starts_at_cold_start=True)
+    settings.config_text = text_of(csv)
     dec = swi3score.Decoder(swi3score.MemorySampleSource(
         swi3score.make_demo_levels_flow_control(200), 98_304_000, 4), settings)
     dec.run()
-    assert all(_fcp_scrambler_by_device(dec)[dev] for dev in (2, 3))
-    assert dec.flow_control_stats()["fails"] > 0
+    stats = dec.flow_control_stats()
+    assert stats["fails"] == 0 < stats["checked"] <= stats["drq_bits"], stats
 
 
 def test_flow_drq_sample_annotated_on_samples():
@@ -393,7 +400,7 @@ def test_manager_dataports_emit_no_peripheral_registers():
     """
     import swi3score
     csv = os.path.join(_FIXTURES, "flow_control_demo.csv")
-    regs = swi3score.registers_from_csv(csv)
+    regs = swi3score.registers_from_config(text_of(csv))
 
     # Guard the fixture's shape by reading its own encoding, so the test cannot quietly stop
     # covering the case: at least one ENABLED port must be flagged ManagerDataport.
@@ -450,9 +457,9 @@ def _fcp_csv(tmp_path, hstart, width):
 
 def _drq_columns(levels, csv_path):
     """(drq_bits, {(device, dp): bus-column distances from each DRQ-gated sample's DRQ read
-    to the sample's last bit})."""
-    st = swi3score.DecoderSettings()
-    st.config_csv_path = csv_path
+    to the sample's last bit}), decoded as a join: every caller passes a cut stream."""
+    st = swi3score.DecoderSettings(starts_at_cold_start=False)
+    st.config_text = text_of(csv_path)
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4), st)
     dec.run()
     dist = defaultdict(set)
@@ -465,7 +472,8 @@ def _drq_columns(levels, csv_path):
 
 @pytest.fixture(scope="module")
 def flow_levels_120():
-    return swi3score.make_demo_levels_flow_control(120)
+    """The flow demo from past its setup, so its DRQ bits are placed by the config CSV."""
+    return swi3score.make_demo_levels_flow_control(120)[_PAST_THE_SETUP:]
 
 
 def test_a_wide_drq_bit_is_read_on_its_last_ui(tmp_path, flow_levels_120):

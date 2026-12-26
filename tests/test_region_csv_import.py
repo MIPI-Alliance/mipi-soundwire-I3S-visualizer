@@ -237,3 +237,30 @@ def test_remove_region_csv_names_a_file_with_an_ampersand_literally(tmp_path):
     win.cursor.set_sample(_mid(s, 1))
     win._update_remove_region_csv()
     assert win._remove_region_csv_action.text() == "&Remove R&&D.csv from This Region"
+
+
+def test_a_regions_csv_is_read_again_by_every_redecode_and_an_edit_noted_once(tmp_path):
+    """Each region's CSV is read when it is imposed, its notes given then, and read again by
+    every re-decode, as the whole-capture CSV is: imposing another region decodes an edited
+    first file as it now is, with one note naming it."""
+    from swi3s_studio import import_notes
+    s = _fresh()
+    first, second = tmp_path / "r1.csv", tmp_path / "r2.csv"
+    _csv_of_region(s, 1, first, drop_dp=3)
+    _csv_of_region(s, 2, second)
+    rows = first.read_text(encoding="utf-8").splitlines()
+    first.write_text("\r\n".join("DisplayFields,xyz" if r.startswith("DisplayFields,") else r
+                                  for r in rows), encoding="utf-8")
+    with import_notes.collect() as notes:
+        s.apply_config_csv_at(_mid(s, 1), str(first))
+    assert [n.source for n in notes if "DisplayFields" in n.message] == ["r1.csv"]
+    _csv_of_region(s, 1, first)                         # the file changes on disk
+    with import_notes.collect() as notes:
+        s.apply_config_csv_at(_mid(s, 2), str(second))
+        s.set_scrambler_overrides({(1, 0): True})
+    assert len([n for n in notes if n.source == "r1.csv"
+                and n.message.startswith("changed on disk")]) == 1
+    fresh = _fresh()
+    fresh.apply_config_csv_at(_mid(fresh, 1), str(first))
+    fresh.apply_config_csv_at(_mid(fresh, 2), str(second))
+    assert _ports_by_region(s) == _ports_by_region(fresh)

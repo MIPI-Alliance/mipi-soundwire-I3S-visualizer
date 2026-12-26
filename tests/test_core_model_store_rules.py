@@ -2,22 +2,19 @@
 register-map JSON reader and importers, the store package's imports, and the command
 store's register-write feed."""
 import json
-import os
-import subprocess
-import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
+from audio_streams import one_row_each
 
 from swi3s_studio import import_notes
 from swi3s_studio.model.regmap_import import (
     PeripheralRegisterMap,
-    decode_text,
     import_file,
     import_text,
 )
 from swi3s_studio.store.audio_store import AudioStore
+from swi3s_studio.untrusted import decode_text
 
 pytestmark = pytest.mark.platform
 
@@ -45,7 +42,7 @@ def _pdm_store(flow_mode, core_rate=_BIT_RATE, jitter=False):
         "start_sample": np.cumsum(steps).astype(np.uint64),
         "flow_mode": np.full(n, flow_mode, np.int32),
     }
-    return AudioStore.from_audio_columns(cols, {(0, 0): core_rate}, capture_rate_hz=_CAP)
+    return AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): core_rate}, capture_rate_hz=_CAP)
 
 
 @pytest.mark.parametrize("flow_mode", [0, 1, 2, 3])
@@ -167,31 +164,3 @@ def test_the_json_round_trip_still_reads_a_clean_map_without_notes():
     assert notes == [] and pmap.registers[0].fields[0].hi == 7
 
 
-# ---- store package ----
-
-def test_the_audio_store_imports_without_loading_the_command_table_library():
-    code = ("import sys, swi3s_studio.store.audio_store as a\n"
-            "assert 'pyarrow' not in sys.modules\n"
-            "from swi3s_studio.store import SCHEMA, load_commands\n"
-            "assert 'pyarrow' in sys.modules\n")
-    root = Path(__file__).resolve().parent.parent
-    path = os.pathsep.join(p for p in (str(root), os.environ.get("PYTHONPATH", "")) if p)
-    subprocess.run([sys.executable, "-c", code], check=True, cwd=root,
-                   env={**os.environ, "PYTHONPATH": path}, timeout=120)
-
-
-# ---- command store ----
-
-def test_register_writes_yields_only_crc_valid_addressed_single_device_writes():
-    from swi3s_studio.store.command_store import register_writes
-    good = {"command": "WriteA32", "crc_valid": True, "has_address": True, "start_sample": 5,
-            "address": 0x1081, "data": b"\x03", "device_mask": 1}
-    cmds = [dict(good, crc_valid=False, address=0x1082), good,
-            {"command": "SSCR", "is_commit": True, "crc_valid": True, "has_address": False,
-             "start_sample": 9, "device_mask": 1},
-            dict(good, has_address=False, address=0x1083),
-            dict(good, command="ReadA32", address=0x1084),
-            dict(good, device_mask=0b11, address=0x1085),     # two devices: not applied
-            dict(good, device_mask=0, address=0x1086),
-            dict(good, device_mask=1 << 12, address=0x1087)]  # past the 12 bus devices
-    assert list(register_writes(cmds)) == [(5, 0x1081, b"\x03", 1)]

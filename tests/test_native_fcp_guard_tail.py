@@ -24,7 +24,7 @@ _FCP_SLOTS = {_SLOT["Drq"], _SLOT["Guard0"], _SLOT["Guard1"], _SLOT["Tail"]}
 
 def _decode(levels):
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, _SAMPLES_PER_UI),
-                            swi3score.DecoderSettings())
+                            swi3score.DecoderSettings(starts_at_cold_start=True))
     dec.run()
     return dec
 
@@ -136,19 +136,23 @@ def test_the_first_guard_arguments_default_to_the_guard_off_fixture():
         first_guard_enable=False, first_guard_polarity=False)
 
 
-_WIDTH = "fcp_bit_width and fcp_tail_width must be 0..3"
-_CELL = "must lie in Columns 1..15 and Rows 0..15"
+_CELL = "must lie in Columns 1..15, off Columns 2..14"
 
 
 @pytest.mark.parametrize("args,message", [
-    (dict(fcp_tail_width=4), _WIDTH), (dict(fcp_bit_width=4), _WIDTH),
-    (dict(fcp_tail_width=-1), _WIDTH), (dict(fcp_bit_width=-1), _WIDTH),
+    (dict(fcp_tail_width=4), "fcp_tail_width 4 is outside 0..3"),
+    (dict(fcp_bit_width=4), "fcp_bit_width 4 is outside 0..3"),
+    (dict(fcp_tail_width=-1), "fcp_tail_width -1 is outside 0..3"),
+    (dict(fcp_bit_width=-1), "fcp_bit_width -1 is outside 0..3"),
     (dict(fcp_h_start=12, fcp_tail_width=3, fcp_guard_enable=True), _CELL),
     (dict(fcp_h_start=1, fcp_offset=3, fcp_tail_width=1), _CELL),
-    (dict(fcp_h_start=0), _CELL), (dict(fcp_h_start=16), _CELL),
-    (dict(fcp_offset=16), _CELL), (dict(fcp_offset=-1), _CELL),
-    (dict(fcp_h_start=2**31 - 1), _CELL),
-    (dict(fcp_h_start=2**31 - 2, fcp_guard_enable=True, fcp_tail_width=1), _CELL)])
+    (dict(fcp_h_start=0), "fcp_h_start 0 is outside 1..15"),
+    (dict(fcp_h_start=16), "fcp_h_start 16 is outside 1..15"),
+    (dict(fcp_offset=16), "fcp_offset 16 is outside 0..15"),
+    (dict(fcp_offset=-1), "fcp_offset -1 is outside 0..15"),
+    (dict(fcp_h_start=2**31 - 1), "fcp_h_start 2147483647 is outside 1..15"),
+    (dict(fcp_h_start=2**31 - 2, fcp_guard_enable=True, fcp_tail_width=1),
+     "fcp_h_start 2147483646 is outside 1..15")])
 def test_a_field_or_cell_outside_the_fixtures_range_raises(args, message):
     """Each argument is rejected for its own reason at a length that builds."""
     assert swi3score.make_fcp_guard_tail_levels(96)
@@ -158,6 +162,7 @@ def test_a_field_or_cell_outside_the_fixtures_range_raises(args, message):
 
 @pytest.mark.parametrize("intervals", [1, 64, 85])
 def test_a_count_too_small_for_the_setup_reports_the_count_passed(intervals):
-    with pytest.raises(ValueError, match=f"intervals_per_phase {intervals} leaves no room"):
+    with pytest.raises(ValueError,
+                       match=f"intervals_per_phase {intervals} (is outside|leaves no room)"):
         swi3score.make_fcp_guard_tail_levels(intervals)
     assert swi3score.make_fcp_guard_tail_levels(86)

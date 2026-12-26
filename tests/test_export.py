@@ -21,7 +21,7 @@ pytestmark = pytest.mark.gui
 
 def test_commands_csv():
     res = decode_capture(transitions.demo_capture(8))
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "cmds.csv")
         write_commands_csv(res.commands, path, rmap)
@@ -119,7 +119,7 @@ def test_the_commands_csv_rows_carry_devices_crc_and_register_rank(tmp_path):
             {"command": "Ping", "phase": "GetStatus", "device_mask": 0, "start_sample": 30,
              "end_sample": 31, "peripheral_response": -1}]
     path = str(tmp_path / "c.csv")
-    write_commands_csv(cmds, path, RegisterMap.load())
+    write_commands_csv(cmds, path, RegisterMap.default())
     rows = list(csv.reader(pathlib.Path(path).read_text(encoding="utf-8").splitlines()))
     assert rows[1] == ["10", "15", "WriteA32", "", "11", "0x00001081", "SLC.NumColumns[NEXT]",
                        "03", "OK", "", ""]
@@ -136,7 +136,7 @@ def test_a_data_port_register_label_names_its_port(tmp_path):
                 "data": b"\x01", "device_mask": 1, "has_manager_packet": True,
                 "crc_valid": True, "start_sample": 0, "end_sample": 1}
     path = str(tmp_path / "c.csv")
-    write_commands_csv([cmd(0x2000), cmd(0x2300)], path, RegisterMap.load())
+    write_commands_csv([cmd(0x2000), cmd(0x2300)], path, RegisterMap.default())
     rows = list(csv.reader(pathlib.Path(path).read_text(encoding="utf-8").splitlines()))
     assert [r[6] for r in rows[1:]] == ["DP.DP0.IntStat", "DP.DP3.IntStat"]
 
@@ -178,7 +178,7 @@ def test_a_vendor_register_is_named_from_the_links_peripheral_map(tmp_path):
     cmd = {"command": "WriteA32", "has_address": True, "address": addr, "device_mask": 1 << 3,
            "data": b"\x01"}
     other = dict(cmd, device_mask=1 << 4)
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     assert rmap.resolve(addr) is None
     one = str(tmp_path / "one.csv")
     write_commands_csv([cmd, other], one, rmap, {3: pmap})
@@ -203,7 +203,7 @@ def test_a_vendor_register_name_with_a_formula_character_is_quoted(tmp_path):
     names = ['=HYPERLINK("http://x","Gain")', "+SUM(A1)", "-2+3", "@cmd", "AMP_GAIN"]
     cmd = {"command": "WriteA32", "has_address": True, "address": addr, "device_mask": 1 << 3,
            "data": b"\x01"}
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     for name in names:
         pmap = SimpleNamespace(resolve=lambda a, n=name: SimpleNamespace(name=n))
         want = name if name == "AMP_GAIN" else "'" + name

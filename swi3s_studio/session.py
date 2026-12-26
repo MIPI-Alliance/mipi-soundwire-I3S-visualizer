@@ -7,32 +7,37 @@ from __future__ import annotations
 import bisect
 import contextlib
 import copy
+import dataclasses
 import math
 import operator
 import os
+import sys
 import threading
-import weakref
+from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union, get_args
 
 import numpy as np
 import swi3score
 
-from . import dlv_clock
+from . import dlv_clock, untrusted
+from .analysis.dlv_detect import ColumnPick, Family, capture_family
 from .analysis.link_control import (
-    LINK_IDLE_MIN_US,
-    START_PULSE_MAX_EDGES,
     LinkControlResult,
+    _start_pulse,
     clock_resumes,
     decode_link_control,
     decode_link_controls,
 )
-from .config_csv_import import ConfigCsvImporter
+from .config_csv_import import ConfigCsvImporter, ConfigCsvSource, CsvChange, UnreadCsv, read_reason
 from .ingest import saleae_binary, transitions
 from .ingest.capture import Capture
+from .ingest.timebase import MAX_RATE_HZ, How
 from .model import DeviceRegisterFile, Provenance, RegisterMap
 from .model.registers import commit_takes_effect
+from .nputil import blockwise, in_window, window_bound
 from .nputil import searchsorted as _searchsorted
+from .row_clock import RowClock, Segment
 
 # ABI the Python side expects from the swi3score native module; bindings.cpp `score_abi`
 # states the same number and rule. Bump both together whenever a core built before a change
@@ -41,7 +46,7 @@ from .nputil import searchsorted as _searchsorted
 # when the native sources (the .cpp, .h and .hpp under native/swi3score and the build files
 # that compile them, not README or other docs) changed since the last release tag reachable
 # from HEAD, this number is above that tag's.
-_REQUIRED_SCORE_ABI = 19
+_REQUIRED_SCORE_ABI = 22
 
 
 # A config CSV imposed on ONE region (Session.apply_config_csv_at) is kept in the source
@@ -161,6 +166,29 @@ class RegionCsv(NamedTuple):
     replay: List[dict]                       # the CSV as a write + commit replay
 
 
+#: Every DecoderSettings field, read from the binding, so a field it gains is listed too.
+_SETTINGS_FIELDS = tuple(name for name, attr in vars(swi3score.DecoderSettings).items()
+                         if isinstance(attr, property))
+
+
+class _BringupInputs(NamedTuple):
+    """What a decode runs with (Session._configure_phy): every DecoderSettings field, in
+    _SETTINGS_FIELDS order, and the DLV source it reads, (audio start, columns, the
+    detection's (columns, channels exchanged) or None), None for the forwarded-clock source.
+    It holds every field, those the bring-ups set included: a field no bring-up sets is the
+    same in two decodes of one call, so it never makes two of them differ."""
+    settings: Tuple[Any, ...]
+    dlv_source: Optional[Tuple[int, int, Optional["ColumnPick"]]]
+
+
+def _settings_copy(settings) -> Any:
+    """A DecoderSettings holding every field of `settings`."""
+    out = swi3score.DecoderSettings()
+    for name in _SETTINGS_FIELDS:
+        setattr(out, name, getattr(settings, name))
+    return out
+
+
 def _csv_section_entries(source: dict) -> Dict[str, Any]:
     """{section index as written: value as written} for each region config CSV entry a
     source carries; Session reads each value with _region_csv_path."""
@@ -181,15 +209,27 @@ def _region_csv_path(value) -> str:
 _MIN_COLUMNS, _MAX_COLUMNS = 2, 32
 
 # The deepest hub a device can sit behind (Devices ▸ Hub Depths…). The decoder clamps a depth
-# to 0..MAX_HUB_DEPTH; the saved workspace (workspace.MAX_HUB_DEPTH) reads this same limit.
+# to 0..MAX_HUB_DEPTH; a saved workspace reads this same limit (DECODE_INPUT_DOMAINS).
 MAX_HUB_DEPTH = 5
 
-# The keys a decode-input map may carry, as the core takes them: a config section index
-# 0.._MAX_SECTION, a peripheral 0.._DEVICES - 1 (a scrambler override also takes the
-# Manager, -1), a data port 0.._MAX_PORT. A key outside its range is left out with a note.
-_DEVICES = 12
-_MAX_SECTION = 2 ** 31 - 1
-_MAX_PORT = 2 ** 31 - 1
+# The range (lo, hi) of each decode input, as the core takes it, for the setters and for a
+# saved workspace alike: a config section index, a peripheral, a peripheral or the Manager
+# (-1, the core's key for a Manager data port), a data port, a register address and value,
+# a hub depth, a Stream Sync Point row (-1 is Auto, `AUTO_SSP`). A setter refuses a value
+# outside its range; a saved workspace leaves it out with a note.
+DECODE_INPUT_DOMAINS = {
+    "section": (0, 2 ** 31 - 1),
+    "device": (0, 11),
+    "scrambler_device": (-1, 11),
+    "port": (0, 2 ** 31 - 1),
+    "address": (0, 2 ** 32 - 1),
+    "value": (0, 0xFF),
+    "hub_depth": (0, MAX_HUB_DEPTH),
+    "ssp_row": (-1, 2 ** 63 - 1),
+}
+_DEVICES = DECODE_INPUT_DOMAINS["device"][1] + 1
+_MAX_SECTION = DECODE_INPUT_DOMAINS["section"][1]
+_MAX_PORT = DECODE_INPUT_DOMAINS["port"][1]
 
 # What a source-descriptor entry that does not parse raises.
 _BAD_ENTRY = (ValueError, TypeError, OverflowError)
@@ -223,15 +263,24 @@ def warn_dropped_entries(label: str, dropped: Dict[str, List[str]]) -> None:
                           f"{'are' if n != 1 else 'is'} left out")
 
 
-def checked_forced_column_count(value, label: str) -> int:
-    """`value` as the decode takes a forced column count: 0 (detect the count) or
-    _MIN_COLUMNS.._MAX_COLUMNS. A count outside that range is reported for `label` and read
-    as 0."""
-    count = int(value)
+def checked_forced_column_count(value, label: Optional[str]) -> int:
+    """`value` as the decode takes a forced column count: None or 0 (detect the count) or
+    _MIN_COLUMNS.._MAX_COLUMNS. A whole count outside that range is reported for `label` and
+    read as 0, or raises ValueError with no `label` (a setter refuses it); a value that is no
+    whole number (a bool, a fraction, text) raises ValueError naming the range."""
+    if value is None:
+        return 0
+    count = untrusted.whole(value)
+    if count is None:
+        raise ValueError(f"forced column count {untrusted.shown(value)} is not None, 0 or a "
+                         f"whole number in {_MIN_COLUMNS}..{_MAX_COLUMNS}")
     if count and not _MIN_COLUMNS <= count <= _MAX_COLUMNS:
+        outside = f"forced column count {untrusted.shown(count)} is outside " \
+                  f"{_MIN_COLUMNS}..{_MAX_COLUMNS}"
+        if label is None:
+            raise ValueError(outside)
         from . import import_notes
-        import_notes.warn(label, f"forced column count {count} is outside "
-                                 f"{_MIN_COLUMNS}..{_MAX_COLUMNS}; the column count is detected")
+        import_notes.warn(label, f"{outside}; the column count is detected")
         return 0
     return count
 
@@ -255,6 +304,48 @@ def checked_scrambler_overrides(overrides, label: str) -> Dict[Tuple[int, int], 
         out[(dev, dp)] = bool(on)
     warn_dropped_entries(label, {"scrambler_overrides": bad})
     return out
+
+
+@dataclass(frozen=True)
+class ManualSsp:
+    """A Stream Sync Point the user set: every data port is anchored at bus `row`."""
+    row: int
+
+
+class _AutoSsp:
+    """The Stream Sync Point a capture gives: the anchor its first SSPA announces where a
+    config CSV supplies the ports and the wire commits no sync point, else the decode start.
+    One instance, `AUTO_SSP`."""
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "AUTO_SSP"
+
+
+AUTO_SSP = _AutoSsp()
+SspChoice = Union[ManualSsp, _AutoSsp]
+
+
+def ssp_choice(row) -> SspChoice:
+    """The SSP choice an `ssp_row` argument or a saved `ssp_row` names: -1 is `AUTO_SSP`, a row
+    0..2**63-1 is `ManualSsp(row)`. Anything else raises ValueError naming the range
+    (`untrusted.checked_whole` over DECODE_INPUT_DOMAINS["ssp_row"])."""
+    row = untrusted.checked_whole(row, *DECODE_INPUT_DOMAINS["ssp_row"], "SSP row")
+    return AUTO_SSP if row < 0 else ManualSsp(row)
+
+
+# The spacings section_ui_stats reads at a time: its band mask and copy stay under 1 MB.
+_STATS_BLOCK = 1 << 15
+
+
+def _median_in_place(a: np.ndarray) -> float:
+    """np.median of `a`, reordering `a` instead of copying it."""
+    k = a.size // 2
+    if a.size % 2:
+        a.partition(k)
+        return float(a[k])
+    a.partition([k - 1, k])
+    return (float(a[k - 1]) + float(a[k])) / 2
 
 
 def zero_based_row(bus_row, origin) -> int:
@@ -284,16 +375,20 @@ class Session:
     _csv_replay: List[dict]
     _csv_snap: list
     _csv_base: Optional[Any]           # swi3score.ReplayCheckpoint, or None
-    _ssp_row: int
+    _ssp: SspChoice
+    # The SSP row the current decode was built with, None before the first decode.
+    _ssp_used: Optional[int]
+    # (the decoder it was read from, its SSPA anchor): `_sspa_anchor` of the current decode.
+    _ssp_anchor_of: Optional[Tuple[Any, int]]
     _mark_cache: Optional[Dict[str, Any]]
     # (the replay it is over, the interval, {replay start: [snapshot every interval]})
     _reg_checkpoints: Optional[Tuple[list, int, Dict[int, List[list]]]]
 
-    def __init__(self, capture: Capture, *, forced_column_count: int = 0,
+    def __init__(self, capture: Capture, *, forced_column_count: Optional[int] = None,
                  decode_audio: bool = True, config_csv: str = "",
                  scrambler_overrides=None, hub_depths=None, device_names=None,
                  register_map: Optional[RegisterMap] = None,
-                 source: Optional[dict] = None, ssp_row: int = -1,
+                 source: Optional[dict] = None, ssp_row=-1,
                  dlv: bool = False, decoder_ready=None,
                  forced_column_sections=None, label_fields=None, csv_sections=None,
                  dp_names=None, region_names=None):
@@ -303,14 +398,14 @@ class Session:
         # Force the DLV (PHY3) recovered-clock path even without a cold-start bring-up
         # to name the PHY — set for a PARTIAL DLV capture (mid-stream differential pair),
         # detected up front (see analysis.dlv_detect / Session.from_digital_csv). The
-        # column count arrives via forced_column_count. is_dlv / _configure_source_for_phy
+        # column count arrives via forced_column_count. is_dlv / _configure_phy
         # honour it, so RSP recovery, the CDS symbol table, and the recovered clock all
         # work as they do for a cold-start DLV capture.
         self._dlv_forced = bool(dlv)
-        # (columns, inverted) the blind partial-DLV detection found, or None when it did not
-        # run or found nothing (_autodetect_partial_dlv, which reports an inverted pair as an
-        # import warning).
-        self.dlv_detected: Optional[Tuple[int, bool]] = None
+        # The column pick of a DLV capture whose family was measured, or None when no pick
+        # ran (_autodetect_partial_dlv, which reports a swapped pair as an import warning).
+        self.dlv_detected: Optional[ColumnPick] = None
+        self._dlv_join = 0                          # the sample the pick's stretch starts at
         # Per-(device, dp) scrambler override: {(device, dp): bool}.
         self.scrambler_overrides = self._checked_scrambler_overrides(scrambler_overrides)
         # Per-device hub depth {device: 0..MAX_HUB_DEPTH}: a peripheral N hubs deep has its
@@ -346,142 +441,117 @@ class Session:
         self._store_region_names()
         self._register_map_arg = register_map
         self._source = capture.sample_source()       # keep alive for the decoder
-        settings = swi3score.DecoderSettings()
         forced_column_count = checked_forced_column_count(forced_column_count,
                                                           self.source_label())
         # The caller's count, apart from the Safe-Lock seed that `_forced_column_count` also
         # carries: it outranks the seed and a config CSV, as it does in Decoder::run.
         self._caller_forced_columns = forced_column_count
-        settings.forced_column_count = forced_column_count
         self._forced_column_count = forced_column_count
-        settings.decode_audio = bool(decode_audio)
         self._decode_audio = bool(decode_audio)
         # Per-data-bit sample points (Raw Capture "Port Samples" overlay) are decoded
         # ON DEMAND per visible window (session.port_bit_marks → decoder.bit_samples_window),
         # reconstructed from transport checkpoints the initial decode records — so there
         # is no lazy full-capture collection / re-decode. Nothing to set here.
-        self._config_csv_tmp: Optional[str] = None
-        try:
-            # Accept the old human-readable visualizer CSV as well as v2.0 (the C++
-            # parser only reads v2.0, so convert the old format first). Persist the
-            # ORIGINAL path in the source descriptor so a workspace reopen re-applies
-            # it (the normalized path may be a temp file that won't exist next launch).
-            if config_csv:
-                self.source["config_csv"] = config_csv          # original, for persistence
-                # An upgraded (legacy/v2.0) CSV is read from a fresh temp copy, which the
-                # Session owns, so apply_config_csv can delete it when it's replaced.
-                norm, self._config_csv_tmp = ConfigCsvImporter.normalized(config_csv)
-                ConfigCsvImporter.report_warnings(norm, config_csv)
-                config_csv = norm
-            self._config_csv = config_csv or ""
-            settings.config_csv_path = self._config_csv
-            # Manual Stream Sync Point (bus row) — for a post-commit capture whose SSPA/SSCR
-            # was never on the wire, so interval>1 ports need the phase picked by ear. -1 =
-            # off. Persisted in the source so it survives a workspace reopen.
-            self._store_ssp_row(ssp_row)
-            self._ssp_from_sspa = False          # set by lock_ssp_from_sspa when derived
-            settings.ssp_row = self._ssp_row
-            settings.scrambler_overrides = [(int(d), int(p), 1 if on else 0)
-                                            for (d, p), on in self.scrambler_overrides.items()]
-            settings.hub_depth_overrides = [(d, v) for d, v in self.hub_depths.items() if v]
-            # Region-scoped forced column count {section_index: column_count}: pins ONE
-            # config region's bus geometry over the snooped NumColumns / blind detector
-            # (see force_column_count_at). Taken from the argument, else the source
-            # descriptor. Resolved BEFORE the first decode — it changes the decode, so a
-            # reopened workspace has to carry it into run() rather than re-decode after.
-            pins = (forced_column_sections
-                    if forced_column_sections is not None
-                    else self.source.get("forced_column_sections") or {})
-            self.forced_column_sections: Dict[int, int] = self._load_int_map(
-                pins, dropped["forced_column_sections"])
-            for sect in [k for k, v in self.forced_column_sections.items()
-                         if not _MIN_COLUMNS <= v <= _MAX_COLUMNS]:   # a width the decode ignores
-                dropped["forced_column_sections"].append(repr(sect))
-                del self.forced_column_sections[sect]
-            self._store_forced_columns()             # normalise into the descriptor
-            # Config CSVs imposed on one region each (apply_config_csv_at), {section: path}:
-            # like the pins, read before the first decode, which they change.
-            self.csv_sections: Dict[int, str] = self._load_int_map(
-                csv_sections if csv_sections is not None
-                else _csv_section_entries(self.source), dropped["csv_sections"],
-                value=_region_csv_path)
-            self._store_csv_sections()
-            self._warn_dropped_entries(dropped)
-            self.register_map = register_map or RegisterMap.load()   # resolves the CSVs' ranks
-            self._csv_section_cfg = self._read_csv_sections()
-            # Debug what-if register overrides, keyed by (section_index, device, address)
-            # -> byte. Section-scoped (a capture can change config mid-stream); folded
-            # into the C++ decode for the matching section so the SAME override drives
-            # the audio decode, bus grid, and register map (Provenance.UI). Changing an
-            # override re-decodes. Empty here, so the first decode has none; saved with the
-            # workspace as LinkSpec.overlay, which a reopen applies with set_register_overrides
-            # once the Session is built (one more decode).
-            self.register_overrides: Dict[Tuple[int, int, int], int] = {}
-            settings.forced_column_sections = self._decode_forced_sections()
-            settings.register_overrides = self._decode_register_overrides()
-            settings.imported_config_sections = sorted(self._csv_section_cfg)
-            # PHY3 (DLV) uses a recovered-clock source instead of the forwarded-clock one:
-            # decode the §5.1.2 bring-up to learn the selected PHY. When it's PHY3, build a
-            # DlvSampleSource over the DP wire STARTING at audio_start (so the virtual PLL
-            # locks to the DLV Row-Sync edges, not the single-ended cold-start LC pulses),
-            # and tell the decoder to skip NRZS and read the CDS at CDS_HorizontalStart.
-            # FBCSE (PHY1/2) and mid-stream captures keep the forwarded-clock source.
-            self._link_control = decode_link_control(capture)
-            self._later_link_controls: Optional[List[LinkControlResult]] = None   # link_controls
-            # Every decode __init__ runs is warned about once, at its end, for the decode kept.
-            self._framing_warning_deferred = 1
-            self._decode_checking_bringup(settings, decoder_ready)
+        # The global config CSV (ConfigCsvSource): its path is kept in the source
+        # descriptor so a workspace reopen applies it again. The change notes each re-decode
+        # finds wait in `_csv_unreported` until a decode is kept (`_warn_csv_changes`).
+        self._csv: Optional[ConfigCsvSource] = None
+        if config_csv:
+            self._csv = ConfigCsvSource.read(config_csv)
+            self.source["config_csv"] = self._csv.path
+        self._csv_unreported: Tuple[CsvChange, ...] = ()
+        # The Stream Sync Point choice (ssp_choice): a manual row is persisted in the source
+        # so it survives a workspace reopen; AUTO_SSP is derived from every decode.
+        self._ssp = ssp_choice(ssp_row)
+        self._ssp_used = None
+        self._ssp_anchor_of = None
+        self._store_ssp()
+        # Region-scoped forced column count {section_index: column_count}: pins ONE
+        # config region's bus geometry over the snooped NumColumns / blind detector
+        # (see force_column_count_at). Taken from the argument, else the source
+        # descriptor. Resolved BEFORE the first decode — it changes the decode, so a
+        # reopened workspace has to carry it into run() rather than re-decode after.
+        pins = (forced_column_sections
+                if forced_column_sections is not None
+                else self.source.get("forced_column_sections") or {})
+        # Each pin is read as force_column_count_in reads it (checked_forced_column_count):
+        # None or 0 is no pin, and a value the setter refuses is left out with the field's
+        # note.
+        self.forced_column_sections: Dict[int, int] = {
+            k: v for k, v in self._load_int_map(
+                pins, dropped["forced_column_sections"],
+                value=lambda v: checked_forced_column_count(v, None)).items() if v}
+        self._store_forced_columns()             # normalise into the descriptor
+        # Config CSVs imposed on one region each (apply_config_csv_at), {section: path}:
+        # like the pins, read before the first decode, which they change.
+        self.csv_sections: Dict[int, str] = self._load_int_map(
+            csv_sections if csv_sections is not None
+            else _csv_section_entries(self.source), dropped["csv_sections"],
+            value=_region_csv_path)
+        self._store_csv_sections()
+        self._warn_dropped_entries(dropped)
+        self.register_map = register_map or RegisterMap.default()   # resolves the CSVs' ranks
+        self._csv_region: Dict[int, Any] = {sect: self._read_region_csv(sect, path)
+                                            for sect, path in self.csv_sections.items()}
+        self._csv_section_cfg = self._region_configs()
+        # Debug what-if register overrides, keyed by (section_index, device, address)
+        # -> byte. Section-scoped (a capture can change config mid-stream); folded
+        # into the C++ decode for the matching section so the SAME override drives
+        # the audio decode, bus grid, and register map (Provenance.UI). Changing an
+        # override re-decodes. Empty here, so the first decode has none; saved with the
+        # workspace as LinkSpec.overlay, which a reopen applies with set_register_overrides
+        # once the Session is built (one more decode).
+        self.register_overrides: Dict[Tuple[int, int, int], int] = {}
+        settings = self._decoder_settings()
+        # PHY3 (DLV) uses a recovered-clock source instead of the forwarded-clock one:
+        # decode the §5.1.2 bring-up to learn the selected PHY. When it's PHY3, build a
+        # DlvSampleSource over the DP wire STARTING at audio_start (so the virtual PLL
+        # locks to the DLV Row-Sync edges, not the single-ended cold-start LC pulses),
+        # and tell the decoder to skip NRZS and read the CDS at CDS_HorizontalStart.
+        # FBCSE (PHY1/2) and mid-stream captures keep the forwarded-clock source.
+        self._link_control = decode_link_control(capture)
+        self._later_link_controls: Optional[List[LinkControlResult]] = None   # link_controls
+        # Every decode __init__ runs is warned about once, at its end, for the decode kept.
+        self._framing_warning_deferred = 1
+        self._decode_checking_bringup(settings, decoder_ready)
 
-            # Per-device peripheral (vendor) register maps, keyed by device number.
-            # Imported via the register-map assistant; addresses in device-defined
-            # space resolve against the matching device's map.
-            self.peripheral_maps: Dict[int, object] = {}
-            # CSV-import baseline: the register snapshot + grid replay an applied config
-            # CSV encodes (Provenance.CSV). Empty unless a config CSV is applied — see
-            # apply_config_csv / _reload_csv_seed.
-            self._reload_csv_seed()
-            # Whole-capture register state, sourced from the C++ decode authority (same
-            # as register_files_at, whole-capture / no overrides).
-            self.register_files: Dict[int, DeviceRegisterFile] = self._build_register_files(
-                self._config_commands_since_reset(), None)
-            # For DLV, the recovered Row Sync Points are computed now, in the load worker.
-            # Sorted confirmed-commit RSP samples (viewport-independent).
-            self._commit_rsp_cache = None
-            if self.is_dlv:
-                self._recovered_row_syncs()
-            # A partial capture (config imposed by CSV, no setup commit on the wire) has no
-            # SSP — but an SSPA in the capture announces one. Adopt it and apply it backwards
-            # so the rows BEFORE the first SSPA decode at the right phase too. No-op unless
-            # all of those conditions hold; costs one extra decode when it fires.
-            self.lock_ssp_from_sspa()
-            self._framing_warning_deferred = 0
-            self._warn_guessed_framing()
-            self._warn_withheld_audio()
-        except BaseException:
-            # A constructor that fails, a cancelled open included, leaves no Session to
-            # own the upgrade temp copy of the config CSV: it is removed here.
-            self._discard_config_tmp(self._config_csv_tmp)
-            raise
+        # Per-device peripheral (vendor) register maps, keyed by device number.
+        # Imported via the register-map assistant; addresses in device-defined
+        # space resolve against the matching device's map.
+        self.peripheral_maps: Dict[int, object] = {}
+        # CSV-import baseline: the register snapshot + grid replay an applied config
+        # CSV encodes (Provenance.CSV). Empty unless a config CSV is applied — see
+        # apply_config_csv / _reload_csv_seed.
+        self._reload_csv_seed()
+        # Whole-capture register state, sourced from the C++ decode authority (same
+        # as register_files_at, whole-capture / no overrides).
+        self.register_files: Dict[int, DeviceRegisterFile] = self._build_register_files(
+            self._config_commands_since_reset(), None)
+        # For DLV, the recovered Row Sync Points are computed now, in the load worker.
+        # Sorted confirmed-commit RSP samples (viewport-independent).
+        self._commit_rsp_cache = None
+        if self.is_dlv:
+            self._recovered_row_syncs()
+        if self._ssp_anchor_moved():
+            self._redecode()
+        self._framing_warning_deferred = 0
+        self._warn_guesses()
+        self._warn_csv_changes()
 
     def _decode_with(self, settings, decoder_ready=None) -> None:
         """Pick the source for the PHY the bring-up named, run the decode, and take its
         results. Run once, or again when a detected bring-up is rejected after the first
         decode and had steered it (`_check_first_bringup`, `_check_later_bringups`)."""
-        # A mid-stream DLV (PHY3) capture has no cold-start to name the PHY. Detect it
-        # from the differential-pair signature (any source: .sal / .bin / CSV / reopen),
-        # so re-importing an exported partial-DLV .sal decodes like the original. Skips
-        # when the PHY is already known (cold start) or DLV was forced by the caller.
-        self._autodetect_partial_dlv(settings)
-        self._source = self._configure_source_for_phy(settings)
-        self.decoder = swi3score.Decoder(self._source, settings)
+        self._decoded_bringup = self._prepare_decode(settings)
+        self._source = self._source_for_phy()
+        self._build_decoder(settings)
         # The caller (e.g. the UI's decode worker thread) gets the decoder BEFORE the
         # blocking run() call, through `decoder_ready` or `announcing_decoders`, so it can
         # poll decoder.progress / progress_uis / total_uis or cancel it from another thread
         # while run() executes on this one.
         _announce(self.decoder, decoder_ready)
         run_watched(self.decoder)
-        self._dlv_clock = dlv_clock.DlvClockAnalysis(self.decoder, self.capture, settings,
-                                                     self._source)
+        self._new_clocks(settings)
 
         self.commands: List[dict] = self.decoder.commands()
         # Audio is kept columnar (struct-of-arrays): a dense mic-array capture decodes
@@ -492,6 +562,31 @@ class Session:
         self.row_rate_khz: float = self.decoder.row_rate_khz
         self.ui_rate_hz: float = self.decoder.measured_ui_rate_hz
         self.segments: List[dict] = self.decoder.segments()
+
+    def _starts_at_cold_start(self) -> bool:
+        """Whether the bus is at a Cold Start's reset at the capture's first UI
+        (DecoderSettings.starts_at_cold_start): the capture says so (a generated stream,
+        Capture.starts_at_reset), or the bring-up the decode follows first is a whole Cold
+        Start (its Bus Reset rises in the capture)."""
+        lc = getattr(self, "_link_control", None) or self.link_control
+        return bool(self.capture.starts_at_reset) or (lc.sequence == "cold"
+                                                      and lc.bus_reset_sample is not None)
+
+    def _prepare_decode(self, settings) -> "_BringupInputs":
+        """Detect a mid-stream DLV pair and set every field of `settings` the bring-ups and
+        the PHY decide (`_configure_phy`); returns what the decode runs with."""
+        # A mid-stream DLV (PHY3) capture has no cold-start to name the PHY. Detect it
+        # from the differential-pair signature (any source: .sal / .bin / CSV / reopen),
+        # so re-importing an exported partial-DLV .sal decodes like the original. Skips
+        # when the PHY is already known (cold start) or DLV was forced by the caller.
+        self._autodetect_partial_dlv(settings)
+        return self._configure_phy(settings)
+
+    def _decode_inputs(self, settings) -> "_BringupInputs":
+        """What a decode of `settings` from `_source_for_phy` runs with."""
+        dlv = ((int(self.link_control.audio_start_sample or 0), self._dlv_columns(),
+                self.dlv_detected) if self.is_dlv else None)
+        return _BringupInputs(tuple(getattr(settings, n) for n in _SETTINGS_FIELDS), dlv)
 
     _GUESSED_FRAMING_SHOWN = 5
     _framing_warning_deferred = 0
@@ -509,60 +604,110 @@ class Session:
             self._framing_warning_deferred -= 1
             kept = getattr(self, "decoder", None)
             if not self._framing_warning_deferred and kept is not before:
-                self._warn_guessed_framing()
-                self._warn_withheld_audio()
+                self._warn_guesses()
+                self._warn_csv_changes()
 
-    def _warn_withheld_audio(self) -> None:
-        """Warn (import_notes) for each scrambled stream whose first samples the decode did
-        not emit: the capture starts with the port running, so its descrambler's state is
-        set by bits before the capture, and the samples recovered before it settles on the
-        wire's bits are not shown. A generated demo capture has no user file to warn about."""
+    # The import note for each Decoder.guesses() site, or for a (site, what) pair where the
+    # guess's `what` changes the advice: a format over the guess's fields.
+    _FRAMING_NOTE = ("The decode framed {what} columns at sample {sample} where {basis}; the "
+                     "framing from there is a guess.")
+    _GUESS_NOTES: Dict[str, str] = {
+        "leading-detect": _FRAMING_NOTE,
+        "resume": _FRAMING_NOTE,
+        "restart": _FRAMING_NOTE,
+        "resync": _FRAMING_NOTE,
+        "re-detect": _FRAMING_NOTE,
+        "ssp-phase": "The data ports the config CSV supplies run from sample {sample} at an "
+                     "interval phase the capture does not fix ({basis}): a port of more than "
+                     "one row per interval decodes garbled until one; set the SSP row to "
+                     "phase it.",
+        "dlv-lock": "The recovered clock's row phase from sample {sample} is a guess: {basis}.",
+        "dlv-columns": "The PHY3 column count from sample {sample} ({what}) is a guess: {basis}.",
+        "other-family": "The bring-up at sample {sample} selects {what}, which switches between "
+                        "the forwarded clock and DLV; the decode runs on through it.",
+        "warm-start": "The Warm Start at sample {sample} is framed at {what} columns, the count "
+                      "before the clock stopped: the capture holds no committed NumColumns.",
+        "no-configuration": "The capture configures no data port, so ports that were already "
+                            "running cannot be decoded; import the Visualizer config CSV.",
+        "csv-enables-no-port": "The config CSV enables no data port, so ports that were "
+                               "already running cannot be decoded.",
+        "csv-columns": "The config CSV places its data ports in {what}-column rows and the "
+                       "capture frames none, so its ports are not decoded.",
+        "csv-geometry": "The capture frames its first rows at {what} columns where {basis}: "
+                        "they are decoded at {what}, and a pin on the region sets the CSV's "
+                        "count.",
+        "unknown-field": "{what}: {basis}.",
+        "settling": "The samples of {what} from sample {sample} may be wrong ({basis} of "
+                    "them): the capture joined the port running, and its descrambler settles "
+                    "on the wire's bits.",
+        "no-audio": "{what} runs enabled from sample {sample}, but {basis}.",
+        "low-rate": "{what} is decoded from sample {sample} at {basis} samples per UI of the "
+                    "recovered PHY3 clock, below 3: its data columns may be mis-sampled at "
+                    "that rate.",
+    }
+
+    #: The guess sites a capture that opens with a Cold Start makes moot: no port runs before it.
+    _MOOT_AFTER_A_COLD_START = frozenset({"no-configuration"})
+
+    def _warn_guesses(self) -> None:
+        """Warn (import_notes) for each decision the decode took without evidence
+        (Decoder.guesses(), one note per site wording in _GUESS_NOTES), except a site
+        _MOOT_AFTER_A_COLD_START names on a capture that opens with one. A site gets at
+        most _GUESSED_FRAMING_SHOWN notes, then one counting the rest. A generated demo
+        capture has no user file to warn about."""
         if (self.source or {}).get("type") == "demo":
             return
-        withheld = getattr(self.decoder, "withheld_samples", None)
-        rows = [r for r in (withheld() if withheld else []) if int(r["samples"]) > 0]
-        if not rows:
-            return
         from . import import_notes
-        streams = import_notes.listed([
-            f"device {int(r['device'])} DP{int(r['dp'])} channel {int(r['channel'])} "
-            f"({int(r['samples'])} sample{'s' if int(r['samples']) != 1 else ''})"
-            for r in rows], 3)
-        import_notes.warn(self.source_label(),
-                          f"the first samples of {streams} are not shown: the capture starts "
-                          "with the port running, and its descrambler recovers them from a "
-                          "state set before the capture.")
+        cold = self.link_control.sequence == "cold"
+        shown: Dict[str, int] = {}
+        guesses = list(self.decoder.guesses())
+        for g in guesses + self._link_guesses(guesses):
+            site = g["site"]
+            if cold and site in self._MOOT_AFTER_A_COLD_START:
+                continue
+            shown[site] = shown.get(site, 0) + 1
+            if shown[site] <= self._GUESSED_FRAMING_SHOWN:
+                import_notes.warn(self.source_label(), self._GUESS_NOTES[site].format(**g))
+        for site, n in shown.items():
+            if n > self._GUESSED_FRAMING_SHOWN:
+                import_notes.warn(self.source_label(),
+                                  f"{n - self._GUESSED_FRAMING_SHOWN} more decisions of the "
+                                  f"kind above ({site}) were taken without evidence.")
 
-    def _warn_guessed_framing(self) -> None:
-        """Warn (import_notes) for each place the decode framed a known column count without
-        a CRC-valid command to confirm where Column 0 is: it was taken at the window's first
-        rising edge there, a guess. Each column count a resync's blind detector adopted with
-        no commit to set it (guessed_width_changes, the first few by name) is warned about
-        too. A generated demo capture has no user file to warn about."""
-        if (self.source or {}).get("type") == "demo":
-            return
-        from . import import_notes
-        changes = list(self.decoder.guessed_width_changes())
-        for sample, old, new in changes[:self._GUESSED_FRAMING_SHOWN]:
-            import_notes.warn(self.source_label(),
-                              f"The column count changed from {int(old)} to {int(new)} at "
-                              f"sample {int(sample)} without a commit; the framing from there "
-                              f"is a guess.")
-        if len(changes) > self._GUESSED_FRAMING_SHOWN:
-            import_notes.warn(self.source_label(),
-                              f"{len(changes) - self._GUESSED_FRAMING_SHOWN} more column-count "
-                              f"changes without a commit; the framing after each is a guess.")
-        samples = [int(x) for x in self.decoder.guessed_framing_samples()]
-        if not samples:
-            return
-        shown = ", ".join(str(x) for x in samples[:self._GUESSED_FRAMING_SHOWN])
-        more = len(samples) - self._GUESSED_FRAMING_SHOWN
-        where = f"sample {shown}" if len(samples) == 1 else f"samples {shown}"
-        if more > 0:
-            where += f" and {more} more"
-        import_notes.warn(self.source_label(),
-                          f"Column 0 was placed without a CRC-valid command to confirm it at "
-                          f"{where}; the framing there is a guess.")
+    def _link_guesses(self, native: List[dict]) -> List[dict]:
+        """The link-control decisions the render loop notes beside the decode's (`native`):
+        a DLV column count measured at a join (`dlv_detected`) that frames the first section
+        (no pin and no CSV sets it) and that no NumColumns commit the decode follows in its
+        stretch confirms, whatever its CRC-valid commands, unless the
+        decode recorded the join's row phase as a guess (`dlv-lock`), which says so; and each
+        bring-up of the other family than the capture's (`_family`), the first included,
+        which the decode does not follow (`link_controls`)."""
+        out = []
+        pick = self.dlv_detected
+        if self.is_dlv and pick is not None and self._columns_measured() and not any(
+                g["site"] == "dlv-lock" for g in native):
+            out.append({"site": "dlv-columns", "sample": self._dlv_join,
+                "what": f"{pick.columns} columns",
+                "basis": f"no NumColumns commit the decode follows confirms it, and "
+                         f"{pick.valid} CRC-valid command(s) decode at it"})
+        dlv = self.is_dlv
+        out += [{"site": "other-family", "sample": _start_pulse(r), "what": r.phy_name,
+                 "basis": ""}
+                for r in [self.link_control] + self._later_bringups()
+                if r.phy_name is not None and (r.phy_name == "PHY3") != dlv]
+        return out
+
+    def _columns_measured(self) -> bool:
+        """Whether the first section frames at the measured pick's count alone: no pin and no
+        CSV sets it (its source is the wire), and the decode follows no NumColumns commit
+        before its first restart (no section there frames at another count than the one
+        before it)."""
+        segs = self.segments
+        if not segs or self.forced_column_sections.get(0) or segs[0].get("config_source") != "wire":
+            return False
+        end = next((i for i, g in enumerate(segs) if g.get("restart")), len(segs))
+        return not any(int(segs[i]["column_count"]) != int(segs[i - 1]["column_count"])
+                       for i in range(1, end))
 
     def _decode_checking_bringup(self, settings, decoder_ready=None) -> None:
         """Decode, then drop any detected bring-up the decode contradicts: the first
@@ -577,25 +722,42 @@ class Session:
         it. A real bring-up precedes audio mode, so no CRC-valid command (CRC-16: not by
         chance) decodes inside one.
 
-        A Warm Start restarts a Link that went inactive, so one is also dropped when the Link
-        was in audio mode up to its start pulse with no clock stop between
-        (`_audio_mode_before`).
-
-        A detection that names a PHY or a Safe-Lock width also STEERS the decode (the PHY3
-        path, a column seed). So a rejected one that steered is decoded again without it,
-        and one that steered the decode into no valid command at all, which leaves nothing
-        to contradict it, is checked by decoding without it once: kept if that finds no
-        valid command inside it either. A genuine bring-up decodes valid commands after it,
-        so it never pays the extra decode."""
+        A detection also STEERS the decode: the PHY3 path, a column seed, the start kind,
+        the clock pauses it accounts for (every input `_BringupInputs` holds). So a rejected
+        one is decoded again without it whenever the inputs a decode prepared without it
+        would run with differ from the kept decode's (the later bring-ups found after it
+        among them, as the restart and resume points they set), and one that steered the
+        decode into no valid command at all, which leaves
+        nothing to contradict it, is checked by decoding without it once: kept if that finds
+        no valid command inside it either. A genuine bring-up decodes valid commands after
+        it, so it never pays the extra decode."""
+        from . import import_notes
         lc = self._link_control
         before = (settings.forced_column_count, self._forced_column_count, settings.dlv,
                   settings.cds_horizontal_start, self._dlv_forced, self.capture,
                   self.dlv_detected)
 
-        def restore() -> None:
-            (settings.forced_column_count, self._forced_column_count, settings.dlv,
-             settings.cds_horizontal_start, self._dlv_forced, self.capture,
+        def restore(target=settings) -> None:
+            (target.forced_column_count, self._forced_column_count, target.dlv,
+             target.cds_horizontal_start, self._dlv_forced, self.capture,
              self.dlv_detected) = before
+
+        def changes(first: Optional[LinkControlResult] = None) -> bool:
+            # Whether a decode prepared with the first bring-up taken (or `first`) runs with
+            # other inputs than the kept one: prepared on a copy of `settings`, with the
+            # Session's attributes put back after and the preparation's notes dropped (the
+            # decode kept raised them, and a decode that follows raises them again).
+            kept = dict(self.__dict__)
+            scratch = _settings_copy(settings)
+            try:
+                with import_notes.collect():
+                    restore(scratch)
+                    if first is not None:
+                        take_first(first)
+                    return self._prepare_decode(scratch) != self._decoded_bringup
+            finally:
+                self.__dict__.clear()
+                self.__dict__.update(kept)
 
         def take_first(first: LinkControlResult) -> None:
             # The later bring-ups are looked for after the first one's audio start, so they
@@ -606,18 +768,14 @@ class Session:
         self._decode_with(settings, decoder_ready)
         if lc is None or lc.sequence == "none":
             return
-        steered = bool(lc.phy_name or lc.safe_lock_columns)
         inside = self._valid_commands_inside(lc)
-        up = "" if inside else self._audio_mode_before(lc)
-        if inside or up:
-            used = [(r.sequence, r.audio_start_sample) for r in self.link_controls[1:]]
-            take_first(self._no_bringup(lc, inside) if inside else self._link_was_up(lc, up))
-            found = [(r.sequence, r.audio_start_sample) for r in self.link_controls[1:]]
-            if steered or found != used:
+        if inside:
+            take_first(self._no_bringup(lc, inside))
+            if changes():
                 restore()
                 self._decode_with(settings, decoder_ready)
             return
-        if steered and not any(c.get("crc_valid") for c in self.commands):
+        if not any(c.get("crc_valid") for c in self.commands) and changes(LinkControlResult()):
             restore()
             take_first(LinkControlResult())                # decode as if there were none
             self._decode_with(settings, decoder_ready)
@@ -694,7 +852,9 @@ class Session:
 
     def _valid_commands_inside(self, lc) -> int:
         """CRC-valid commands decoded inside a detected bring-up: from its first non-Idle
-        phase to its audio start, or to the end of its last phase where it has none. Traffic
+        phase to where audio mode begins (its audio start, or the first clock edge after its
+        PhyStart when that is earlier: Man_tPhyStart may be shorter than nominal), or to the
+        end of its last phase where it has none. Traffic
         BEFORE a Bus Reset is a bus that was running and then reset, which is real, so it
         does not count. A structural test, not a timing one: a genuine bring-up with
         out-of-spec timing (which the timing checks exist to report) is kept."""
@@ -703,42 +863,9 @@ class Session:
         end = int(lc.audio_start_sample or 0)
         if not end:
             end = max((int(sec["end"]) for sec in phases), default=0)
+        elif lc.phystart_sample is not None:
+            end = min(end, self._restart_sample(lc))
         return self._valid_command_count(start, end)
-
-    def _audio_mode_before(self, lc) -> str:
-        """For a detected Warm Start, what shows the Link in audio mode from the last clock
-        stop (a clock-line gap longer than LINK_IDLE_MIN_US) to its start pulse: a CRC-valid
-        command starting there, or more clock edges there than START_PULSE_MAX_EDGES, more
-        than the link-control pulses before a start pulse make. "" when nothing does, and for
-        any other sequence: traffic before a Cold Start's Bus Reset is a running bus that
-        was reset."""
-        if lc.sequence != "warm":
-            return ""
-        rise = next((int(sec["start"]) for sec in (lc.sections or [])
-                     if sec.get("name") == "Warm Start"), None)
-        if rise is None:
-            return ""
-        ce = np.asarray(self.capture.clock_edges)
-        k = int(_searchsorted(ce, rise, side="left"))
-        before = np.append(ce[:k].astype(np.int64), np.int64(rise))
-        min_gap = int(LINK_IDLE_MIN_US * float(self.capture.sample_rate_hz) / 1e6)
-        stops = np.flatnonzero(np.diff(before) > min_gap)
-        first = int(stops[-1]) + 1 if stops.size else 0
-        since = int(before[first])
-        valid = next((int(c["start_sample"]) for c in self.commands if c.get("crc_valid")
-                      and since <= int(c.get("start_sample", 0)) < rise), None)
-        if valid is not None:
-            return f"a CRC-valid command at sample {valid:,}"
-        if k - first > START_PULSE_MAX_EDGES:
-            return f"{k - first:,} clock edges"
-        return ""
-
-    @staticmethod
-    def _link_was_up(lc, evidence: str) -> LinkControlResult:
-        return LinkControlResult(
-            note=f"A {lc.sequence} start was detected from the edges but the Link was in "
-                 f"audio mode up to it with no clock stop between ({evidence}), so the "
-                 f"capture has no bring-up (it starts in audio mode).")
 
     @staticmethod
     def _no_bringup(lc, inside: int) -> LinkControlResult:
@@ -749,12 +876,13 @@ class Session:
 
     # ---- audio (columnar) ----
     _AUDIO_FIELDS = ("device", "dp", "channel", "sample_size", "value",
-                     "index", "start_sample", "end_sample", "flow_mode", "drq_sample")
+                     "index", "start_sample", "end_sample", "flow_mode", "drq_sample",
+                     "transport_row")
     _AUDIO_DTYPES = {"device": np.int32, "dp": np.int32, "channel": np.int32,
                      "sample_size": np.int32, "value": np.uint32,
                      "index": np.uint64, "start_sample": np.uint64,
                      "end_sample": np.uint64, "flow_mode": np.int32,
-                     "drq_sample": np.uint64}
+                     "drq_sample": np.uint64, "transport_row": np.int64}
 
     def _build_audio_columns(self) -> Dict[str, np.ndarray]:
         """Audio as a dict of parallel NumPy arrays, from the core's `audio_columns()`."""
@@ -774,13 +902,15 @@ class Session:
         es = self._audio_cols.get("end_sample")
         self.audio_count: int = int(self._audio_cols["dp"].shape[0])
         self.audio_end_sample: int = int(es.max()) if es is not None and es.size else 0
-        self._persist_results()
+        old = self.__dict__.get("_audio_store")
+        if old is not None:                  # a new list: a failed re-decode restores the old
+            self._replaced_stores = [*self.__dict__.get("_replaced_stores", ()), old]
+        self._audio_store: Optional[Any] = None   # an AudioStore, built by audio_store()
 
-    # ---- the on-disk results of a large capture (store.results_store) ----
-    #: A decode whose audio columns take more bytes than this keeps its results on disk: the
-    #: audio stores it makes use the memmap backend, and its commands are written as a
-    #: Parquet command table, both in a temp directory removed with the Session. Equal to the
-    #: memory watchdog's minimum free-memory floor (saleae_sal._DECODE_FLOOR_MIN).
+    # ---- a large capture's audio on disk ----
+    #: A decode whose audio columns take more bytes than this keeps its audio store's
+    #: per-sample arrays in files of a scratch folder (`audio_store`). Equal to the memory
+    #: watchdog's minimum free-memory floor (saleae_sal._DECODE_FLOOR_MIN).
     LARGE_CAPTURE_AUDIO_BYTES = 1 << 30
 
     @property
@@ -788,91 +918,28 @@ class Session:
         """True when the decode's audio columns exceed LARGE_CAPTURE_AUDIO_BYTES."""
         return self.audio_count * _AUDIO_ROW_BYTES > self.LARGE_CAPTURE_AUDIO_BYTES
 
-    def _results_store(self):
-        """The Session's ResultsStore, made on first use."""
-        store = self.__dict__.get("_results")
-        if store is None or store.closed:
-            from .store.results_store import ResultsStore
-            store = self._results = ResultsStore()
-        return store
-
-    @property
-    def results_dir(self) -> Optional[str]:
-        """The directory a large capture's results are kept in, or None when there is none."""
-        store = self.__dict__.get("_results")
-        return None if store is None or store.closed else store.path
-
-    def _persist_results(self) -> None:
-        """For a large capture, write the decode's commands as a command table
-        (`commands_path`); otherwise record that there is none."""
-        self._commands_path: Optional[str] = (
-            self._results_store().save_commands(self.commands) if self.large_results else None)
-
-    @property
-    def commands_path(self) -> Optional[str]:
-        """The Parquet command table of a large capture's decode, or None. A table a later
-        decode replaced (one a failed re-decode wrote over) is written again."""
-        path = self.__dict__.get("_commands_path")
-        if path is not None and not os.path.exists(path):
-            path = self._commands_path = self._results_store().save_commands(self.commands)
-        return path
-
-    def commands_table(self):
-        """The decoded commands as an Arrow table (store.command_store.SCHEMA): read from
-        `commands_path` for a large capture, built from `commands` otherwise."""
-        from .store import command_store
-        path = self.commands_path
-        if path is not None:
-            return command_store.load_commands(path)
-        return command_store.commands_to_table(self.commands)
-
     def close(self) -> None:
-        """Release the Session's on-disk results: close each audio store it made with the
-        memmap backend and remove the results directory, release the results an adopted
-        re-decode replaced (`release_replaced`), and remove the upgrade temp copy of the
-        config CSV it owns (`_release_config_tmp`). The Session's in-memory results stay
-        usable; an audio store it made is not, nor is a re-decode. Safe to call more than
-        once."""
-        _release_results(self.__dict__.get("_results"), self.__dict__.get("_mapped_stores"))
+        """Close the decode's audio store and every store a re-decode replaced
+        (`release_replaced`). A store closed here raises on use; arrays taken from it still
+        read. The Session's in-memory results stay usable, and `audio_store()` builds a new
+        store. Safe to call more than once."""
+        store = self.__dict__.pop("_audio_store", None)
+        if store is not None:
+            store.close()
         self.release_replaced()
-        self._commands_path = None
-        self._release_config_tmp()
-
-    def _release_config_tmp(self) -> None:
-        """Remove the upgrade temp copy of the config CSV this Session owns. A fork does not
-        own the copy it shares with its Session; a Session closed while a fork sharing its
-        copy is open hands the copy to that fork, whose re-decode still reads it."""
-        d = self.__dict__
-        tmp = d.get("_config_csv_tmp")
-        if d.get(_FORK_PARENT) is not None:
-            parent = d[_FORK_PARENT]()
-            if parent is not None:
-                parent.__dict__.get(_FORKS, set()).discard(self)
-        if not tmp or tmp == d.get(_FORK_CONFIG_TMP):
-            return
-        d["_config_csv_tmp"] = None
-        heir = next((f for f in list(d.get(_FORKS) or ())
-                     if f.__dict__.get(_FORK_CONFIG_TMP) == tmp), None)
-        if heir is not None:
-            heir.__dict__[_FORK_CONFIG_TMP] = None
-            heir.__dict__[_FORK_PARENT] = None
-            return
-        self._discard_config_tmp(tmp)
 
     def release_replaced(self) -> None:
-        """Release the on-disk results each adopted re-decode replaced (`adopt`): close the
-        audio stores made over them and remove their directories. Call it once nothing
-        reads an audio store the Session made before the adoption. Safe to call more than
-        once."""
-        replaced = self.__dict__.pop("_replaced_results", None) or ()
-        for results, mapped in replaced:
-            _release_results(results, mapped)
+        """Close the audio stores a re-decode replaced (`_redecode`, `adopt`). A store closed
+        here raises on use; arrays taken from it still read. Call it once nothing reads a
+        store the Session made before the re-decode. Safe to call more than once."""
+        for store in self.__dict__.pop("_replaced_stores", None) or ():
+            store.close()
 
     def audio_columns(self) -> Dict[str, np.ndarray]:
         """The decoded audio as columnar NumPy arrays (the fast path the audio
         store consumes), one per name in `_AUDIO_FIELDS` with the dtype `_AUDIO_DTYPES`
         gives it: device, dp, channel, sample_size, value, index, start_sample,
-        end_sample, flow_mode and drq_sample."""
+        end_sample, flow_mode, drq_sample and transport_row."""
         return self._audio_cols
 
     @property
@@ -899,27 +966,35 @@ class Session:
 
     @property
     def link_controls(self) -> List[LinkControlResult]:
-        """Every link bring-up the decode follows: `link_control` first (sequence 'none'
-        when the capture starts in audio mode), then each later start sequence after the
-        Link went inactive (decode_link_controls), at each of which the decode restarts
-        (`_restart_points`). Lazy + cached, and computed with the decode in __init__, so the
-        gap search runs in the load worker rather than on the GUI thread.
+        """The capture's link bring-ups: `link_control` first, of either family (sequence
+        'none' when the capture starts in audio mode), then each later start sequence after
+        the Link went inactive (decode_link_controls) that the decode follows, restarting at
+        it (`_restart_points`). Lazy + cached, and computed with the decode in __init__, so
+        the gap search runs in the load worker rather than on the GUI thread.
 
-        Only bring-ups of the decode's PHY family, or naming no PHY, are listed: PHY3 ones
-        on a DLV decode, PHY1 and PHY2 ones on an FBCSE one. A bring-up of the other family
+        A later bring-up is listed only when it is of the decode's PHY family or names no
+        PHY: PHY3 ones on a DLV decode, PHY1 and PHY2 ones on an FBCSE one. The first is
+        listed whatever its family; the decode frames on the capture's family (`_family`)
+        and does not follow a first bring-up of the other. A bring-up of the other family
         would switch the decode between the forwarded clock and the recovered one, while the
         sample source, the UI index every sample maps through and the Capture pane's drawing
         are each fixed per capture; so the decode runs on through it in the old geometry,
         and nothing presents it as a restart: not the Timeline, the Bus Grid or the register
         replay."""
+        # The first is read live: a rejected bring-up replaces it after the first decode.
+        dlv = self.is_dlv
+        later = [r for r in self._later_bringups()
+                 if r.phy_name is None or (r.phy_name == "PHY3") == dlv]
+        return [self.link_control] + later
+
+    def _later_bringups(self) -> List[LinkControlResult]:
+        """Every later bring-up decode_link_controls finds after `link_control`, of either
+        family. Cached until the first bring-up changes."""
         found = getattr(self, "_later_link_controls", None)
         if found is None:
             found = self._later_link_controls = decode_link_controls(
                 self.capture, first=self.link_control)[1:]
-        # The first is read live: a rejected bring-up replaces it after the first decode.
-        dlv = self.is_dlv
-        later = [r for r in found if r.phy_name is None or (r.phy_name == "PHY3") == dlv]
-        return [self.link_control] + later
+        return found
 
     @staticmethod
     def _strip_start(r: LinkControlResult) -> int:
@@ -967,7 +1042,7 @@ class Session:
         at, at or before it, else 0. Keyed on the Bus Reset, not on the segment the restart
         opens: the bus is reset from there, while the decode has nothing to decode until
         the restart (the Link is inactive), so from the reset on the registers read their
-        reset values. The resets are fixed per decode (`_configure_source_for_phy`)."""
+        reset values. The resets are fixed per decode (`_configure_phy`)."""
         resets = getattr(self, "_replay_resets", [])
         i = len(resets) if sample is None else bisect.bisect_right(resets, int(sample))
         return resets[i - 1] if i else 0
@@ -989,10 +1064,22 @@ class Session:
     @property
     def is_dlv(self) -> bool:
         """True when this is a DLV (PHY3) capture — differential, recovered-clock, which
-        the Raw Capture view renders as one signal + a recovered bit clock. Either a
-        cold start selected PHY3, or a partial mid-stream capture was detected as a DLV
-        differential pair (`dlv=True`, see analysis.dlv_detect)."""
-        return self._dlv_forced or self.link_control.phy_name == "PHY3"
+        the Raw Capture view renders as one signal + a recovered bit clock: the caller
+        forced it (`dlv=True`), a bring-up names the capture's family (`_family`,
+        analysis.dlv_detect) DLV, or the pair test measured it DLV and the column pick ran
+        (`_autodetect_partial_dlv` forces it)."""
+        family = self._family()
+        return self._dlv_forced or (family.kind, family.basis) == ("DLV", "named")
+
+    def _family(self) -> Family:
+        """The capture's PHY family (`capture_family`) over the bring-ups as validated, found
+        once per capture and first bring-up."""
+        key = (self.capture, self.link_control)
+        cached = self.__dict__.get("_family_of")
+        if cached is None or cached[0][0] is not key[0] or cached[0][1] is not key[1]:
+            cached = self._family_of = (key, capture_family(
+                self.capture, [self.link_control] + self._later_bringups()))
+        return cached[1]
 
     # ---- the DLV recovered clock (dlv_clock.DlvClockAnalysis, one per decode) ----
     PLL_UNLOCK_MISSING_THRESHOLD = dlv_clock.PLL_UNLOCK_MISSING_THRESHOLD
@@ -1017,31 +1104,52 @@ class Session:
     def _rec_syncs_cache(self, value) -> None:
         self._dlv_clock.row_syncs_cache = value
 
+    def _new_clocks(self, settings) -> None:
+        """Drop the previous decode's clocks and the UI statistics read from them: the row
+        clock is rebuilt on its next read, and each DLV analysis query is given that clock
+        (`row_clock`), so the analysis holds no reference to this or any other session."""
+        self._row_clock_memo: Optional[Tuple[Any, list, RowClock]] = None
+        self._ui_stats: Optional[Tuple[Any, List[dict]]] = None
+        self._dlv_clock = dlv_clock.DlvClockAnalysis(self.capture, settings, self._source)
+
+    @property
+    def row_clock(self) -> RowClock:
+        """The decode's row clock (row_clock.py): every sample, UI, row and segment
+        conversion goes through it. Built once per decode and segment list, from the DLV
+        source's row log or the capture's clock edges."""
+        memo = self.__dict__.get("_row_clock_memo")
+        if memo is None or memo[0] is not self.decoder or memo[1] is not self.segments:
+            log = self._source.row_log() if self.is_dlv else None
+            memo = (self.decoder, self.segments,
+                    RowClock.of(self.segments, self.column_count, self.capture, log))
+            self._row_clock_memo = memo
+        return memo[2]
+
     def recovered_clock(self):
         """For a DLV capture, the recovered clock: (row_sync_samples ndarray, ui_samples
         float); None for FBCSE. See DlvClockAnalysis.recovered_clock."""
-        return self._dlv_clock.recovered_clock()
+        return self._dlv_clock.recovered_clock(self.row_clock)
 
     def _rsp_analysis(self):
         """(rsp, missing, ui) for a DLV capture, cached. See DlvClockAnalysis.rsp_analysis."""
-        return self._dlv_clock.rsp_analysis()
+        return self._dlv_clock.rsp_analysis(self.row_clock)
 
     def missing_rsp_samples(self, lo_sample: int, hi_sample: int,
                             max_marks: int = 4000) -> np.ndarray:
-        """DLV Row Sync Points in [lo, hi] whose opening 0→1 (S0→S1) edge is MISSING on
+        """DLV Row Sync Points in [lo, hi) whose opening 0→1 (S0→S1) edge is MISSING on
         the wire, at the expected edge position. Empty for FBCSE / when too dense to draw."""
-        return self._dlv_clock.missing_rsp_samples(lo_sample, hi_sample, max_marks)
+        return self._dlv_clock.missing_rsp_samples(self.row_clock, lo_sample, hi_sample, max_marks)
 
     @property
     def pll_missing_rsp_count(self) -> int:
         """Total DLV Row Sync Points whose opening 0→1 edge is missing (0 for FBCSE)."""
-        return self._dlv_clock.missing_rsp_count
+        return self._dlv_clock.missing_rsp_count(self.row_clock)
 
     @property
     def pll_unlocked(self) -> bool:
         """True when a DLV capture has more than PLL_UNLOCK_MISSING_THRESHOLD missing
         Row-Sync edges — the recovered clock did not stay locked to the row cadence."""
-        return self._dlv_clock.pll_unlocked
+        return self._dlv_clock.pll_unlocked(self.row_clock)
 
     @property
     def has_bringup(self) -> bool:
@@ -1054,7 +1162,7 @@ class Session:
         A capture that starts mid-row anchors at row_base > 0 (the leading partial row
         bumps the decoder's counter); subtract this to display 0-based row numbers so
         the first row reads as 0 across the UI (bus grid, command table)."""
-        return int(self.segments[0]["row_base"]) if self.segments else 0
+        return self.row_clock.segments[0].row_base
 
     def display_row(self, bus_row) -> int:
         """0-based display row for an internal bus row (see zero_based_row)."""
@@ -1132,46 +1240,59 @@ class Session:
             self._redecode()
 
     def _autodetect_partial_dlv(self, settings) -> None:
-        """Mark this a DLV capture when it's a mid-stream differential pair with no
-        cold-start PHY-select (dlv_clock.detect_partial_dlv), so every source (.sal / .bin /
-        CSV / workspace reopen) routes through the recovered-clock path, with the pair
-        flipped when it was swapped. No-op when DLV was forced by the caller or the cold
-        start already named PHY3."""
-        if self._dlv_forced or self.link_control.phy_name == "PHY3":
+        """Decide the capture's family (`capture_family`) and, for a DLV capture, its
+        orientation and column seed, once per capture, before the decode. DP's channel is
+        the start pulses' when the capture holds one, else the column pick's; the capture is
+        exchanged once when DP is on its data channel (`dlv_clock.oriented`). A family the
+        pair test measured is seeded with the pick's count (`dlv_clock.detect_partial_dlv`);
+        a named one with its bring-up's Safe-Lock count. A caller's forced column count wins
+        over the pick, which then seeds nothing. No-op when DLV was forced by the
+        caller, and a no-op decision when the first bring-up names PHY3 on the clock channel."""
+        if self._dlv_forced:
             return
-        found = dlv_clock.detect_partial_dlv(self.capture, self.source_label,
-                                             end=self._first_phy3_restart_stop())
-        if found is None:
+        bringups = [self.link_control] + self._later_bringups()
+        family = self._family()
+        if family.kind != "DLV":
             return
-        if found[0] is not self.capture:
-            self._later_link_controls = None       # found on the channels before the swap
-        self.capture, cols, inverted = found
+        swapped = next((r.lc_on_data_line for r in bringups if r.sequence != "none"), None)
+        named_first = family.basis == "named" and self.link_control.phy_name == "PHY3"
+        if named_first and not swapped:
+            return
+        pick = None
+        if family.basis == "measured":
+            found = dlv_clock.detect_partial_dlv(self.capture, self.source_label,
+                                                 *family.stretch, inverted=swapped)
+            if found is None:
+                return
+            capture, pick = found
+        else:
+            capture = dlv_clock.oriented(self.capture, bool(swapped), self.source_label)
+        if capture is not self.capture:
+            self.capture = capture
+            self._later_link_controls = None       # found on the channels before the exchange
+            lc = self._link_control
+            if lc is not None and lc.sequence != "none":
+                self._link_control = dataclasses.replace(lc, lc_on_data_line=False)
+        if named_first:
+            return
         self._dlv_forced = True
-        self._forced_column_count = cols
-        settings.forced_column_count = cols
-        # The detection is not a decode input: a reopen detects again from the capture.
-        self.dlv_detected = (cols, inverted)
-
-    def _first_phy3_restart_stop(self) -> Optional[int]:
-        """The first sample after the clock stopped before the first later PHY3 bring-up of a
-        capture that starts in audio mode, or None when there is none: the stretch before it
-        is the one a mid-stream DLV pair is detected in. Fills the `link_controls` cache."""
-        if self.link_control.sequence != "none":
-            return None
-        later = getattr(self, "_later_link_controls", None)
-        if later is None:
-            later = self._later_link_controls = decode_link_controls(
-                self.capture, first=self.link_control)[1:]
-        for r in later:
-            if r.phy_name == "PHY3" and r.clock_stop_sample is not None:
-                return int(r.clock_stop_sample) + 1
-        return None
+        if pick is not None and not self._caller_forced_columns:
+            self._forced_column_count = pick.columns
+            settings.forced_column_count = pick.columns
+            # The detection is not a decode input: a reopen detects again from the capture.
+            self.dlv_detected = pick
+            self._dlv_join = family.stretch[0]
 
     def _dlv_columns(self) -> int:
-        """The column count a DLV decode seeds its recovered clock with: the forced count
-        (a partial capture's blind detection), else the cold start's Safe-Lock count, else
-        4."""
-        return int(self._forced_column_count or self.link_control.safe_lock_columns or 4)
+        """The column count a DLV decode seeds its recovered clock with, and so derives the
+        row phase at: the caller's forced count, else the first section's pin (Force Column
+        Count), else a partial capture's blind detection (`dlv_detected`), else the cold
+        start's Safe-Lock count, else 4. A pin on the first section therefore decodes it as
+        the constructor's `forced_column_count` of the same count does."""
+        pick = self.dlv_detected
+        return int(self._caller_forced_columns or self.forced_column_sections.get(0)
+                   or (pick.columns if pick is not None else 0)
+                   or self.link_control.safe_lock_columns or 4)
 
     def _make_dlv_source(self):
         """A fresh DlvSampleSource for this capture from its audio start (0 for a partial
@@ -1180,39 +1301,36 @@ class Session:
         return dlv_clock.make_dlv_source(
             self.capture, int(self.link_control.audio_start_sample or 0), self._dlv_columns())
 
-    def _symbol_source(self, seg: Optional[dict] = None):
-        """(source, dlv, cds_column) for the CDS symbol re-decode. DLV needs the recovered-
-        clock source + Column-2 plain-NRZ CDS. Crucially it reuses the ALREADY-RUN main
-        decode source (self._source), not a fresh one: only after the DLL has run does it
-        hold the per-row (edge, UI) log its geometry-aware Seek needs — a fresh source would
-        fall back to uniform seek math that ignores the Column-0 phase offset and mis-frames
-        (empty/garbage symbols). This mirrors how bit_samples_window seeks the same source;
-        both re-Seek per call, so sharing is safe (the streaming decode has finished). FBCSE
-        seeks a fresh, stateless source. DLV callers must pass start_ui > 0 (the seek path);
-        the segment Column-0 UI is always > 0, so symbols()/around()/before() satisfy this."""
+    def _symbol_source(self, seg: Segment):
+        """(source, dlv, cds_column) for the CDS symbol re-decode of segment `seg`. DLV needs
+        the recovered-clock source + plain-NRZ CDS at the segment's CDS column, and reuses the
+        ALREADY-RUN main decode source (self._source): only after its run does it hold the
+        row log its Seek needs. The rule for a source handed out this way: a window read
+        needs a source whose run finished, one window read runs at a time, and the record it
+        reads was frozen at the end of the run. FBCSE seeks a fresh, stateless source."""
         if self.is_dlv:
             return self._source, True, self._seg_cds(seg)
         return self.capture.sample_source(), False, 0
 
-    def _seg_cds(self, seg: Optional[dict]) -> int:
+    def _seg_cds(self, seg: Segment) -> int:
         """The CDS column of a decode segment: 0 for FBCSE; for DLV the CDS_HorizontalStart
-        in effect there (its reset value, 2, until a commit moves it)."""
-        if seg is not None and "cds_column" in seg:
-            return int(seg["cds_column"])
-        return int(self._cds_horizontal_start)
+        in effect there (its reset value, 2, until a commit moves it), and the session's when
+        the decode has no segment."""
+        return seg.cds if self.segments else int(self._cds_horizontal_start)
 
     def cds_column_at(self, sample: Optional[int] = None) -> int:
         """The CDS column of the region under `sample` (the first region without one)."""
-        seg = None
-        if sample is not None:
-            seg = self._segment_for_sample(int(sample))
-        elif self.segments:
-            seg = self.segments[0]
-        return self._seg_cds(seg)
+        clock = self.row_clock
+        return self._seg_cds(clock.segments[0] if sample is None else clock.segment_of(sample))
 
-    def _configure_source_for_phy(self, settings) -> object:
-        """Build the decoder's sample source for this capture's PHY and set the matching
-        DLV fields on `settings`; returns the source.
+    def _source_for_phy(self) -> object:
+        """The decoder's sample source for this capture's PHY (`_configure_phy`)."""
+        return self._make_dlv_source() if self.is_dlv else self.capture.sample_source()
+
+    def _configure_phy(self, settings) -> "_BringupInputs":
+        """Set every field of `settings` the bring-ups and the PHY decide: the restart and
+        resume points, the column seed, the DLV fields and the start kind; returns what a
+        decode of `settings` from `_source_for_phy` runs with (`_decode_inputs`).
 
         PHY3 (DLV) has no forwarded clock: a DlvSampleSource recovers the bit clock over
         the DP wire STARTING at audio_start (so the virtual PLL locks to the DLV Row-Sync
@@ -1222,7 +1340,7 @@ class Session:
         (_redecode), so a DLV session never silently reverts to FBCSE framing when a
         scrambler / hub-depth / register what-if / config-CSV change re-runs the decode."""
         self._cds_horizontal_start = 0             # DLV CDS column (0 = FBCSE, CDS at Col 0)
-        cap = self.capture
+        settings.starts_at_cold_start = self._starts_at_cold_start()
         settings.restart_points = self._restart_points()
         settings.resume_points = [] if self.is_dlv else clock_resumes(self.capture,
                                                                       self.link_controls)
@@ -1233,28 +1351,16 @@ class Session:
             cols = self._dlv_columns()
             self._cds_horizontal_start = dlv_clock.configure_dlv(settings, cols)
             self._forced_column_count = cols
-            return self._make_dlv_source()
-        # FBCSE (PHY1/PHY2): when the cold-start bring-up recovered the Safe-Lock column
-        # count, seed the decoder with it (unless a config CSV already pins the geometry).
-        # The snoop's NumColumns commits drive the count from there. Without the seed the
-        # blind column detector can mis-lock on the tightly-packed 4-column PHY1 layout
-        # (PCM interleaved right after the CDS), reading every other interval.
-        if self._caller_forced_columns:
-            # The caller's count outranks the Safe-Lock seed and a config CSV, as in
-            # api.decode: it is applied again here so no earlier seed survives.
-            self._forced_column_count = self._caller_forced_columns
-            settings.forced_column_count = self._caller_forced_columns
-        elif self._config_csv:
-            # A config CSV pins the geometry, so the Safe-Lock seed must be CLEARED, not
-            # merely skipped. It is sticky (stored on self by an earlier decode), and
-            # forcedColumnCount outranks the CSV in Decoder::run. Only the CSV-less path
-            # may seed it.
-            self._forced_column_count = 0
-            settings.forced_column_count = 0
-        elif self.link_control.safe_lock_columns:
-            settings.forced_column_count = int(self.link_control.safe_lock_columns)
-            self._forced_column_count = int(self.link_control.safe_lock_columns)
-        return cap.sample_source()
+            return self._decode_inputs(settings)
+        # FBCSE (PHY1/PHY2): the decode is seeded with the caller's count, else the Safe-Lock
+        # count the cold-start bring-up selected, else none: a config CSV's NumColumns then
+        # frames a capture that starts mid-stream (Decoder::run). The snoop's NumColumns
+        # commits drive the count from there. Each is applied afresh, so no earlier seed
+        # survives a re-decode.
+        seed = self._caller_forced_columns or int(self.link_control.safe_lock_columns or 0)
+        self._forced_column_count = seed
+        settings.forced_column_count = seed
+        return self._decode_inputs(settings)
 
     def _restart_points(self) -> List[tuple]:
         """The decoder's restart_points: one (restart, Safe-Lock columns, cold, inactive
@@ -1272,7 +1378,7 @@ class Session:
         """The first clock edge after `r`'s PhyStart (its nominal audio start when there is
         none): the UI the decoder restarts at."""
         if r.phystart_sample is not None:
-            ce = self.capture.clock_edges
+            ce = self.capture.edges("clock")
             i = int(_searchsorted(ce, int(r.phystart_sample), side="right"))
             if i < len(ce):
                 return int(ce[i])
@@ -1281,9 +1387,9 @@ class Session:
     # The inputs a re-decode reads that a setter writes first: mappings restored in place,
     # and values restored by assignment.
     _DECODE_INPUT_MAPS = ("forced_column_sections", "scrambler_overrides", "hub_depths",
-                          "register_overrides", "csv_sections", "_csv_section_cfg")
-    _DECODE_INPUT_VALUES = ("_config_csv", "_config_csv_tmp", "_csv_seed_key", "_ssp_row",
-                            "_ssp_from_sspa")
+                          "register_overrides", "csv_sections", "_csv_region",
+                          "_csv_section_cfg")
+    _DECODE_INPUT_VALUES = ("_csv", "_csv_seed_key", "_ssp", "_csv_unreported")
 
     @contextlib.contextmanager
     def _undone_on_failure(self, whole: bool = False):
@@ -1316,18 +1422,56 @@ class Session:
             raise
 
     def _redecode(self) -> None:
-        """Rebuild the decoder from the current settings + overrides and re-run."""
+        """Rebuild the decoder from the current settings + overrides and re-run; under
+        AUTO_SSP, decode once more when the decode's SSPA anchor differs from the one it
+        used (`_ssp_anchor_moved`). The guessed-framing warning is given once, for the
+        decode kept (`_framing_warning_after`)."""
+        with self._framing_warning_after():
+            self._redecode_kept()
+
+    def _decoder_settings(self):
+        """The DecoderSettings of the Session's current decode inputs."""
         settings = swi3score.DecoderSettings()
         settings.forced_column_count = self._forced_column_count
         settings.decode_audio = self._decode_audio
-        settings.config_csv_path = self._config_csv
-        settings.ssp_row = self._ssp_row
+        settings.config_text = self._config_text
+        settings.ssp_row = self._ssp_decode_row()
         settings.scrambler_overrides = [(int(d), int(p), 1 if on else 0)
                                         for (d, p), on in self.scrambler_overrides.items()]
         settings.hub_depth_overrides = [(d, v) for d, v in self.hub_depths.items() if v]
         settings.register_overrides = self._decode_register_overrides()
         settings.forced_column_sections = self._decode_forced_sections()
         settings.imported_config_sections = sorted(self._csv_section_cfg)
+        return settings
+
+    def _refresh_csvs(self) -> None:
+        """Read every imposed config CSV again (`ConfigCsvSource.current`): the sources a
+        decode reads now, and their changes added to `_csv_unreported`."""
+        changes = []
+        if self._csv is not None:
+            self._csv, change = self._csv.current()
+            changes.append(change)
+        regions = dict(self._csv_region)
+        for sect, src in self._csv_region.items():
+            if isinstance(src, ConfigCsvSource):
+                regions[sect], change = src.current()
+                changes.append(change)
+        if any(regions[k] is not self._csv_region[k] for k in regions):
+            self._csv_region = regions
+            self._csv_section_cfg = self._region_configs()
+        self._csv_unreported += tuple(c for c in changes if c is not None)
+
+    def _warn_csv_changes(self) -> None:
+        """Give the notes of each change in `_csv_unreported` (import_notes, under the file's
+        name); called for a decode that is kept."""
+        from . import import_notes
+        for change in self._csv_unreported:
+            for note in change.notes:
+                import_notes.warn(import_notes.source_name(change.path), note)
+        self._csv_unreported = ()
+
+    def _redecode_kept(self) -> None:
+        """_redecode's decodes, kept together or not at all."""
         # Rebuild the PHY-correct source (DLV needs the recovered-clock source + settings;
         # without this a DLV session silently reverts to FBCSE framing on re-decode).
         # A source, decoder or decode that fails, a decode the watchdog stops, or a failure
@@ -1335,30 +1479,33 @@ class Session:
         # leaves the previous decode in place: every attribute this method sets is put back
         # together, so the decoder and the source it reads by reference, its commands, audio
         # and register files stay one decode.
-        # A results store the failed decode made is removed with what it holds.
         attrs = dict(self.__dict__)
         try:
-            self._install_decode(settings)
+            self._refresh_csvs()
+            self._install_decode(self._decoder_settings())
+            if self._ssp_anchor_moved():
+                self._install_decode(self._decoder_settings())
         except BaseException:
-            made = self.__dict__.get("_results")
             self.__dict__.clear()
             self.__dict__.update(attrs)
-            if made is not None and made is not attrs.get("_results"):
-                made.close()
             raise
+
+    def _build_decoder(self, settings) -> None:
+        """The decoder of `settings` over the current source, and the SSP row it uses."""
+        self.decoder = swi3score.Decoder(self._source, settings)
+        self._ssp_used = settings.ssp_row
 
     def _install_decode(self, settings) -> None:
         """Build the source and decoder for `settings`, run it, and set every attribute the
         Session derives from it (_redecode's body)."""
-        self._source = self._configure_source_for_phy(settings)
-        self.decoder = swi3score.Decoder(self._source, settings)
+        self._decoded_bringup = self._configure_phy(settings)
+        self._source = self._source_for_phy()
+        self._build_decoder(settings)
         _announce(self.decoder)                  # to an `announcing_decoders` caller
         run_watched(self.decoder)
-        self._dlv_clock = dlv_clock.DlvClockAnalysis(self.decoder, self.capture, settings,
-                                                     self._source)
+        self._new_clocks(settings)
         if not self._framing_warning_deferred:
-            self._warn_guessed_framing()
-            self._warn_withheld_audio()
+            self._warn_guesses()
         self.commands = self.decoder.commands()
         self._rel_cmds: Optional[list] = None    # invalidate config-command cache
         self._eff_sorted: Optional[tuple] = None  # invalidate effective-sample sort cache
@@ -1376,8 +1523,13 @@ class Session:
 
     @property
     def config_csv(self) -> str:
-        """The normalized global config CSV path the decode uses, or ''."""
-        return self._config_csv
+        """The path of the global config CSV applied, as the user named it, or ''."""
+        return self._csv.path if self._csv is not None else ""
+
+    @property
+    def _config_text(self) -> Optional[str]:
+        """The text the decode reads of the global config CSV, or None."""
+        return self._csv.text if self._csv is not None else None
 
     def apply_config_csv(self, path: Optional[str]) -> None:
         """Impose a Visualizer config CSV on the ALREADY-OPEN capture (no reopen) and
@@ -1388,7 +1540,12 @@ class Session:
         ConfigCsvImporter.apply."""
         ConfigCsvImporter(self).apply(path)
 
-    _discard_config_tmp = staticmethod(ConfigCsvImporter.discard_tmp)
+    def config_csv_column_count(self) -> int:
+        """The column count the decode frames the global config CSV in, or 0 when there is
+        none or it states none it can read (ConfigCsvImporter.column_count)."""
+        text = self._config_text
+        return ConfigCsvImporter.column_count(text) if text else 0
+
     _csv_writes_replay = staticmethod(ConfigCsvImporter.writes_replay)
 
     def _reload_csv_seed(self) -> None:
@@ -1432,86 +1589,112 @@ class Session:
         end = int(points[0][3] or points[0][0])
         return [c for c in self.commands if int(c["start_sample"]) < end]
 
-    def lock_ssp_from_sspa(self) -> bool:
-        """A partial capture has no setup commit, so the data ports' SSP was never on the
-        wire and interval > 1 ports decode at an arbitrary phase (1/N rows correct). If an
-        SSPA IS present it announces a real SSP, so use it as the anchor — and apply it
-        BACKWARDS as well as forwards.
+    def _sspa_anchor(self) -> int:
+        """The bus row AUTO_SSP anchors the data ports at in the current decode
+        (`_sspa_anchor_read`), read once per decoder."""
+        memo = self._ssp_anchor_of
+        if memo is None or memo[0] is not self.decoder:
+            memo = self._ssp_anchor_of = (self.decoder, self._sspa_anchor_read())
+        return memo[1]
 
-        Backwards matters because the decoder's own SSPA handling only re-anchors from the
-        row it fires on: everything BEFORE the first SSPA still decodes at the arbitrary
-        phase. The manual-SSP path phases every port from the decode's first UI, SSPs
-        recurring every pattern period (CPayloadEngine::AnchorBeforeSsp), so the whole
-        capture decodes at the SSPA's phase; a sample in flight at the first UI, and a
-        scrambled channel's samples before its descrambler settles, are not emitted.
+    def _sspa_anchor_read(self) -> int:
+        """The bus row AUTO_SSP anchors the data ports at in the current decode: the first
+        SSPA's Stream Sync Point (`sspa_ssp_row`) when a config CSV supplies the ports of
+        the section the decode starts in and the wire commits no sync point of its own
+        (`_wire_supplies_an_ssp`), else -1, the decode start.
 
-        No-op (returns False) when an explicit SSP row is already set, when the wire
-        supplies its own SSP, when there is no SSPA, or when there is no audio to re-phase.
-        Returns True if it changed the anchor and re-decoded."""
-        if self._ssp_row >= 0 and not self._ssp_from_sspa:
-            return False                      # an explicit / persisted choice wins
-        if self._wire_supplies_an_ssp():
-            return False                      # a commit already anchored the ports
-        if not self._config_csv:
-            return False                      # no imposed geometry -> nothing to re-phase
+        A capture that starts after its setup commit has no SSP on the wire, so ports of
+        interval > 1 decode at an arbitrary phase; an SSPA announces a real one. Fed through
+        the manual-SSP path it phases every port from the decode's first UI, SSPs recurring
+        every pattern period (CPayloadEngine::AnchorBeforeSsp), so the rows before the
+        SSPA decode at its phase too; a sample in flight at the first UI is not emitted, and
+        a scrambled channel's samples before its descrambler settles are counted as
+        settling."""
+        if self._wire_supplies_an_ssp() or not self._csv_starts_the_decode():
+            return -1
         row = self.sspa_ssp_row()
-        if row is None or row == self._ssp_row:
-            return False
-        with self._undone_on_failure():
-            self._ssp_row = int(row)           # NOT _store_ssp_row: this is DERIVED, so it
-            self._ssp_from_sspa = True         # is re-derived on reopen rather than pinned
-            self._redecode()
-        return True
+        return -1 if row is None else int(row)
+
+    def _ssp_anchor_moved(self) -> bool:
+        """Whether the SSP row in effect (`_ssp_decode_row`) differs from the row the current
+        decode used: under AUTO_SSP, its anchor moved. Each decode is followed by this step
+        and one more decode when it holds, so the anchor a session decodes at is the one a
+        reopen derives."""
+        return self._ssp is AUTO_SSP and self._ssp_decode_row() != self._ssp_used
+
+    def _ssp_decode_row(self) -> int:
+        """The SSP row in effect, which the next decode uses: the manual row, or under
+        AUTO_SSP the current decode's anchor (`_sspa_anchor`; -1, the decode start, when
+        there is none or before the first decode)."""
+        if isinstance(self._ssp, ManualSsp):
+            return self._ssp.row
+        return -1 if self._ssp_used is None else self._sspa_anchor()
 
     @property
     def ssp_locked_from_sspa(self) -> bool:
-        """True when the active SSP anchor was derived from an SSPA rather than set by
-        hand — for the UI to say so instead of implying the user chose it."""
-        return bool(getattr(self, "_ssp_from_sspa", False))
+        """True when the SSP anchor in effect was derived from an SSPA (AUTO_SSP) rather than
+        set by hand, for the UI to say so instead of implying the user chose it."""
+        return self._ssp is AUTO_SSP and self._ssp_decode_row() >= 0
 
     def set_ssp_row(self, row: int) -> None:
-        """Force the Stream Sync Point to bus `row` (row_in_interval == 0 anchors there
-        for every data port) and re-decode. -1 = auto (anchor at the decode start). For
-        a post-commit capture the SSPA/SSCR was never on the wire, so interval>1 ports
-        decode at an arbitrary phase (only 1/N rows correct); set the row and re-decode
-        until the audio is clean (the phase repeats every interval, so stepping the row
-        by 1 cycles all phases). Persisted in the source; survives a workspace reopen."""
-        if int(row) == self._ssp_row:
+        """Set the Stream Sync Point choice and re-decode: `row` 0..2**63-1 anchors every
+        data port at that bus row (row_in_interval == 0 there); -1 returns to Auto, the
+        SSPA's anchor where the capture has one, else the decode start (`AUTO_SSP`). Any
+        other value raises ValueError naming the range, and nothing changes. A capture that
+        starts after its setup commit has no SSP on the wire, so ports of interval > 1
+        decode at an arbitrary phase; stepping the row by 1 cycles the phases. A manual row
+        is persisted in the source and survives a workspace reopen."""
+        choice = ssp_choice(row)
+        if choice == self._ssp:
             return                               # unchanged -> skip the full re-decode
-        # The manual SSP only re-phases anything when a config CSV supplied the port
-        # geometry (see ssp_effective). Without one it can't take effect, so store the
-        # row (for persistence) but skip the ~full-decode that would produce identical
-        # output.
-        if not self._config_csv:
-            self._store_ssp_row(row)
+        # A manual SSP only re-phases anything when a config CSV supplied the ports of the
+        # section the decode starts in (see ssp_effective); without one the choice is
+        # stored for persistence and the decode it would repeat is skipped.
+        if not self._csv_starts_the_decode():
+            self._ssp = choice
+            self._store_ssp()
             return
         with self._undone_on_failure():
-            self._store_ssp_row(row)
+            self._ssp = choice
+            self._store_ssp()
             self._redecode()
 
-    def _store_ssp_row(self, row: int) -> None:
-        """Set the manual SSP row and mirror it into the source descriptor (present when
-        >= 0, removed when auto). Shared by __init__ and set_ssp_row so the two can't
-        drift."""
-        self._ssp_row = int(row)
-        self._ssp_from_sspa = False          # an explicit choice, not one we derived
-        if self._ssp_row >= 0:
-            self.source["ssp_row"] = self._ssp_row
+    def _store_ssp(self) -> None:
+        """Mirror the SSP choice into the source descriptor: a manual row as `ssp_row`, Auto
+        as no entry."""
+        if isinstance(self._ssp, ManualSsp):
+            self.source["ssp_row"] = self._ssp.row
         else:
             self.source.pop("ssp_row", None)
 
     @property
     def ssp_row(self) -> int:
-        """The manual SSP bus row in effect (-1 = auto)."""
-        return self._ssp_row
+        """The SSP bus row in effect: the manual row, the SSPA's derived anchor, or -1
+        (Auto at the decode start)."""
+        return self._ssp_decode_row()
 
     @property
     def ssp_effective(self) -> bool:
         """True when a manual SSP would actually re-phase the audio. The decoder only
         arms the manual SSP when the payload engine is enabled at decode start — i.e. a
-        config CSV supplied the port geometry AND audio decoded. On a snoop/no-audio
-        capture the manual SSP is a no-op, so callers can message honestly."""
-        return self._ssp_row >= 0 and bool(self._config_csv) and self.audio_count > 0
+        config CSV supplied the ports of the first section AND audio decoded. On a
+        snoop/no-audio capture the manual SSP is a no-op, so callers can message honestly."""
+        return self.ssp_row >= 0 and self._csv_starts_the_decode() and self.audio_count > 0
+
+    def _section_source(self, section: Optional[int]) -> str:
+        """The configuration source the decode resolved for config section `section`: "wire",
+        "whole" or "region" (Decoder.segments()' config_source). With no such section, the
+        last one's; "wire" when the decode has none."""
+        segs = self.segments or []
+        if not segs:
+            return "wire"
+        if section is None or not 0 <= int(section) < len(segs):
+            section = len(segs) - 1
+        return str(segs[int(section)]["config_source"])
+
+    def _csv_starts_the_decode(self) -> bool:
+        """Whether a config CSV supplies the ports of the section the decode starts in."""
+        return bool(self.segments) and self._section_source(0) != "wire"
 
     # ---- factories ----
     # The demo's audio samples per channel: at least 1, at most one second of 48 kHz audio,
@@ -1585,31 +1768,45 @@ class Session:
         (noted), a start before the capture read from 0 and an end past any sample count to
         the capture's end (each noted), and an end not past the start a ValueError. `src`
         records the window as read. A window that holds no transition on either channel is
-        noted."""
+        noted. The notes and errors name the Link (`label_of`)."""
         if window is None and window_s is not None:
             window = cls.window_samples(window_s, cap.sample_rate_hz)
         if window is None:
             return cap
         from . import import_notes
         from .ingest import saleae_sal
-        path = src.get("path") or src.get("clock") or src.get("clock_path") or ""
-        label = import_notes.source_name(path)
+        label = cls.label_of(src)
         s0, s1 = saleae_sal._normalise_window(label, window, max(1, int(cap.sample_rate_hz)))
         src["window"] = [int(s0), int(s1)]
         cut = cap.subcapture(s0, s1)
-        if cut.clock_edges.size == 0 and cut.data_edges.size == 0:
+        if cut.edges("clock").size == 0 and cut.edges("data").size == 0:
             rate = max(1, int(cap.sample_rate_hz))
             import_notes.warn(label, f"the window from {s0 / rate:.9g} s to {s1 / rate:.9g} s "
                                      f"holds no transition on either channel")
         return cut
 
+    @staticmethod
+    def _stamp_rate(src: dict, cap, how: str) -> dict:
+        """`src` with `cap`'s rate and `how`, the `timebase.How` its caller states for it
+        (`sample_rate_how`), recorded as given. Each factory states "typed" when its caller gave
+        the rate and it was used, else the reading's how (`Capture.rate_how`), else how its
+        reader decides a rate. A reopen passes the saved rate back as `_SAVED_RATE` gives for
+        the kind (`from_source`)."""
+        src["sample_rate_hz"] = int(cap.sample_rate_hz)
+        src["sample_rate_how"] = how
+        return src
+
     @classmethod
     def from_saleae_binary(cls, clock_path: str, data_path: str,
-                           sample_rate_hz: int, window=None, window_s=None,
+                           sample_rate_hz: Optional[int] = None, window=None, window_s=None,
                            **kw) -> "Session":
-        cap = saleae_binary.load_capture(clock_path, data_path, sample_rate_hz)
-        src = {"type": "saleae_binary", "clock": clock_path, "data": data_path,
-               "sample_rate_hz": int(sample_rate_hz)}
+        """Open a .bin pair at `sample_rate_hz` typed, or with None at the rate its times
+        give (`saleae_binary.load_capture`). The source keeps the rate with how it was
+        decided; a reopen passes it back to the factory only when it was typed, and otherwise
+        reads the times again, with their notes."""
+        cap = saleae_binary.load_capture(clock_path, data_path, sample_rate_hz or None)
+        src = cls._stamp_rate({"type": "saleae_binary", "clock": clock_path,
+                               "data": data_path}, cap, cap.rate_how or "inferred")
         return cls(cls._cut(cap, src, window, window_s), source=src, **kw)
 
     @classmethod
@@ -1637,41 +1834,28 @@ class Session:
         cap = saleae_sal.load_capture(path, clock_channel, data_channel,
                                       sample_rate_hz or None, auto_clock=auto_clock,
                                       window=window, max_bytes=max_bytes)
-        src = {"type": "sal", "path": path,
-               "clock_channel": int(clock_channel),
-               "data_channel": int(data_channel),
-               "auto_clock": bool(auto_clock),
-               "sample_rate_hz": int(cap.sample_rate_hz)}
+        src = cls._stamp_rate({"type": "sal", "path": path,
+                               "clock_channel": int(clock_channel),
+                               "data_channel": int(data_channel),
+                               "auto_clock": bool(auto_clock)}, cap,
+                              "typed" if sample_rate_hz else cap.rate_how or "declared")
         if window is not None:
             src["window"] = [int(window[0]), int(window[1])]
         return cls(cap, source=src, **kw)
 
     @classmethod
     def from_digital_csv(cls, path: str, clock_col: int, data_col: int,
-                         sample_rate_hz: int = 0, auto_dlv: bool = True, window=None,
+                         sample_rate_hz: int = 0, window=None,
                          window_s=None, **kw) -> "Session":
-        """Build a Session from a digital-CSV export.
-
-        When `auto_dlv` and no rate is forced, a capture whose two channels form a
-        complementary differential pair is loaded at the sample rate
-        `dlv_detect.true_sample_rate_csv` gives (the GCD of the transition spacings,
-        snapped to a standard analyzer rate) so a partial DLV (PHY3) capture
-        decodes at the right samples/UI; the constructor then detects DLV, its column
-        count, and the DP/DN polarity (see _autodetect_partial_dlv / analysis.dlv_detect).
-        A normal forwarded-clock (FBCSE) CSV falls through to the standard load."""
+        """Build a Session from a digital-CSV export, at `sample_rate_hz` typed, or with 0 at
+        the rate its times give (`digital_csv.load_capture`). A complementary pair is a DLV
+        (PHY3) capture, which the constructor detects with its column count and polarity
+        (`_autodetect_partial_dlv`, `analysis.dlv_detect`)."""
         from .ingest import digital_csv
-        if auto_dlv and not sample_rate_hz \
-                and digital_csv.looks_complementary(path, clock_col, data_col):
-            from .analysis import dlv_detect
-            rate = dlv_detect.true_sample_rate_csv(path)
-            if rate:
-                cap = digital_csv.load_capture(path, clock_col, data_col, sample_rate_hz=rate)
-                src = {"type": "digital_csv", "path": path, "clock_col": int(clock_col),
-                       "data_col": int(data_col), "sample_rate_hz": int(rate)}
-                return cls(cls._cut(cap, src, window, window_s), source=src, **kw)
         cap = digital_csv.load_capture(path, clock_col, data_col, sample_rate_hz or None)
-        src = {"type": "digital_csv", "path": path, "clock_col": int(clock_col),
-               "data_col": int(data_col), "sample_rate_hz": int(cap.sample_rate_hz)}
+        src = cls._stamp_rate({"type": "digital_csv", "path": path,
+                               "clock_col": int(clock_col), "data_col": int(data_col)},
+                              cap, cap.rate_how or "inferred")
         return cls(cls._cut(cap, src, window, window_s), source=src, **kw)
 
     @classmethod
@@ -1679,9 +1863,9 @@ class Session:
                  auto_clock: bool = False, window=None, window_s=None, **kw) -> "Session":
         from .ingest import vcd
         cap = vcd.load_capture(path, clock_ident, data_ident, auto_clock=auto_clock)
-        src = {"type": "vcd", "path": path, "clock_ident": str(clock_ident),
-               "data_ident": str(data_ident), "auto_clock": bool(auto_clock),
-               "sample_rate_hz": int(cap.sample_rate_hz)}
+        src = cls._stamp_rate({"type": "vcd", "path": path, "clock_ident": str(clock_ident),
+                               "data_ident": str(data_ident), "auto_clock": bool(auto_clock)},
+                              cap, cap.rate_how or "inferred")
         return cls(cls._cut(cap, src, window, window_s), source=src, **kw)
 
     @classmethod
@@ -1705,15 +1889,15 @@ class Session:
         require_distinct(clock_path, os.path.realpath(clock_path), os.path.realpath(data_path),
                          "file")
         clk, dat = wfm_ingest.read_wfm_pair(clock_path, data_path)
-        from . import import_notes
         cap = analog.capture_from_analog(clk["time"], clk["volts"], dat["volts"],
                                          sample_rate_hz or None, clock_thresh, data_thresh,
                                          auto_clock=auto_clock,
-                                         source=f"{import_notes.source_name(clock_path)} + "
-                                                f"{import_notes.source_name(data_path)}")
-        src = {"type": "wfm", "clock_path": clock_path, "data_path": data_path,
-               "auto_clock": auto_clock, "clock_thresh": clock_thresh,
-               "data_thresh": data_thresh, "sample_rate_hz": int(cap.sample_rate_hz)}
+                                         source=cls.label_of({"clock_path": clock_path,
+                                                              "data_path": data_path}))
+        src = cls._stamp_rate({"type": "wfm", "clock_path": clock_path,
+                               "data_path": data_path, "auto_clock": auto_clock,
+                               "clock_thresh": clock_thresh, "data_thresh": data_thresh},
+                              cap, cap.rate_how or "typed")
         return cls(cls._cut(cap, src, window, window_s), source=src, **kw)
 
     @classmethod
@@ -1729,6 +1913,7 @@ class Session:
         of several channels is clock vs data. `clock_thresh`/`data_thresh` are optional
         (hi, lo) Schmitt pairs; auto-detected when omitted. A clock and data selection that
         name one channel (by name or index) raises ValueError."""
+        from . import import_notes
         from .ingest import analog, analog_csv
         from .ingest.timebase import require_distinct
         parsed = analog_csv.read_analog_csv(path)
@@ -1736,31 +1921,32 @@ class Session:
         names = list(channels.keys())
 
         def _select(sel):
-            """A channel by header name, or by index into the file's channels; any other
-            selection raises ValueError naming the file and its channels."""
-            if isinstance(sel, str) and sel in channels:
-                return sel
-            try:
-                idx = int(sel)
-                if isinstance(sel, bool) or not 0 <= idx < len(names):
-                    raise IndexError(idx)
-            except (TypeError, ValueError, IndexError):
-                raise ValueError(f"{path}: no channel {sel!r}; the file has "
-                                 f"{', '.join(map(str, names)) or 'none'}") from None
+            """A channel by header name (text selects by name only), or by a whole-number
+            index into the file's channels (`untrusted.whole`); any other selection raises
+            ValueError naming the file and its channels."""
+            if isinstance(sel, str):
+                if sel in channels:
+                    return sel
+                idx = None
+            else:
+                idx = untrusted.whole(sel, 0, len(names) - 1)
+            if idx is None:
+                raise ValueError(f"{path}: no channel {untrusted.shown(sel)}; the file has "
+                                 f"{import_notes.names_listed(names) or 'none'}")
             return names[idx]
 
         clock_name = _select(clock)
         data_name = _select(data)
         require_distinct(path, clock_name, data_name, "channel")
-        from . import import_notes
         cap = analog.capture_from_analog(parsed["time"], channels[clock_name],
                                          channels[data_name],
                                          parsed["sample_rate_hz"] or None,
                                          clock_thresh, data_thresh, auto_clock=auto_clock,
                                          source=import_notes.source_name(path))
-        src = {"type": "analog_csv", "path": path, "clock": clock_name, "data": data_name,
-               "auto_clock": auto_clock, "clock_thresh": clock_thresh,
-               "data_thresh": data_thresh}
+        src = cls._stamp_rate({"type": "analog_csv", "path": path, "clock": clock_name,
+                               "data": data_name, "auto_clock": auto_clock,
+                               "clock_thresh": clock_thresh, "data_thresh": data_thresh},
+                              cap, cap.rate_how or parsed["sample_rate_how"])
         return cls(cls._cut(cap, src, window, window_s), source=src, **kw)
 
     @classmethod
@@ -1784,17 +1970,15 @@ class Session:
     @staticmethod
     def _source_int(source: dict, key: str, default=None) -> int:
         """`source[key]` (or `default` when absent and given) as an int. A value that is not
-        a whole number (a bool, a fraction, text that does not read as an integer) raises
-        ValueError naming the field."""
+        a whole number (`untrusted.whole`: a bool, a fraction, ±inf, text) raises ValueError
+        naming the field."""
         if key not in source and default is not None:
             return int(default)
         raw: Any = source.get(key)
-        try:
-            if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
-                raise ValueError(raw)
-            return int(raw)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError(f"source {key}: {raw!r} is not an integer") from None
+        v = untrusted.whole(raw)
+        if v is None:
+            raise ValueError(f"source {key}: {untrusted.shown(raw)} is not an integer")
+        return v
 
     @staticmethod
     def _source_window(source: dict) -> Optional[tuple]:
@@ -1807,17 +1991,19 @@ class Session:
         if (not isinstance(win, (list, tuple)) or len(win) != 2
                 or not all(isinstance(v, (int, float, np.integer, np.floating))
                            and not isinstance(v, bool) for v in win)):
-            raise ValueError(f"source window: {win!r} is not a (start, end) pair of sample "
-                             f"numbers")
+            raise ValueError(f"source window: {untrusted.shown(win)} is not a (start, end) "
+                             f"pair of sample numbers")
         return tuple(win)
 
     @staticmethod
-    def _source_bounded(source: dict, key: str, default: int, lo: int, hi: int) -> int:
-        """`source[key]` read by _source_int, held to lo..hi: a value outside raises
-        ValueError naming the field."""
+    def _source_bounded(source: dict, key: str, default: Optional[int], lo: int,
+                        hi: int) -> int:
+        """`source[key]` read by _source_int (absent reads as `default`, and is refused naming
+        the field when `default` is None), held to lo..hi: a value outside raises ValueError
+        naming the field."""
         v = Session._source_int(source, key, default)
         if not lo <= v <= hi:
-            raise ValueError(f"source {key}: {v} is outside {lo}..{hi}")
+            raise ValueError(f"source {key}: {untrusted.shown(v)} is outside {lo}..{hi}")
         return v
 
     @staticmethod
@@ -1828,7 +2014,7 @@ class Session:
         if optional and (raw is None or raw == ""):
             return ""
         if not isinstance(raw, str) or not raw:
-            raise ValueError(f"source {key}: {raw!r} is not a file path")
+            raise ValueError(f"source {key}: {untrusted.shown(raw)} is not a file path")
         return raw
 
     @staticmethod
@@ -1837,7 +2023,7 @@ class Session:
         key included, raises ValueError naming the field."""
         raw = source.get(key)
         if not isinstance(raw, str) or not raw:
-            raise ValueError(f"source {key}: {raw!r} is not a name")
+            raise ValueError(f"source {key}: {untrusted.shown(raw)} is not a name")
         return raw
 
     @staticmethod
@@ -1848,23 +2034,31 @@ class Session:
         if raw is None:
             return bool(default)
         if not isinstance(raw, bool):
-            raise ValueError(f"source {key}: {raw!r} is not true or false")
+            raise ValueError(f"source {key}: {untrusted.shown(raw)} is not true or false")
         return raw
 
     @staticmethod
     def _source_threshold(source: dict, key: str) -> Optional[List[float]]:
         """`source[key]` as a (high, low) threshold pair in volts, or None when absent or
-        null. A value that is not two finite numbers with high at least low raises
-        ValueError naming the field."""
+        null. Each element is a real number read by `untrusted.real` over the finite floats:
+        one past them (±inf included) is read as their end, with a note naming the field.
+        A value that is not two numbers (NaN, a bool and text are none), or whose high is
+        below its low once read, raises ValueError naming the field."""
+        from . import import_notes
         raw = source.get(key)
         if raw is None:
             return None
-        if (isinstance(raw, (list, tuple)) and len(raw) == 2
-                and all(isinstance(v, (int, float)) and not isinstance(v, bool)
-                        and math.isfinite(v) for v in raw) and raw[0] >= raw[1]):
-            return [float(raw[0]), float(raw[1])]
-        raise ValueError(f"source {key}: {raw!r} is not a (high, low) pair of finite "
-                         f"numbers with high at least low")
+        read = ([untrusted.real(v, -sys.float_info.max, sys.float_info.max) for v in raw]
+                if isinstance(raw, (list, tuple)) and len(raw) == 2 else [(None, "")])
+        high, low = (v for v, _note in read) if len(read) == 2 else (None, None)
+        if high is None or low is None or high < low:
+            raise ValueError(f"source {key}: {untrusted.shown(raw)} is not a (high, low) pair "
+                             f"of numbers with high at least low")
+        for (_v, note), end in zip(read, ("high", "low")):
+            if note:
+                import_notes.warn(Session.label_of(source), f"source {key}: the {end} "
+                                                            f"threshold is {note}")
+        return [high, low]
 
     @staticmethod
     def _source_map(source: dict, key: str) -> dict:
@@ -1874,24 +2068,59 @@ class Session:
         if raw is None:
             return {}
         if not isinstance(raw, dict):
-            raise ValueError(f"source {key}: {raw!r} is not a mapping")
+            raise ValueError(f"source {key}: {untrusted.shown(raw)} is not a mapping")
         return raw
 
     # The demo PHYs and variants from_demo builds.
     _DEMO_PHYS = (1, 2, 3)
     _DEMO_VARIANTS = ("", "flow_control")
 
+    @staticmethod
+    def _openable_config_csv(path: str) -> str:
+        """A saved global config CSV `path` as a reopen applies it: the path when the file
+        opens, else "" with one note naming the file, and the capture decodes as the wire
+        says. A file that opens and does not read as a config CSV raises, as an import does."""
+        if not path:
+            return path
+        try:
+            with open(path, "rb"):
+                return path
+        except OSError as exc:
+            from . import import_notes
+            import_notes.warn(import_notes.source_name(path),
+                              f"not read ({read_reason(exc)}); the capture decodes as the "
+                              "wire says.")
+            return ""
+
+    @staticmethod
+    def _keeping_config_csv(s: "Session", path: str) -> "Session":
+        """`s` with the saved global config CSV `path` named in its source when the reopen
+        could not open it: it stays listed, as an unread region CSV does, so a re-save keeps
+        it and a reopen that finds the file applies it."""
+        if path and not s.config_csv:
+            s.source["config_csv"] = path
+        return s
+
     @classmethod
     def from_source(cls, source: dict, register_map=None) -> "Session":
         """Rebuild a Session from a workspace `source` descriptor (keyed by
         ``source['type']``, the tag each from_* factory stamps). A numeric field that does
-        not read or lies outside its range (ssp_row -1..2**63-1, delay_samples 0..2**63-1),
+        not read or lies outside its range (ssp_row DECODE_INPUT_DOMAINS, delay_samples
+        0..2**63-1),
         a malformed window, a file path that is not text, or a map field that is not a
         mapping, a signal identifier that is not text, a flag (auto_clock, cold_start) that
-        is not true or false, or a threshold that is not a (high, low) pair of finite numbers
-        raises ValueError naming the field. A region config CSV entry that is not a
-        path is left out and reported, as Session reads it. A demo phy other than 1, 2 or 3,
-        or an unknown variant, builds the PHY2 or plain demo with an import warning."""
+        is not true or false, or a threshold that is not a (high, low) pair of numbers
+        raises ValueError naming the field; a threshold past the float range is read as its
+        end, with a note (`_source_threshold`). A region config CSV entry that is not a
+        path is left out and reported, as Session reads it, and a global config CSV that does
+        not open decodes nothing, with a note, and stays in the source
+        (`_openable_config_csv`, `_keeping_config_csv`). A demo phy other than 1, 2 or 3,
+        or an unknown variant, builds the PHY2 or plain demo with an import warning.
+
+        The saved sample_rate_hz (0..MAX_RATE_HZ) goes back to the factory as `_SAVED_RATE`
+        gives for the kind: for "typed", only when it was typed (`_rate_is_typed`); for
+        "never", not at all. Any other rate is read from the files again, with that
+        reading's notes, and a rate read that differs from a saved non-zero one is noted."""
         kind = source.get("type")
         num = cls._source_int
         top = 2 ** 63 - 1
@@ -1902,12 +2131,15 @@ class Session:
         # silently drops them.
         common = dict(register_map=register_map,
                       config_csv=cls._source_path(source, "config_csv", optional=True),
-                      ssp_row=cls._source_bounded(source, "ssp_row", -1, -1, top),
+                      ssp_row=cls._source_bounded(source, "ssp_row", -1,
+                                                  *DECODE_INPUT_DOMAINS["ssp_row"]),
                       forced_column_sections=cls._source_map(source, "forced_column_sections"),
                       csv_sections=_csv_section_entries(source),
                       label_fields=cls._source_map(source, "label_fields"),
                       dp_names=cls._source_map(source, "dp_names"),
                       region_names=cls._source_map(source, "region_names"))
+        saved_csv = common["config_csv"]
+        common["config_csv"] = cls._openable_config_csv(saved_csv)
         if kind == "demo":
             n = cls._demo_samples_in(source)
             phy = num(source, "phy", 2)
@@ -1922,50 +2154,83 @@ class Session:
                     import_notes.warn(cls.label_of(source), f"demo variant {variant!r} is not "
                                                             f"known; the plain demo is built")
                     variant = ""
-            return cls.from_demo(n,
-                                 cold_start=cls._source_flag(source, "cold_start", False),
-                                 phy=phy, variant=variant,
-                                 delay_samples=cls._source_bounded(source, "delay_samples", 0,
-                                                                   0, top), **common)
+            return cls._keeping_config_csv(cls.from_demo(
+                n, cold_start=cls._source_flag(source, "cold_start", False), phy=phy,
+                variant=variant, delay_samples=cls._source_bounded(source, "delay_samples", 0,
+                                                                   0, top), **common),
+                saved_csv)
+        if kind not in cls._SAVED_RATE:
+            raise ValueError(f"unknown workspace source type: {untrusted.shown(kind)}")
         # Every capture kind carries its window: a workspace saved from a windowed open
         # must reopen the same slice, not the whole (possibly unopenable) capture.
         win = cls._source_window(source)
         path = cls._source_path
-        if kind == "saleae_binary":
-            return cls.from_saleae_binary(path(source, "clock"), path(source, "data"),
-                                          num(source, "sample_rate_hz"), window=win, **common)
-        if kind == "sal":
-            return cls.from_sal(path(source, "path"), num(source, "clock_channel"),
-                                num(source, "data_channel"),
-                                num(source, "sample_rate_hz", 0),
-                                auto_clock=cls._source_flag(source, "auto_clock", False),
-                                window=win, **common)
-        if kind == "digital_csv":
-            return cls.from_digital_csv(path(source, "path"), num(source, "clock_col"),
-                                        num(source, "data_col"),
-                                        num(source, "sample_rate_hz", 0), window=win,
-                                        **common)
         flag, thresh = cls._source_flag, cls._source_threshold
-        if kind == "vcd":
-            return cls.from_vcd(path(source, "path"), cls._source_text(source, "clock_ident"),
-                                cls._source_text(source, "data_ident"),
-                                auto_clock=flag(source, "auto_clock", False), window=win,
-                                **common)
-        if kind == "wfm":
-            return cls.from_wfm(path(source, "clock_path"), path(source, "data_path"),
-                                clock_thresh=thresh(source, "clock_thresh"),
-                                data_thresh=thresh(source, "data_thresh"),
-                                auto_clock=flag(source, "auto_clock", True),
-                                sample_rate_hz=num(source, "sample_rate_hz", 0), window=win,
-                                **common)
-        if kind == "analog_csv":
-            return cls.from_analog_csv(path(source, "path"), clock=source.get("clock", "CH1"),
-                                       data=source.get("data", "CH2"),
-                                       clock_thresh=thresh(source, "clock_thresh"),
-                                       data_thresh=thresh(source, "data_thresh"),
-                                       auto_clock=flag(source, "auto_clock", False),
+        # The saved rate goes back to the factory as `_SAVED_RATE` gives for the kind;
+        # otherwise the files are read again, with the notes of that reading.
+        saved = cls._source_bounded(source, "sample_rate_hz", 0, 0, int(MAX_RATE_HZ))
+        typed = cls._SAVED_RATE[kind] == "typed" and cls._rate_is_typed(source)
+        rate = saved if typed else 0
+        if kind == "saleae_binary":
+            s = cls.from_saleae_binary(path(source, "clock"), path(source, "data"), rate,
                                        window=win, **common)
-        raise ValueError(f"unknown workspace source type: {kind!r}")
+        elif kind == "sal":
+            s = cls.from_sal(path(source, "path"), num(source, "clock_channel"),
+                             num(source, "data_channel"), rate,
+                             auto_clock=flag(source, "auto_clock", False), window=win,
+                             **common)
+        elif kind == "digital_csv":
+            s = cls.from_digital_csv(path(source, "path"), num(source, "clock_col"),
+                                     num(source, "data_col"), rate, window=win, **common)
+        elif kind == "vcd":
+            s = cls.from_vcd(path(source, "path"), cls._source_text(source, "clock_ident"),
+                             cls._source_text(source, "data_ident"),
+                             auto_clock=flag(source, "auto_clock", False), window=win,
+                             **common)
+        elif kind == "wfm":
+            s = cls.from_wfm(path(source, "clock_path"), path(source, "data_path"),
+                             clock_thresh=thresh(source, "clock_thresh"),
+                             data_thresh=thresh(source, "data_thresh"),
+                             auto_clock=flag(source, "auto_clock", True),
+                             sample_rate_hz=rate, window=win, **common)
+        else:                                   # analog_csv
+            s = cls.from_analog_csv(path(source, "path"), clock=source.get("clock", "CH1"),
+                                    data=source.get("data", "CH2"),
+                                    clock_thresh=thresh(source, "clock_thresh"),
+                                    data_thresh=thresh(source, "data_thresh"),
+                                    auto_clock=flag(source, "auto_clock", False),
+                                    window=win, **common)
+        if not typed and saved and s.sample_rate_hz != saved:
+            from . import import_notes
+            follows = "; the window follows the new rate" if win is not None else ""
+            import_notes.warn(cls.label_of(source),
+                              f"the rate read from the files is now {s.sample_rate_hz:,} Hz; "
+                              f"the workspace was saved at {saved:,} Hz{follows}")
+        return cls._keeping_config_csv(s, saved_csv)
+
+    # Each capture kind a source may name, with how a reopen gives its factory the saved rate:
+    # "typed" passes it only when `sample_rate_how` says it was typed (`_rate_is_typed`);
+    # "never" passes none, as the factory reads its files' rate.
+    _SAVED_RATE = {"saleae_binary": "typed", "sal": "typed", "digital_csv": "typed",
+                   "wfm": "typed", "vcd": "never", "analog_csv": "never"}
+
+    @classmethod
+    def _rate_is_typed(cls, source: dict) -> bool:
+        """Whether `source`'s saved rate goes back to its factory as typed: its
+        `sample_rate_how` is "typed", or absent (a source saved before the key). A how that is
+        not text raises ValueError naming the field (`_source_text`); a text that is not a
+        `timebase.How` reads as "typed", with a note."""
+        if "sample_rate_how" not in source:
+            return True
+        how = cls._source_text(source, "sample_rate_how")
+        if how not in get_args(How):
+            from . import import_notes
+            import_notes.warn(cls.label_of(source),
+                              f"source sample_rate_how: {untrusted.shown(how)} is not one of "
+                              f"{', '.join(get_args(How))}; the saved rate is used "
+                              f"as typed")
+            return True
+        return how == "typed"
 
     # ---- sub-capture / export ----
     def locate_subcapture(self, sub_capture, **kw) -> List[dict]:
@@ -2014,7 +2279,7 @@ class Session:
     # ---- export range conversions (drive the Export Capture dialog) ----
     def last_sample(self) -> int:
         """Last edge sample across both channels (the export/range upper bound)."""
-        ce, de = self.capture.clock_edges, self.capture.data_edges
+        ce, de = self.capture.edges("clock"), self.capture.edges("data")
         last = 0
         if ce.size:
             last = max(last, int(ce[-1]))
@@ -2026,29 +2291,29 @@ class Session:
         """(start_sample, end_sample, ui_rate_hz, row_rate_hz) for each stretch of the
         capture that runs one bus geometry, in capture order and covering [0, last_sample].
 
-        `ui_rate_hz` / `row_rate_khz` are ONE number for the whole capture (the rate in force
-        at its end), but a capture's timing changes with its geometry: on FBCSE the UI rate
-        holds while a column-count change moves the row rate (the PHY2 demo runs 3.072 then
-        1.536 MRows/s across its 8 and 16 columns); on DLV the row rate holds while the UI
-        rate follows the columns. So each decode segment is measured on its own, between the
-        opening edges (Row Sync Points) of its first and last whole rows — exact samples, so
-        two regions at one rate measure the same — and its UI rate is that times its column
+        A capture's timing changes with its geometry: on FBCSE the UI rate holds while a
+        column-count change moves the row rate (the PHY2 demo runs 3.072 then 1.536 MRows/s
+        across its 8 and 16 columns); on DLV the row rate holds while the UI rate follows the
+        columns. So each decode segment, from its first row's Row Sync Point, is measured on
+        its own, between the opening edges of its first and last whole rows — exact samples,
+        so two regions at one rate measure the same — and its UI rate is that times its column
         count. A §5.1.2 bring-up runs its own, slower clock, so the first region starts at
         its audio start. Before that, and in a region under two whole rows, both are None."""
         last = max(0, int(self.last_sample()))
         rate = float(self.sample_rate_hz or 0)
-        segs = sorted(self.segments or [], key=lambda g: int(g["start_sample"]))
-        if not segs or rate <= 0:
+        if not self.segments or rate <= 0:
             return [(0, last, None, None)]
+        clock = self.row_clock
         lc = self.link_control
         audio = int(getattr(lc, "audio_start_sample", 0) or 0) if lc is not None else 0
-        first = max(int(segs[0]["start_sample"]), audio)
+        segs = clock.segments
+        first = max(segs[0].start_sample, audio)
         out: List[Tuple[int, int, Optional[float], Optional[float]]] = []
         if first > 0:
             out.append((0, first, None, None))
         for k, seg in enumerate(segs):
-            start = max(int(seg["start_sample"]), first)
-            end = int(segs[k + 1]["start_sample"]) if k + 1 < len(segs) else last
+            start = max(seg.start_sample, first)
+            end = segs[k + 1].start_sample if k + 1 < len(segs) else last
             if end <= start:
                 continue
             r_a = self.bus_row_for_sample(start) + 1          # whole rows only
@@ -2058,47 +2323,38 @@ class Session:
                 out.append((start, end, None, None))
                 continue
             row_rate = (r_b - r_a) * rate / (s_b - s_a)
-            out.append((start, end, row_rate * max(1, int(seg["column_count"])), row_rate))
+            out.append((start, end, row_rate * seg.columns, row_rate))
         return out
 
     def ui_index(self, sample: int) -> int:
-        """The UI `sample` sits in, counted from the capture's first UI: exact on both PHYs
-        (clock edges on FBCSE, the recovered clock per segment on DLV). The difference of two
-        is a UI COUNT, which a sample gap over one capture-wide UI rate is not wherever the
-        UI rate changes (DLV's Safe-Lock-4 to 16-column switch is a factor of four)."""
-        return int(self._ui_for_sample(int(sample)))
+        """The UI holding `sample`, numbered as the decoder numbers them, from 0 (row_clock).
+        The difference of two is a UI COUNT, which a sample gap over one capture-wide UI rate
+        is not wherever the UI rate changes."""
+        return int(self.row_clock.ui_of(max(0, int(sample))))
 
     def sample_at_bus_row(self, row: int) -> int:
-        """Capture sample opening bus `row` (its Row Sync Point). Clamped; the public
-        inverse of bus_row_for_sample, used to turn a bus-row export range into samples."""
-        return int(self._sample_at_bus_row(max(0, int(row))))
+        """Capture sample opening bus `row` (its Row Sync Point), the rising edge that opens
+        its Column 0, where a commit's Commit Synchronization Point lies. Clamped; the inverse
+        of bus_row_for_sample, which gives an RSP its own row."""
+        return int(self.row_clock.row_sync(max(0, int(row))))
 
     def total_bus_rows(self) -> int:
         """Bus-row count (last row index + 1) — the upper bound for a row range."""
         return int(self.bus_row_for_sample(self.last_sample())) + 1
 
     def sample_at_ui(self, ui: int) -> int:
-        """First capture sample of UI index `ui`: the exact inverse of `ui_index`, so it holds
-        where the UI rate changes. Clamped to the capture; turns a UI export range into
+        """The sample UI `ui` opens at: the inverse of `ui_index` for every UI that holds a
+        sample, and the capture's last sample past its last UI. Turns a UI export range into
         samples."""
-        ui = max(0, int(ui))
-        hi = self.last_sample()
-        if hi <= 0 or ui <= self.ui_index(0):
-            return 0
-        if self.ui_index(hi) < ui:
-            return hi
-        lo = 0                                    # ui_index(lo) < ui <= ui_index(hi)
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            if self.ui_index(mid) >= ui:
-                hi = mid
-            else:
-                lo = mid
-        return hi
+        clock = self.row_clock
+        if int(ui) >= clock.total_uis:
+            return int(self.last_sample())
+        return int(clock.first_sample_of_ui(max(0, int(ui))))
 
     def total_uis(self) -> int:
-        """UI count over the capture — the upper bound for a UI range."""
-        return self.ui_index(self.last_sample()) + 1
+        """The decode's UI count, the decoder's own (row_clock): the upper bound for a UI
+        range."""
+        return self.row_clock.total_uis
 
     def _capture_for_range(self, sample_range):
         """The capture to export: the whole capture (sample_range None) or a rebased
@@ -2110,9 +2366,9 @@ class Session:
 
     # ---- queries ----
     def grid_cells(self, rows: int = 32) -> List[dict]:
-        if self._csv_replay:
-            # A config CSV is imposed (apply_config_csv): draw the grid from the CSV
-            # baseline + any wire config so it matches the CSV, rather than the
+        if self._section_source(None) == "whole":
+            # The last section runs the config CSV's ports (apply_config_csv): draw the grid
+            # from the CSV baseline + any wire config so it matches the CSV, rather than the
             # decoder's snoop-only grid (empty for a post-commit capture).
             replay = self._grid_replay(self._config_commands_since_reset())
             return swi3score.grid_from_commands(replay, rows, force_columns=self.column_count,
@@ -2176,31 +2432,31 @@ class Session:
         # sync-point commit's deferred promotion lands after any write that physically
         # precedes its SSP. The replay dicts are precomputed once per decode.
         replay = self._grid_replay_in_effect(sample)
-        # A config CSV imposed on the capture is the baseline from row 0: the replay runs
-        # on the register model its write+commit replay left (base), so a post-commit
-        # capture matches the CSV and any real bus writes still layer on top (later
-        # writes win). It stays the baseline after a later Cold Start, as the decode
-        # keeps the CSV's ports there.
-        base = self._csv_base
+        # The config the section under the cursor decodes from (_section_source). A section
+        # whose source is the whole-capture config CSV replays the wire's commands on the
+        # register model the CSV's write+commit replay left (base): the decode's rule
+        # (Decoder.h, ConfigSource), so a post-commit capture matches the CSV and the bus's
+        # writes layer on top (later writes win).
         # What-if overrides for the section under the cursor, folded in by the C++
         # via the SAME force-write + commit-all as the audio decode (so grid and
         # audio agree). Section-scoped: only overrides whose section index matches
         # the cursor's section apply here.
-        sect = self.segment_index_for_sample(int(sample))
+        seg = self.row_clock.segment_of(int(sample))
+        sect = seg.index
+        source = self._section_source(sect)
+        base = self._csv_base if source == "whole" else None
         overrides = self._section_overrides(sect)
-        if sect in self._csv_section_cfg:
+        if source == "region":
             # A region's imported CSV is its whole config, as the decode treats it
             # (imported_config_sections): the wire's writes do not show through.
-            replay, base = self._csv_section_cfg[sect].replay, None
+            replay = self._csv_section_cfg[sect].replay
         # Force the segment width ONLY for a true multi-width reconfiguration (see
         # below); otherwise defer to the decoder's authoritative column_count — a
         # cold-start capture's lone segment is often LABELLED with the slow-preamble
         # width while the bus operates wider, and forcing that would collapse the grid.
-        seg_widths = {int(s.get("column_count", 0)) for s in self.segments}
         force = 0
-        if len(seg_widths) > 1:
-            seg = self._segment_for_sample(int(sample))
-            force = int(seg["column_count"]) if seg else self.column_count
+        if len({g.columns for g in self.row_clock.segments}) > 1:
+            force = seg.columns
         elif self._dlv_forced and self.column_count > 0:
             # A PARTIAL DLV capture (forced, no cold-start) has no NumColumns commit on
             # the wire for the grid to build from, and its detected operational width is
@@ -2228,19 +2484,18 @@ class Session:
                 cfg["phy3_enabled"] = True          # a DLV capture (consistent with the sampled path)
             return cfg
         replay = self._grid_replay_in_effect(int(sample))
-        if self._csv_replay:
-            replay = self._csv_replay + replay
         sect = self.segment_index_for_sample(int(sample))
+        source = self._section_source(sect)
+        if source == "whole":
+            replay = self._csv_replay + replay
         overrides = self._section_overrides(sect)
-        if sect in self._csv_section_cfg:
+        if source == "region":
             # A region's imported CSV is its whole config, as the decode treats it
             # (imported_config_sections): the wire's writes do not show through.
             replay = self._csv_section_cfg[sect].replay
-        seg_widths = {int(s.get("column_count", 0)) for s in self.segments}
         force = 0
-        if len(seg_widths) > 1:
-            seg = self._segment_for_sample(int(sample))
-            force = int(seg["column_count"]) if seg else self.column_count
+        if len({g.columns for g in self.row_clock.segments}) > 1:
+            force = self.row_clock.segment_of(int(sample)).columns
         elif self._dlv_forced and self.column_count > 0:
             # Partial DLV: no NumColumns commit on the wire, so force the detected width
             # (as grid_cells_at does) — else the exported/visualized config reports 1
@@ -2267,133 +2522,38 @@ class Session:
             cfg["row_rate_khz"] = self.ui_rate_hz / cols / 1000.0
         return cfg
 
-    def _tx_operational_segment(self) -> Optional[dict]:
-        """The segment matching the decoder's column_count, else the widest; None when
-        there are no segments."""
-        if not self.segments:
-            return None
-        seg = next((s for s in self.segments
-                    if int(s.get("column_count", 0)) == int(self.column_count)), None)
-        if seg is None:
-            seg = max(self.segments, key=lambda s: int(s.get("column_count", 0)))
-        return seg
-
-    def _tx_geometry(self):
-        """(origin_ui, columns) for the OPERATIONAL geometry — the fallback when no
-        region is under the cursor (bring-up / single-width capture). On a cold start
-        segment 0 is the narrow slow-clock preamble (e.g. 2 col); pick the segment
-        matching the decoder's authoritative column_count (the audio config), else the
-        widest, so the raster and its scrollbar agree."""
-        seg = self._tx_operational_segment()
-        origin = int(seg["start_ui"]) if seg else 0
-        cols = max(2, int(seg["column_count"]) if seg else self.column_count)
-        return origin, cols
-
-    def _tx_dlv_region(self, seg: Optional[dict]) -> "tuple[int, int, int, int, int]":
-        """(origin_ui, cols, end_ui, row_lo, row_hi) of the DLV TX-map region of `seg`.
-
-        DLV `clock_edges` are the sparse DP-wire transitions, so a region is counted in bus
-        rows, which are the recovered Row Sync Points (`rsp[k]` opens bus row k). The region
-        spans rows [row_lo, row_hi): from the segment's `row_base` to the next segment's,
-        or to the last recovered RSP. `origin_ui` is the region's first Column-0 UI
-        (start_ui - its CDS column) and end_ui = origin_ui + rows x cols, the same UI scale
-        the segments' start_ui use. All zero-width when `seg` is None."""
-        if seg is None:
-            return 0, max(2, int(self.column_count)), 0, 0, 0
-        nrsp = int(self._recovered_row_syncs().size)
-        cols = max(2, int(seg["column_count"]))
-        row_lo = min(max(0, int(seg.get("row_base", 0))), nrsp)
-        nxt = next((b for a, b in zip(self.segments, self.segments[1:]) if a is seg), None)
-        row_hi = int(nxt["row_base"]) if nxt is not None else nrsp
-        row_hi = max(row_lo, min(row_hi, nrsp))
-        origin = max(0, int(seg["start_ui"]) - self._seg_cds(seg))
-        return origin, cols, origin + (row_hi - row_lo) * cols, row_lo, row_hi
-
-    def _tx_dlv_cells(self, cols: int, row_a: int, row_b: int) -> "tuple[np.ndarray, np.ndarray]":
-        """(bus_row, column) of every DP-wire transition in DLV bus rows [row_a, row_b).
-
-        A transition belongs to the row whose recovered RSP is the last at or before it,
-        and to the UI it opens: column = round((edge - rsp) / UI) mod cols, UI = row period
-        / cols, row period = recovered operational UI x operational columns. A UI carries
-        a transition iff its bit differs from the previous UI's, the convention the FBCSE
-        raster uses."""
-        empty = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
-        rsp = self._recovered_row_syncs()
-        rc = self.recovered_clock()
-        row_b = min(int(row_b), int(rsp.size))
-        if rc is None or row_a >= row_b or row_a < 0 or cols <= 0:
-            return empty
-        row_period = float(rc[1]) * max(1, int(self.column_count))
-        ui = row_period / cols
-        if ui <= 0.0:
-            return empty
-        ce = np.asarray(self.capture.clock_edges, dtype=np.int64)
-        lo_s = int(rsp[row_a])
-        hi_s = int(rsp[row_b]) if row_b < rsp.size else int(round(int(rsp[-1]) + row_period))
-        e = ce[int(np.searchsorted(ce, lo_s, side="left")):
-               int(np.searchsorted(ce, hi_s, side="left"))]
-        if e.size == 0:
-            return empty
-        k = np.searchsorted(rsp, e, side="right").astype(np.int64) - 1
-        col = np.rint((e - rsp[k]) / ui).astype(np.int64) % cols
-        return k, col
+    def _tx_region(self, sample: Optional[int]) -> Segment:
+        """The config region the TX map draws for `sample`: the region under it past the
+        bring-up, else the operational one — the segment of the decoder's column_count, else
+        the widest — so the raster, its scrollbar and its persistence agree."""
+        clock = self.row_clock
+        if sample is not None and int(sample) >= int(self.audio_start_sample):
+            return clock.segment_of(int(sample))
+        return next((g for g in clock.segments if g.columns == int(self.column_count)),
+                    None) or max(clock.segments, key=lambda g: g.columns)
 
     def _tx_bounds(self, sample=None):
-        """(origin_ui, cols, end_ui) the TX map draws — the config region UNDER `sample`
-        (past the bring-up), BOUNDED to that region so a multi-width capture is inspected
-        one region at a time at its true width (an 8-col region shows 8 columns), the same
-        way persistence is region-scoped. A single raster can't honestly span regions of
+        """(origin_ui, cols, end_ui) the TX map draws: the UIs of the region `_tx_region`
+        picks, from its first row's Column 0. A single raster can't honestly span regions of
         different widths, so scrolling stays within the region; move the cursor to inspect
-        another. Without a sample (or in the bring-up): operational origin → capture end."""
-        nui = int(self.capture.clock_edges.size)
-        seg = None
-        if sample is not None and int(sample) >= int(self.audio_start_sample):
-            seg = self._segment_for_sample(int(sample))
-        if self.is_dlv:
-            if seg is None:
-                seg = self._tx_operational_segment()
-            return self._tx_dlv_region(seg)[:3]
-        if seg is not None:
-            seg_start = int(seg["start_ui"])
-            cols = max(2, int(seg["column_count"]))
-            # Anchor the raster's Column 0 at the row opening (Sync1), not the segment's
-            # start_ui — for DLV start_ui is the CDS UI (the segment's CDS column), so
-            # without this the CDS lands at raster col 0 and the frame is shifted. 0 for
-            # FBCSE (unchanged). Region boundaries still use the unshifted seg_start.
-            origin = max(0, seg_start - self._seg_cds(seg))
-            later = [int(s["start_ui"]) for s in self.segments if int(s["start_ui"]) > seg_start]
-            end_ui = min(later) if later else nui
-            return origin, cols, min(end_ui, nui)
-        origin, cols = self._tx_geometry()
-        return origin, cols, nui
+        another."""
+        seg = self._tx_region(sample)
+        return seg.first_ui, max(2, seg.columns), self.row_clock.end_ui(seg)
 
     def tx_total_rows(self, sample: Optional[int] = None) -> int:
-        """Total 0-based bus rows the TX map can scroll through — the region under
-        `sample` (bounded to it), else the operational segment to the capture end.
-        `sample` selects the region geometry so the scrollbar matches the raster."""
-        ce = self.capture.clock_edges
-        if ce.size < 2 and not self.is_dlv:
+        """Total 0-based bus rows the TX map can scroll through: the rows of the region
+        `_tx_region` picks for `sample`, a trailing partial row included, so the scrollbar
+        matches the raster; 0 when the decode has under two UIs."""
+        if self.row_clock.total_uis < 2:
             return 0
         origin, cols, end_ui = self._tx_bounds(sample)
-        # Ceil, not floor: a region that ends mid-row still has that trailing partial
-        # row (tx_raster clips the missing columns via its valid mask), so it must stay
-        # reachable by the scrollbar rather than being dropped.
-        avail = max(0, int(end_ui) - origin)
-        return max(1, (avail + cols - 1) // cols)
+        return max(1, (max(0, int(end_ui) - origin) + cols - 1) // cols)
 
     def tx_row_for_sample(self, sample: int) -> int:
-        """0-based TX-map row containing `sample`, in the SAME (region-scoped) geometry
-        tx_raster draws at — so Show Toggles opens at (and scrolls to) the cursor's row.
-        Clamped to [0, tx_total_rows-1]."""
-        origin, cols, _end = self._tx_bounds(sample)
-        if self.is_dlv:
-            seg = (self._segment_for_sample(int(sample))
-                   if int(sample) >= int(self.audio_start_sample) else None)
-            row_lo = self._tx_dlv_region(seg or self._tx_operational_segment())[3]
-            row = self.bus_row_for_sample(int(sample)) - row_lo
-        else:
-            ui = self._ui_for_sample(int(sample))
-            row = (ui - origin) // cols if cols else 0
+        """0-based TX-map row containing `sample`: its bus row counted from the first row of
+        the region tx_raster draws, so Show Toggles opens at (and scrolls to) the cursor's
+        row. Clamped to [0, tx_total_rows-1]."""
+        row = int(self.row_clock.row_of(int(sample))) - self._tx_region(sample).row_base
         return int(max(0, min(row, self.tx_total_rows(sample) - 1)))
 
     def timing_column_roles(self, sample: Optional[int] = None) -> dict:
@@ -2412,14 +2572,8 @@ class Session:
         cols = max(2, int(self.column_count_at(sample)) if sample is not None
                    else int(self.column_count))
         roles: Dict[int, dict] = {}
-        try:
-            cells = self.grid_cells_at(sample, rows=128) if sample is not None \
-                else self.grid_cells(rows=128)
-        except Exception:
-            # Can't resolve the grid → report roles unknown (empty) rather than guessing.
-            # The caller then offers no per-driver filter, instead of mislabelling every
-            # column "manager" (a wrong-but-plausible filter with no signal).
-            return {}
+        cells = self.grid_cells_at(sample, rows=128) if sample is not None \
+            else self.grid_cells(rows=128)
         for cell in cells:
             c = int(cell.get("col", -1))
             if c < 0 or c >= cols or c in roles:
@@ -2440,51 +2594,38 @@ class Session:
         start on. A commit can change the bus clock rate / column count mid-capture (e.g.
         2 col → 16 col), and setup/hold only makes sense within a single clock rate, so
         each region is analysed on its own. Each: {label, section, start_sample,
-        end_sample, column_count, edges, mid_sample}; `label` leads with region_label and
-        `section` is the segment index. The column→driver map is NOT precomputed here
-        (see timing_column_roles) — the caller resolves it lazily for the region it shows,
-        keyed by mid_sample. The link-control region before audio start, and any zero-
-        width region (a truncated capture whose start UI overran the edges), are skipped. A
-        region ends where the Link stopped before a later bring-up (its clock stop), so no
-        region holds a clock stop or a bring-up's link control."""
-        ce = self.capture.clock_edges
-        if ce.size == 0 or not self.segments:
+        end_sample, column_count, edges, mid_sample}; a region runs from its first row's Row
+        Sync Point to the next one's (the last to the capture's last edge), `edges` is its UI
+        count, `label` leads with region_label and `section` is the segment index. The
+        column→driver map is NOT precomputed here (see timing_column_roles) — the caller
+        resolves it lazily for the region it shows, keyed by mid_sample. The link-control
+        region before audio start, and any zero-width region, are skipped. A region ends where
+        the Link stopped before a later bring-up (its clock stop), so no region holds a clock
+        stop or a bring-up's link control."""
+        clock = self.row_clock
+        if clock.total_uis == 0 or not self.segments:
             return []
         rate = self.sample_rate_hz or 1
         a = int(self.audio_start_sample)
-        dlv = self.is_dlv
         stops = sorted(int(r.clock_stop_sample) + 1 for r in self.link_controls[1:]
                        if r.clock_stop_sample is not None)
         out: List[dict] = []
-        for i, s in enumerate(self.segments):
-            su = int(s["start_ui"])
-            cols = max(1, int(s["column_count"]))
-            end_ui = int(self.segments[i + 1]["start_ui"]) if i + 1 < len(self.segments) else ce.size
-            if dlv:
-                # DLV clock_edges are the SPARSE DP-wire transitions (not one edge per UI),
-                # so ce[su] is meaningless. Each segment already carries its recovered-clock
-                # sample bounds — use them (next segment's start, or the audio end).
-                start_s = int(s["start_sample"])
-                end_s = (int(self.segments[i + 1]["start_sample"]) if i + 1 < len(self.segments)
-                         else int(self.audio_end_sample))
-            else:
-                start_s = int(ce[min(su, ce.size - 1)])
-                end_s = int(ce[min(end_ui, ce.size - 1)])
+        for seg in clock.segments:
+            nxt = clock.segment_after(seg)
+            end_s = nxt.start_sample if nxt is not None else int(self.last_sample())
             if end_s <= a:                       # entirely link-control — skip
                 continue
-            start_s = max(start_s, a)
+            start_s = max(seg.start_sample, a)
             end_s = min([end_s] + [st for st in stops if start_s < st < end_s])
             if end_s <= start_s:                 # zero/negative width (truncated) — skip
                 continue
             t0, t1 = start_s / rate, end_s / rate
             out.append({
-                "label": f"{self.region_label(i)}  ({t0:.2f}–{t1:.2f} s)",
-                "section": i,
+                "label": f"{self.region_label(seg.index)}  ({t0:.2f}–{t1:.2f} s)",
+                "section": seg.index,
                 "start_sample": start_s, "end_sample": end_s,
-                "column_count": cols,
-                # Region "size" for the default-selection (largest) pick: UI count for FBCSE;
-                # for DLV the sample span (its sparse edge count isn't a UI count).
-                "edges": int(end_s - start_s) if dlv else int(end_ui - su),
+                "column_count": seg.columns,
+                "edges": clock.end_ui(seg) - seg.first_ui,
                 "mid_sample": (start_s + end_s) // 2,
             })
         return out
@@ -2494,77 +2635,33 @@ class Session:
         """Physical data-line TRANSITION raster for the TX map — a where-is-real-data
         inspection that needs NO config CSV.
 
-        For `rows` capture rows starting at 0-based `start_row` (row 0 = the segment's
-        first complete row), and each column of the segment's geometry, report whether
-        that UI carried a data transition — a data edge within the UI's clock window.
-        This is raw payload activity (NOT the CDS's NRZS bit): idle/DC columns stay
-        blank, columns actually transporting toggle, and an interval/skipping port
-        shows as row-periodic gaps. `start_row` lets the view scroll the whole capture
-        a window at a time (see tx_total_rows).
+        For `rows` rows of the region `_tx_region` picks for `sample`, starting at 0-based
+        `start_row` (row 0 = the region's first row), and each column of its geometry, report
+        whether that UI carried a data transition (row_clock.transitions). This is raw
+        payload activity (NOT the CDS's NRZS bit): idle/DC columns stay blank, columns
+        actually transporting toggle, and an interval/skipping port shows as row-periodic
+        gaps. `start_row` lets the view scroll the region a window at a time (see
+        tx_total_rows).
 
         Column 0 is the row opening (Sync1); the CDS column is `cds_col` (Column 0 for
-        FBCSE; for DLV the region's CDS_HorizontalStart), flagged separately. Returns {column_count, cds_col,
-        row_labels (0-based, len == nrows), tx (nrows x ncols bool ndarray)}. Column
-        geometry is the auto-detected/segment count, so it works pre-CSV."""
-        ce = self.capture.clock_edges
-        de = self.capture.data_edges
-        # Draw at the region UNDER `sample` (bounded to it), else the operational geometry
-        # to the capture end — shared with tx_total_rows so the raster and scrollbar agree.
-        origin, cols, end_ui = self._tx_bounds(sample)
+        FBCSE; for DLV the region's CDS_HorizontalStart), flagged separately. Returns
+        {column_count, cds_col, row_labels (0-based, len == nrows), tx (nrows x ncols bool
+        ndarray)}. Column geometry is the auto-detected/segment count, so it works pre-CSV."""
+        seg = self._tx_region(sample)
+        cols = max(2, seg.columns)
         nrows = max(1, int(rows))
         start_row = max(0, int(start_row))
-        labels = [start_row + i for i in range(nrows)]
-        base = {"column_count": cols, "cds_col": self.cds_column_at(sample),
-                "row_labels": labels}
-        if self.is_dlv:
-            # DLV: rows are the recovered RSPs, not clock_edges indices (_tx_dlv_cells).
-            tx = np.zeros((nrows, cols), dtype=bool)
-            seg = (self._segment_for_sample(int(sample))
-                   if sample is not None and int(sample) >= int(self.audio_start_sample)
-                   else None) or self._tx_operational_segment()
-            _o, _c, _e, row_lo, row_hi = self._tx_dlv_region(seg)
-            a = row_lo + start_row
-            k, col = self._tx_dlv_cells(cols, a, min(row_hi, a + nrows))
-            tx[k - a, col] = True
-            return {**base, "tx": tx}
-        if ce.size < 2:
-            return {**base, "tx": np.zeros((nrows, cols), dtype=bool)}
-        # UI index of (window row i, col c): row 0's Column 0 is at `origin` (start_ui),
-        # so capture row (start_row + i) column c is origin + (start_row + i)*cols + c.
-        r = np.arange(nrows, dtype=np.int64)[:, None]
-        c = np.arange(cols, dtype=np.int64)[None, :]
-        ui = origin + (start_row + r) * cols + c                 # (nrows, cols)
-        nui = int(ce.size)
-        hi = min(nui, int(end_ui))                               # don't cross into the next region
-        valid = (ui >= 1) & (ui < hi)
-        uic = np.clip(ui, 1, nui - 1)
-        # A UI carries a transition iff its sampled bit differs from the previous UI's —
-        # i.e. a data edge in [clock_edge[ui-1], clock_edge[ui]). This matches the
-        # decoder's own convention (CColumnDetector: level[i] != level[i-1]); attributing
-        # the *next* interval's edge here would shift every column one left (lighting the
-        # guard columns). Index preserves ce's dtype so searchsorted stays same-dtype.
-        tx = (np.searchsorted(de, ce[uic]) - np.searchsorted(de, ce[uic - 1])) > 0
-        return {**base, "tx": tx & valid}
+        tx = np.zeros((nrows, cols), dtype=bool)
+        a = seg.row_base + start_row
+        k, col = self.row_clock.transitions(seg, a, min(seg.row_base + seg.rows, a + nrows))
+        tx[k - a, col] = True
+        return {"column_count": cols, "cds_col": self.cds_column_at(sample),
+                "row_labels": [start_row + i for i in range(nrows)], "tx": tx}
 
     def tx_persist_key(self, sample: Optional[int]) -> "tuple[int, int, int]":
-        """The (origin_ui, columns, end_ui) region key tx_persist_columns memoizes on —
-        the config region containing `sample` (its segment's start_ui to the next
-        segment's, in that segment's column count), else the operational region. end_ui is
-        clamped to the capture's clock edges. DLV uses the row-counted region of
-        _tx_dlv_region."""
-        ce = self.capture.clock_edges
-        seg = self._segment_for_sample(int(sample)) if sample is not None else None
-        if self.is_dlv:
-            return self._tx_dlv_region(seg or self._tx_operational_segment())[:3]
-        if seg is not None:
-            origin = int(seg["start_ui"])
-            cols = max(2, int(seg["column_count"]))
-            nxt = [int(s["start_ui"]) for s in self.segments if int(s["start_ui"]) > origin]
-            end_ui = min(min(nxt) if nxt else int(ce.size), int(ce.size))
-        else:
-            origin, cols = self._tx_geometry()
-            end_ui = int(ce.size)
-        return (origin, cols, end_ui)
+        """The (origin_ui, columns, end_ui) region key tx_persist_columns memoizes on: the
+        region `_tx_region` picks for `sample` (`_tx_bounds`)."""
+        return self._tx_bounds(sample)
 
     def tx_persist_cached(self, sample: Optional[int] = None):
         """The memoized tx_persist_columns result for `sample`'s region if it has already
@@ -2576,53 +2673,26 @@ class Session:
 
     def tx_persist_columns(self, sample: Optional[int] = None) -> "tuple[np.ndarray, int]":
         """(per-column ever-toggled boolean, column_count) for the CONFIGURATION REGION
-        containing `sample` — the TX-map persistence summary. Scoped to one config
+        `_tx_region` picks for `sample` — the TX-map persistence summary. Scoped to one config
         region (a segment), NOT the whole capture: a capture can reconfigure mid-stream
-        (e.g. 2col preamble -> 16col audio) and those geometries don't overlay. Scans
-        every UI in that region so a column that only transports deeper in the region
-        still lights up. `sample=None` uses the operational region. Column 0 is CDS.
+        (e.g. 2col preamble -> 16col audio) and those geometries don't overlay. Every UI in
+        the region counts, read through its data transitions (row_clock.transitions), so the
+        cost follows the region's data edges. Column 0 is CDS.
 
         Memoized on the region's (origin, cols, end_ui), since the cursor can sit anywhere
         within a region. Invalidated on re-decode (_redecode) — a scrambler/hub/
         SSP/override change can move segment boundaries."""
-        ce = self.capture.clock_edges
-        de = self.capture.data_edges
-        # Region bounds in UI space (covering segment → next segment / capture end).
         key = self.tx_persist_key(sample)
-        origin, cols, end_ui = key
         cache = getattr(self, "_tx_persist_cache", None)
         if cache is None:
             cache = self._tx_persist_cache = {}
         hit = cache.get(key)
         if hit is not None:
             return hit
-        lit = np.zeros(cols, dtype=bool)
-        lo = max(1, origin)
-        if self.is_dlv:
-            seg = self._segment_for_sample(int(sample)) if sample is not None else None
-            _o, _c, _e, row_lo, row_hi = self._tx_dlv_region(seg or self._tx_operational_segment())
-            _k, col = self._tx_dlv_cells(cols, row_lo, row_hi)
-            if col.size:
-                lit = np.bincount(col, minlength=cols).astype(bool)
-            result = (lit, cols)
-        elif ce.size < 2 or end_ui <= lo:
-            result = (lit, cols)
-        else:
-            # Which columns EVER toggled in the region. A UI toggled iff a data edge lands
-            # in its [prev_edge, edge) window (same convention as the per-UI form:
-            # searchsorted(de, ce[i]) - searchsorted(de, ce[i-1]) > 0). Instead of scanning
-            # every UI (a region can be 100s of millions of UIs), walk the DATA EDGES in the
-            # region: each edge falls in exactly one UI (hence one column), so this is
-            # O(#data edges in the region) with a vectorised bincount.
-            # de[k] in [ce[i-1], ce[i]) ⇒ UI i = searchsorted(ce, de[k], side="right").
-            d0 = int(np.searchsorted(de, ce[lo - 1], side="left"))    # first edge >= window start
-            d1 = int(np.searchsorted(de, ce[end_ui - 1], side="left"))  # first edge >= window end
-            if d1 > d0:
-                ui = np.searchsorted(ce, de[d0:d1], side="right").astype(np.int64)
-                in_win = (ui >= lo) & (ui < end_ui)                   # guard the boundary edges
-                col = (ui[in_win] - origin) % cols
-                lit = np.bincount(col, minlength=cols).astype(bool)
-            result = (lit, cols)
+        seg = self._tx_region(sample)
+        cols = key[1]
+        _k, col = self.row_clock.transitions(seg, seg.row_base, seg.row_base + seg.rows)
+        result = (np.bincount(col, minlength=cols).astype(bool), cols)
         cache[key] = result
         return result
 
@@ -2693,7 +2763,7 @@ class Session:
         # (effective_row < 0), e.g. one whose SSP falls past the end of the capture.
         eff_row = int(c.get("effective_row", -1))
         if eff_row >= 0:
-            return self._sample_at_bus_row(eff_row)
+            return self.sample_at_bus_row(eff_row)
         end = int(c.get("end_sample", start))
         row_delay = int(c.get("row_delay", 0))
         spU = (self.sample_rate_hz / self.ui_rate_hz) if self.ui_rate_hz else 0.0
@@ -2707,7 +2777,7 @@ class Session:
         # width at `end`: a 2col->16col commit's SSP boundary is ~Row_Delay rows of
         # the NEW (wide) geometry away, and a window sized with old_cols=2 lands inside
         # the stale 2-col segment.
-        after = [int(s["start_sample"]) for s in self.segments if int(s["start_sample"]) > end]
+        after = [g.start_sample for g in self.row_clock.segments if g.start_sample > end]
         wide = max(old_cols, self.column_count)
         window = end + int((row_delay + 3) * wide * spU * 1.5)
         cand = [b for b in after if b <= window]
@@ -2764,84 +2834,40 @@ class Session:
         row = cmd.get("bus_row")
         if row is None:
             row = self.bus_row_for_sample(int(cmd.get("start_sample", 0)))
-        return self._sample_at_bus_row(int(row))
+        return self.sample_at_bus_row(int(row))
 
     def row_sync_sample(self, sample: int) -> int:
         """The Row Sync Point sample (the RSP rising edge that opens Column 0) of the bus
         row containing `sample`. Anchors the cursor on a row-sync when selecting a CDS
         symbol or jumping to a commit, so it lands ON the RSP marker exactly as a command
-        does (see command_cursor_sample) rather than the Column-0 closing edge one UI
-        later. Idempotent: an RSP maps back to its own row (side='right' convention)."""
-        return self._sample_at_bus_row(self.bus_row_for_sample(int(sample)))
+        does (see command_cursor_sample). Idempotent: an RSP maps back to its own row."""
+        clock = self.row_clock
+        return int(clock.row_sync(clock.row_of(int(sample))))
 
-    def audio_store(self, mmap_dir=None, pdm_dc_block=False):
-        """An AudioStore of the decoded audio. Its samples are memmap-backed in `mmap_dir`
-        when one is given, and for a large capture (`large_results`) in a new subdirectory
-        of `results_dir`, removed with the Session; otherwise they are held in RAM."""
-        from .store.audio_store import AudioStore
-        own = mmap_dir is None and self.large_results
-        if own:
-            mmap_dir = self._results_store().audio_dir()
-        store = AudioStore.from_session(self, mmap_dir=mmap_dir, pdm_dc_block=pdm_dc_block)
-        if own:
-            mapped = [r for r in self.__dict__.get("_mapped_stores") or () if r() is not None]
-            self._mapped_stores = mapped + [weakref.ref(store)]
-            # The store holds the results directory until its memmaps are closed, so a store
-            # that outlives this Session still lets the directory be removed on Windows.
-            maps = [m for m in (getattr(a, "_mmap", None) for a in store._channels.values())
-                    if m is not None]
-            weakref.finalize(store, _close_maps, maps, self._results_store())
+    def audio_store(self):
+        """The decode's audio store, built on the first call and kept until the next decode;
+        a replaced store is closed by `release_replaced()` or `close()`. What the build could
+        not decide for certain (`AudioStore.notes`) is an import warning, and so is a note the
+        store adds later (a move of its arrays to RAM), when it is added (`AudioStore.on_note`).
+        A large capture's store (`large_results`) keeps its arrays in files of a scratch folder
+        of its own (`AudioStore.from_session`)."""
+        store = self.__dict__.get("_audio_store")
+        if store is None:
+            from .store.audio_store import AudioStore
+            store = self._audio_store = AudioStore.from_session(self)
+            from . import import_notes
+            label = self.source_label()
+            for note in store.notes:
+                import_notes.warn(label, note)
+            store.on_note(lambda note: import_notes.warn(label, note))
         return store
 
-    def _segment_for_sample(self, sample: int) -> Optional[dict]:
-        """The decode segment (column count + row base) covering `sample`. A
-        multi-config capture (e.g. 2col -> 8col) has one segment per column count;
-        the symbol viewer / grid must use the right one or it mis-frames the region.
-
-        Selected in UI space (start_ui), NOT by the closing-edge `start_sample`: a segment
-        begins at its first row's Row Sync Point (the rising edge opening Column 0, one UI
-        before start_sample), which is exactly where a width-changing sync-point commit
-        takes effect and where the cursor is anchored. Comparing start_sample would leave
-        a cursor sitting on that RSP in the OLD segment.
-
-        DLV is the exception: its `clock_edges` are the sparse DP transitions, so
-        `_ui_for_sample` (an edge count) is NOT the source UI and would mis-select the
-        segment. The recovered UI can't be indexed off clock_edges, so DLV compares the real
-        `start_sample` instead — the ≤1-UI RSP-edge subtlety above is immaterial next to
-        picking the right width for the entire region."""
-        if not self.segments:
-            return None
-        if self.is_dlv:
-            seg = self.segments[0]
-            for s in self.segments:
-                if int(s["start_sample"]) <= int(sample):
-                    seg = s
-                else:
-                    break
-            return seg
-        ui = self._ui_for_sample(int(sample))
-        seg = self.segments[0]
-        for s in self.segments:
-            if int(s["start_ui"]) <= ui:
-                seg = s
-            else:
-                break
-        return seg
-
     def segment_index_for_sample(self, sample: int) -> int:
-        """Index (in segments()) of the config section covering `sample` — the key
-        for section-scoped what-if register overrides. 0 when there are no segments.
-        RSP-aligned in UI space (see _segment_for_sample); DLV compares start_sample
-        since its clock_edges aren't per-UI."""
-        key, field = ((int(sample), "start_sample") if self.is_dlv
-                      else (self._ui_for_sample(int(sample)), "start_ui"))
-        idx = 0
-        for i, s in enumerate(self.segments or []):
-            if int(s[field]) <= key:
-                idx = i
-            else:
-                break
-        return idx
+        """Index (in segments()) of the config section covering `sample`: the region whose
+        rows hold the sample's row, so a region opens at its first row's Row Sync Point, where
+        a width-changing commit takes effect. The key for section-scoped what-if register
+        overrides; 0 when there are no segments."""
+        return self.row_clock.segment_of(int(sample)).index
 
     def source_label(self) -> str:
         """A short human name for the loaded capture (for the window title / UI),
@@ -2857,42 +2883,36 @@ class Session:
         platform."""
         from . import import_notes
         s = source or {}
-        t = s.get("type")
-        if t == "demo":
+
+        def name(key: str) -> Optional[str]:
+            v = s.get(key)
+            got = import_notes.source_name(v) if isinstance(v, (str, bytes, os.PathLike)) else ""
+            return got or None
+        if s.get("type") == "demo":
             # Name which demo is loaded (one per audio-mode PHY, plus the flow-control
-            # variant).
+            # variant). A label never raises: a phy that is not a whole number is named by
+            # the check that reads it (`_source_int`).
             if s.get("variant") == "flow_control":
                 return "Flow Control Demo Capture"
-            phy = s.get("phy")
-            # A label never raises: a phy that is not a whole number is named by the check
-            # that reads it (`_source_int`).
-            known = isinstance(phy, int) and not isinstance(phy, bool) and phy > 0
-            return f"PHY{phy} Demo Capture" if known else "Demo Capture"
-        # Single-file sources carry the actual file in "path"; any clock/data here are
-        # CHANNELS within that file (e.g. analog CSV "CH1"/"CH2", .sal channel indices),
-        # not filenames — so the file's basename is the right label. Check this FIRST,
-        # before the two-file cases, or an analog CSV would show "CH1 & CH2".
-        path = s.get("path")
-        if path:
-            return import_notes.source_name(str(path))
-        # Two-file sources: a .wfm pair (clock_path/data_path) or a Saleae binary pair
-        # (clock/data ARE the two file paths). Show both channel files.
-        clock_path, data_path = s.get("clock_path"), s.get("data_path")
-        if clock_path and data_path:
-            return f"{import_notes.source_name(str(clock_path))} & {import_notes.source_name(str(data_path))}"
-        clock, data = s.get("clock"), s.get("data")
-        if clock and data:
-            return f"{import_notes.source_name(str(clock))} & {import_notes.source_name(str(data))}"
-        for key in ("clock", "data", "clock_path", "data_path"):
-            v = s.get(key)
-            if v:
-                return import_notes.source_name(str(v))
-        return "Capture"
+            phy = untrusted.whole(s.get("phy"), 1)
+            return f"PHY{phy} Demo Capture" if phy is not None else "Demo Capture"
+        # Single-file sources carry the file in "path"; any clock/data there are CHANNELS
+        # within it (analog CSV "CH1"/"CH2", .sal channel indices), so "path" is read first.
+        # Two-file sources (a .wfm pair, a Saleae binary pair) show both files. A value that
+        # is not text or a path names nothing.
+        names = [name(k) for k in ("path", "clock_path", "data_path", "clock", "data")]
+        if names[0]:
+            return names[0]
+        for pair in ((names[1], names[2]), (names[3], names[4])):
+            if all(pair):
+                return f"{pair[0]} & {pair[1]}"
+        return next((n for n in names[1:] if n), None) or "Capture"
 
     def section_ui_stats(self) -> List[dict]:
         """Per config-section UI (unit-interval) period statistics, in nanoseconds:
-        mean / min / max of the clock-edge spacing within each section's sample
-        span. UI can change between sections (a mid-stream reconfiguration), so this
+        mean / min / max of the UI widths the row clock measures in each section
+        (row_clock.ui_widths: the clock-edge spacing on a forwarded clock, each row's
+        recovered UI on DLV). UI can change between sections (a mid-stream reconfiguration), so this
         is reported per section rather than one figure. Idle gaps (> 4x the section
         median, e.g. between bursts) are excluded so they don't dwarf the real UI.
 
@@ -2900,53 +2920,42 @@ class Session:
         samples, so a UI of 20.35 samples is spaced 20, 20, 21, ... and the median is
         the commoner integer (off by up to half a sample per UI). Returns one dict per
         section: section, column_count, ui_ns,
-        ui_min_ns, ui_max_ns (empty if there are no clock edges)."""
-        clk = np.asarray(self.capture.clock_edges, dtype=np.int64)
+        ui_min_ns, ui_max_ns (empty if there are no clock edges).
+
+        Computed once per decode (memoised on the decoder it describes): a section's
+        widths are one array, the only allocation."""
+        memo = getattr(self, "_ui_stats", None)
+        if memo is not None and memo[0] is self.decoder:
+            return memo[1]
+        stats = self._section_ui_stats()
+        self._ui_stats = (self.decoder, stats)
+        return stats
+
+    def _section_ui_stats(self) -> List[dict]:
         rate = int(self.sample_rate_hz) or 1
         to_ns = 1e9 / rate
-        segs = self.segments or [{"start_sample": 0, "column_count": self.column_count}]
-        starts = [int(s.get("start_sample", 0)) for s in segs]
+        clock = self.row_clock
         out: List[dict] = []
-        if self.is_dlv:
-            # DLV clock_edges are the SPARSE DP-wire transitions (not one per UI), so their
-            # gaps are run-lengths, NOT the UI period. Derive the UI from the recovered
-            # clock: the row period (recovered Row-Sync spacing) is constant, so a section's
-            # UI = row_period / its column count. min/max come from the per-row jitter.
-            rsp = self._recovered_row_syncs()
-            for i, s in enumerate(segs):
-                cols = max(1, int(s.get("column_count", 0)))
-                lo = starts[i]
-                hi = starts[i + 1] if i + 1 < len(starts) else int(self.audio_end_sample)
-                rr = rsp[(rsp >= lo) & (rsp < hi)]
-                gaps = np.diff(rr) * to_ns                     # row periods in this section
-                if gaps.size == 0:
-                    continue
-                per = gaps / cols                              # UI = row period / columns
-                med = float(np.median(per))
-                band = per[(per > 0) & (per < 4 * med)] if med > 0 else per
-                if band.size == 0:
-                    band = per
-                out.append({"section": i, "column_count": cols, "ui_ns": float(band.mean()),
-                            "ui_min_ns": float(band.min()), "ui_max_ns": float(band.max())})
-            return out
-        for i, s in enumerate(segs):
-            lo = starts[i]
-            hi = starts[i + 1] if i + 1 < len(starts) else (int(clk[-1]) + 1 if clk.size else lo)
-            # clock_edges is sorted, so bisect the segment's [lo, hi) span instead of a
-            # full-array boolean mask: O(segments x log N + N), not O(segments x N).
-            i0 = int(np.searchsorted(clk, lo, side="left"))
-            i1 = int(np.searchsorted(clk, hi, side="left"))
-            a = clk[i0:i1]
-            gaps = np.diff(a) * to_ns
+        for i, g in enumerate(clock.segments):
+            gaps = clock.ui_widths(g)
             if gaps.size == 0:
                 continue
-            med = float(np.median(gaps))
-            band = gaps[(gaps > 0) & (gaps < 4 * med)] if med > 0 else gaps
-            if band.size == 0:
-                band = gaps
-            out.append({"section": i, "column_count": int(s.get("column_count", 0)),
-                        "ui_ns": float(band.mean()), "ui_min_ns": float(band.min()),
-                        "ui_max_ns": float(band.max())})
+            med = _median_in_place(gaps)
+            lo_g, hi_g = (0, 4 * med) if med > 0 else (-np.inf, np.inf)
+            total, count, least, most = 0.0, 0, np.inf, -np.inf
+            for blk in blockwise(gaps.size, _STATS_BLOCK):
+                part = gaps[blk]
+                band = part[(part > lo_g) & (part < hi_g)]
+                if band.size:
+                    total += float(band.sum())
+                    count += band.size
+                    least, most = min(least, float(band.min())), max(most, float(band.max()))
+            if not count:                                  # no spacing inside the band
+                total, count = float(gaps.sum()), gaps.size
+                least, most = float(gaps.min()), float(gaps.max())
+            out.append({"section": i, "column_count": g.columns,
+                        "ui_ns": total / count * to_ns, "ui_min_ns": least * to_ns,
+                        "ui_max_ns": most * to_ns})
         return out
 
     def column_count_at(self, sample: Optional[int]) -> int:
@@ -2956,121 +2965,31 @@ class Session:
         cursor rather than always using the final `column_count`."""
         if sample is None or len(self.segments) <= 1:
             return self.column_count
-        seg = self._segment_for_sample(int(sample))
-        return int(seg["column_count"]) if seg else self.column_count
-
-    def _ui_for_sample(self, sample: int) -> int:
-        """Absolute source UI index owning `sample`, using the Row-Sync-Point convention:
-        a sample sitting exactly on a Column-0 RSP rising edge belongs to the row that edge
-        OPENS (side='right'), not the one it closes — so a commit point / command anchored
-        at its RSP (see _sample_at_bus_row) maps back to its own row, and hovering a CDS/
-        commit marker reports the row it starts. Interior samples are unaffected (left ==
-        right off an edge). (bus_rows_for_samples keeps the closing-edge convention for
-        audio data bits, whose last-column sample point lands on the NEXT row's RSP edge
-        yet belongs to the row it sits in.)
-
-        DLV: `clock_edges` are the sparse DP transitions, so searchsorting them gives an
-        edge count, NOT the source UI index. The recovered UI period is constant within a
-        segment and rows are integer UIs, so the UI index is the segment's `start_ui` plus
-        how many recovered UIs `sample` sits past that segment's Column-0 anchor
-        (`start_sample`)."""
-        sample = max(0, int(sample))
-        if self.is_dlv:
-            rc = self.recovered_clock()
-            ui = rc[1] if rc else 0.0
-            seg = self._segment_for_sample(sample)     # DLV: selected by start_sample
-            if seg is not None and ui > 0.0:
-                # The recovered bit clock changes with the geometry (row rate constant, UI =
-                # row_period / columns), so use THIS segment's UI — not the final operational
-                # one — or Safe-Lock UIs get over-counted and the mapping goes non-monotonic
-                # across the commit. row_period = operational UI * operational columns.
-                seg_ui = ui * self.column_count / max(1, int(seg["column_count"]))
-                off = int(round((sample - int(seg["start_sample"])) / seg_ui))
-                # A segment's UIs end where the next one's begin: the recovered clock skips
-                # a stopped Link's stretch, so a sample in it maps to the restart's UI.
-                nxt = next((int(b["start_ui"]) for a, b in zip(self.segments, self.segments[1:])
-                            if a is seg), None)
-                at = int(seg["start_ui"]) + max(0, off)
-                return at if nxt is None else min(at, nxt)
-        return int(_searchsorted(self.capture.clock_edges, sample, side="right"))
+        return self.row_clock.segment_of(int(sample)).columns
 
     def _recovered_row_syncs(self) -> np.ndarray:
         """The DLV Row Sync Points as a sorted int64 array, entry k bus row k (empty for
         FBCSE). See DlvClockAnalysis.recovered_row_syncs."""
-        return self._dlv_clock.recovered_row_syncs()
+        return self._dlv_clock.recovered_row_syncs(self.row_clock)
 
     def cds_column_samples(self, lo_sample: int, hi_sample: int,
                            max_marks: int = 4000) -> np.ndarray:
-        """Capture sample numbers of the rising clock edge that *begins* each
-        Column-0 (the CDS column) — the Row Sync Point — within
-        [lo_sample, hi_sample].
+        """Row Sync Points within [lo_sample, hi_sample): the sample each bus row opens at,
+        the rising edge that begins its Column 0 (row_clock.rows_in, row_sync) — the clock
+        edge before each Column-0 UI on FBCSE, the recovered per-row Sync1 on DLV.
 
-        Column 0 recurs every `column_count` UIs from each segment's `start_ui`.
-        The decoder aligns to a rising clock edge and calls the UI *after* it
-        Column 0 (see Decoder::resync / run: "the rising edge is the alignment UI;
-        Column 0 is the NEXT UI"), so the segment's `start_ui` is that next UI and
-        its own bounding edge `clock_edges[start_ui]` is the *falling* edge. The
-        rising edge that opens the CDS UI — the Row Sync Point — is therefore the
-        preceding edge `clock_edges[start_ui - 1 + k*column_count]`, which is what
-        we mark. A capture that reconfigures its geometry mid-stream has one
-        segment per width, so each is walked over its own UI span.
-
-        PHY3 (DLV) has no forwarded clock, so `clock_edges` are the sparse DP-wire
-        transitions (they toggle only when the level changes), NOT one edge per UI —
-        the per-UI indexing above would place non-periodic marks. Instead the marks
-        come straight from the virtual PLL's recovered per-row Sync1 samples, which
-        are the true (periodic) Row Sync Points.
-
-        Returns an empty array when the window would hold more than `max_marks`
-        CDS columns — too dense to be legible, so the caller hides the marks and
-        lets the user zoom in.
-        """
-        if self.is_dlv:
-            syncs = self._recovered_row_syncs()
-            if syncs.size == 0:
-                return np.zeros(0, dtype=np.uint64)
-            i0 = int(np.searchsorted(syncs, max(0, int(lo_sample)), side="left"))
-            i1 = int(np.searchsorted(syncs, int(hi_sample), side="right"))
-            sel = syncs[i0:i1]
-            if sel.size == 0 or sel.size > max_marks:     # none / too dense to be legible
-                return np.zeros(0, dtype=np.uint64)
-            return np.ascontiguousarray(sel.astype(np.uint64))
-        ce = self.capture.clock_edges
-        if ce.size == 0:
+        Returns an empty array when the window holds more than `max_marks` rows — too dense
+        to be legible, so the caller hides the marks and lets the user zoom in."""
+        clock = self.row_clock
+        rows = clock.rows_in(lo_sample, hi_sample)
+        if len(rows) == 0 or len(rows) > max_marks:      # none / too dense to be legible
             return np.zeros(0, dtype=np.uint64)
-        segs = self.segments or [{"start_ui": 0,
-                                  "column_count": max(2, self.column_count)}]
-        lo_ui = int(_searchsorted(ce, max(0, int(lo_sample)), side="left"))
-        hi_ui = min(int(_searchsorted(ce, int(hi_sample), side="right")), ce.size)
-        mark_arrays: List[np.ndarray] = []
-        total = 0
-        for i, seg in enumerate(segs):
-            origin = int(seg["start_ui"])
-            cols = max(1, int(seg["column_count"]))
-            seg_end = int(segs[i + 1]["start_ui"]) if i + 1 < len(segs) else ce.size
-            end_ui = min(seg_end, hi_ui)
-            if end_ui <= origin or end_ui <= lo_ui:
-                continue
-            first = max(origin, lo_ui)
-            k0 = (first - origin + cols - 1) // cols     # first Column-0 UI >= window start
-            # Column-0 UIs are an arithmetic progression (origin + k0*cols, step cols); the
-            # RSP is the rising edge that OPENS each (ui - 1). Drop a negative RSP (only
-            # ui==0).
-            uis = np.arange(origin + k0 * cols, end_ui, cols, dtype=np.int64)
-            rsps = uis - 1
-            rsps = rsps[rsps >= 0]
-            if rsps.size:
-                mark_arrays.append(rsps)
-                total += int(rsps.size)
-                if total > max_marks:                    # too dense — hide (caller zooms in)
-                    return np.zeros(0, dtype=np.uint64)
-        if not mark_arrays:
-            return np.zeros(0, dtype=np.uint64)
-        return np.ascontiguousarray(ce[np.concatenate(mark_arrays)])
+        return np.ascontiguousarray(clock.row_sync(np.arange(rows.start, rows.stop)),
+                                    dtype=np.uint64)
 
     def commit_column_samples(self, lo_sample: int, hi_sample: int) -> np.ndarray:
         """Row-Sync-Point sample positions of confirmed Commits within
-        [lo_sample, hi_sample] — placed where each commit actually **takes effect**,
+        [lo_sample, hi_sample) (`in_window`) — placed where each commit actually **takes effect**,
         not where the commit command sits.
 
         A sync-point commit (SSCR/SSPA) doesn't take effect when it completes: it
@@ -3082,59 +3001,30 @@ class Session:
         screen. Snapped to the Column-0 RSP of the row that contains the effect
         sample (same RSP edge as :meth:`cds_column_samples`)."""
         # The commit RSP samples don't depend on the viewport, so compute them ONCE
-        # (cached, invalidated on re-decode) and bisect to [lo, hi]: the Raw Capture
+        # (cached, invalidated on re-decode) and bisect to the window: the Raw Capture
         # pan/zoom calls this continuously.
-        allc = self._commit_rsp_samples_all()
-        if allc.size == 0:
-            return np.zeros(0, dtype=np.uint64)
-        i0 = int(np.searchsorted(allc, int(lo_sample), side="left"))
-        i1 = int(np.searchsorted(allc, int(hi_sample), side="right"))
-        return np.ascontiguousarray(allc[i0:i1])
+        return np.ascontiguousarray(in_window(self._commit_rsp_samples_all(), lo_sample,
+                                              hi_sample))
 
     def _commit_rsp_samples_all(self) -> np.ndarray:
-        """All confirmed-commit effect RSP samples (sorted, unique) for the whole
-        capture — the viewport-independent basis for :meth:`commit_column_samples`.
+        """All confirmed-commit effect RSP samples (sorted, unique) for the whole capture —
+        the viewport-independent basis for :meth:`commit_column_samples`: the Row Sync Point
+        of the row holding each commit's effect sample, where that row opens at or before it.
         Built lazily and cached; invalidated on re-decode."""
         cached = getattr(self, "_commit_rsp_cache", None)
         if cached is not None:
             return cached
-        if self.is_dlv:
-            # DLV: `clock_edges` aren't per-UI, so snap each commit's effect sample to
-            # the recovered Row Sync Point that opens its row (same marks cds uses).
-            syncs = self._recovered_row_syncs()
-            out: List[int] = []
-            if syncs.size:
-                for cmd in self._config_commands():
-                    if not commit_takes_effect(cmd):
-                        continue
-                    eff = int(self._effective_commit_sample(cmd))
-                    idx = int(np.searchsorted(syncs, eff, side="right")) - 1  # row start at/before
-                    if idx >= 0:
-                        out.append(int(syncs[idx]))
-            allc = (np.asarray(sorted(set(out)), dtype=np.uint64) if out
-                    else np.zeros(0, dtype=np.uint64))
-            self._commit_rsp_cache = allc
-            return allc
-        ce = self.capture.clock_edges
-        edges = []
-        if ce.size:
-            for cmd in self._config_commands():     # commits are in the small config list
-                if not commit_takes_effect(cmd):
-                    continue
-                eff = int(self._effective_commit_sample(cmd))    # SSP for sync-point commits
-                seg = self._segment_for_sample(eff)
-                if seg is None:
-                    continue
-                cols = max(1, int(seg["column_count"]))
-                origin = int(seg["start_ui"])
-                ui = self._ui_for_sample(eff)
-                k = (ui - origin) // cols                 # row within the segment
-                rsp = origin + k * cols - 1                # RSP edge opening that row
-                if 0 <= rsp < ce.size:
-                    edges.append(rsp)
-        allc = (np.ascontiguousarray(ce[np.asarray(sorted(set(edges)), dtype=np.int64)])
-                if edges else np.zeros(0, dtype=np.uint64))
-        self._commit_rsp_cache = np.asarray(allc, dtype=np.uint64)
+        clock = self.row_clock
+        out = set()
+        for cmd in self._config_commands():        # commits are in the small config list
+            if not commit_takes_effect(cmd):
+                continue
+            eff = int(self._effective_commit_sample(cmd))    # SSP for sync-point commits
+            row = int(clock.row_of(eff))
+            rsp = int(clock.row_sync(row))
+            if row in clock.rows and rsp <= eff:
+                out.add(rsp)
+        self._commit_rsp_cache = np.asarray(sorted(out), dtype=np.uint64)
         return self._commit_rsp_cache
 
     def _port_marks_sorted(self) -> Dict[str, np.ndarray]:
@@ -3168,94 +3058,22 @@ class Session:
         return cache
 
     def bus_row_for_sample(self, sample: int) -> int:
-        """The SWI3S bus row (Column-0 index) covering `sample`, on the same
-        continuous scale as the command table / symbol viewer: row_base +
-        (UI - start_ui) // column_count for the segment that covers it.
-
-        `start_ui` is the segment's ANCHOR UI, recorded at the segment's CDS column
-        (Column 0 for FBCSE; the PHY3 CDS_HorizontalStart for DLV), so the CDS offset is
-        added back to count rows from Column 0. It's 0 for FBCSE."""
-        seg = self._segment_for_sample(int(sample))
-        if seg is None:
-            return 0
-        cols = max(1, int(seg["column_count"]))
-        # DLV: anchor on the ACTUAL recovered row-opening (RSP) edges — exact and jitter-
-        # proof. A real analyzer samples off-multiple of the UI, so the edges land on a
-        # rounded, ±1-jittered grid; uniform UI arithmetic drifts from them and, at a row
-        # boundary, round()s the RSP edge down into the previous UI. The RSP that OPENS a row
-        # is the last one at/before the sample, and rsp[k] IS bus row k (the decoder records
-        # one RSP per row from Row 0 in mRowCounter order — the same numbering the commit's
-        # effective_row / segment row_base use). So bus row = searchsorted(rsp, s) - 1 and the
-        # inverse is rsp[row].
-        if self.is_dlv:
-            rsp = self._recovered_row_syncs()
-            if rsp.size:
-                return int(max(0, int(np.searchsorted(rsp, int(sample), side="right")) - 1))
-        ui = self._ui_for_sample(int(sample))
-        return int(seg["row_base"]) + (ui - int(seg["start_ui"]) + self._seg_cds(seg)) // cols
+        """The SWI3S bus row covering `sample`, on the same continuous scale as the command
+        table / symbol viewer (row_clock.row_of). A sample on a Row Sync Point belongs to the
+        row it opens, so a commit point or command anchored at its RSP maps back to its own
+        row."""
+        return int(self.row_clock.row_of(int(sample)))
 
     def bus_rows_for_samples(self, samples: np.ndarray) -> np.ndarray:
-        """Vectorised :meth:`bus_row_for_sample` for an array of samples — used to
-        row-number a whole window at once. Assigns each sample to its segment, then
-        computes rows with array ops."""
+        """Vectorised :meth:`bus_row_for_sample` for an array of samples — used to row-number
+        a whole window at once. A forwarded clock's edge belongs to the UI it closes, where an
+        audio bit is latched, so the last column's bit (on the next row's RSP edge) stays in
+        its row."""
         s = np.asarray(samples, dtype=np.int64)
         if s.size == 0:
             return np.zeros(0, dtype=np.int64)
-        segs = self.segments or [{"start_sample": 0, "start_ui": 0, "row_base": 0,
-                                  "column_count": max(2, self.column_count)}]
-        seg_starts = np.array([int(x["start_sample"]) for x in segs], dtype=np.int64)
-        origin = np.array([int(x["start_ui"]) for x in segs], dtype=np.int64)
-        base = np.array([int(x["row_base"]) for x in segs], dtype=np.int64)
-        cols = np.array([max(1, int(x["column_count"])) for x in segs], dtype=np.int64)
-        seg_idx = np.clip(np.searchsorted(seg_starts, s, side="right") - 1, 0, len(segs) - 1)
-        # DLV: row-number through the ACTUAL recovered RSP edges (exact, jitter-proof) —
-        # the same anchor as the scalar bus_row_for_sample, so the audio pane (batch) and
-        # the Timeline/commands (scalar) never diverge. rsp[k] IS bus row k (one RSP per row
-        # from Row 0, matching mRowCounter / effective_row), so bus row = searchsorted(rsp,s)-1.
-        if self.is_dlv:
-            rsp = self._recovered_row_syncs()
-            if rsp.size:
-                return np.maximum(0, np.searchsorted(rsp, s, side="right").astype(np.int64) - 1)
-        # side='left' (closing-edge convention): a data bit's sample point is its column's
-        # closing edge, which for the LAST column coincides with the next row's RSP edge but
-        # belongs to the row it sits in — unlike the scalar bus_row_for_sample / _ui_for_sample
-        # RSP convention (side='right') used for cursor / commit / marker anchoring.
-        ui = _searchsorted(self.capture.clock_edges, np.maximum(s, 0), side="left").astype(np.int64)
-        return base[seg_idx] + (ui - origin[seg_idx]) // cols[seg_idx]
-
-    def _sample_at_bus_row(self, row: int) -> int:
-        """Capture sample of bus `row`'s Row Sync Point — the rising edge that OPENS its
-        Column 0 (ce[ui-1]), NOT the closing/falling edge one UI later (ce[ui]). Per the
-        spec the Commit Synchronization Point is coincident with this RSP, so commit points
-        and command row-syncs anchor here; the inverse of bus_row_for_sample (which uses the
-        matching side='right' RSP convention). Picks the segment with the greatest
-        row_base <= row, then maps row -> its Column-0 UI -> the preceding (RSP) edge."""
-        row = int(row)
-        segs = self.segments or [{"start_ui": 0, "row_base": 0,
-                                  "column_count": max(2, self.column_count)}]
-        seg = segs[0]
-        for sgm in segs:                       # segments are row_base-ascending
-            if int(sgm["row_base"]) <= row:
-                seg = sgm
-            else:
-                break
-        cols = max(1, int(seg["column_count"]))
-        # DLV: return the ACTUAL recovered row-opening (RSP) edge for this bus row — the
-        # exact inverse of bus_row_for_sample (which indexes the same edges). rsp[k] IS bus
-        # row k (one RSP per row from Row 0, matching mRowCounter / a commit's effective_row),
-        # so bus row R opens at rsp[R]. Jitter-proof, and cursors/commits land exactly on the
-        # RSP mark AND on where the clock/data change geometry.
-        if self.is_dlv:
-            rsp = self._recovered_row_syncs()
-            if rsp.size:
-                idx = min(max(0, row), int(rsp.size) - 1)
-                return int(rsp[idx])
-        edges = self.capture.clock_edges
-        if edges is None or len(edges) == 0:
-            return 0
-        ui = int(seg["start_ui"]) + (row - int(seg["row_base"])) * cols
-        rsp = max(0, min(ui - 1, len(edges) - 1))   # the RSP rising edge opening Column 0
-        return int(edges[rsp])
+        return np.asarray(self.row_clock.row_of(np.maximum(s, 0), closing=True),
+                          dtype=np.int64)
 
     @staticmethod
     def _signed(values: np.ndarray, bits: np.ndarray) -> np.ndarray:
@@ -3354,8 +3172,15 @@ class Session:
         st = m["start"]
         if st.size == 0 or (base is not None and base.size == 0):
             return 0
-        starts = st if base is None else st[base]
-        return int(np.searchsorted(starts, int(sample)))
+        return self._filtered_index(st, base, sample)
+
+    @staticmethod
+    def _filtered_index(st: np.ndarray, base: Optional[np.ndarray], sample: int) -> int:
+        """The position of `sample` among the starts `st[base]` (all of `st` when `base` is
+        None), as `np.searchsorted` on them gives it: `st` is sorted and `base` ascending, so
+        it is the count of `base` below `st`'s own position, with no filtered copy made."""
+        k = int(np.searchsorted(st, int(sample)))
+        return k if base is None else int(np.searchsorted(base, k))
 
     def samples_by_position(self, lo: int, hi: int, ports=None, channels=None,
                             value_pred=None) -> List[dict]:
@@ -3385,18 +3210,17 @@ class Session:
         st = m["start"]
         if st.size == 0 or (base is not None and base.size == 0):
             return []
+        c = self._filtered_index(st, base, sample)
         if base is None:
-            c = int(np.searchsorted(st, int(sample)))
             sel = np.arange(max(0, c - half_window), min(st.size, c + half_window))
         else:
-            c = int(np.searchsorted(st[base], int(sample)))
             sel = base[max(0, c - half_window):min(base.size, c + half_window)]
         return self._marks_rows(m, sel)
 
     def port_sample_marks(self, lo_sample: int, hi_sample: int,
                           max_marks: int = 4000) -> Dict[str, np.ndarray]:
         """Read markers for the **active data ports** whose decoded values overlap
-        [lo_sample, hi_sample].
+        [lo_sample, hi_sample): start < hi and end >= lo.
 
         Unlike the per-UI clock grid, this reflects only the ports that actually
         transported audio: each decoded value carries the (device, dp, channel)
@@ -3413,12 +3237,14 @@ class Session:
         st = m["start"]
         if st.size == 0:
             return empty
-        lo, hi = int(lo_sample), int(hi_sample)
-        hi_idx = int(np.searchsorted(st, hi, side="right"))     # start <= hi
+        lo, hi = window_bound(lo_sample), window_bound(hi_sample)
+        if hi <= lo:                                            # an empty window
+            return empty
+        hi_idx = int(_searchsorted(st, hi, side="left"))        # start < hi
         # Back up to the first mark that could still straddle `lo`: any value with
         # start < lo - max_span has already ended before lo. Exact (a fixed backup
         # count could miss a value with a very long sample interval).
-        a = int(np.searchsorted(st, lo - m["max_span"], side="left"))
+        a = int(_searchsorted(st, lo - m["max_span"], side="left"))
         end = m["end"][a:hi_idx]
         keep = np.flatnonzero(end >= lo)                        # overlaps the window
         if keep.size == 0 or keep.size > max_marks:
@@ -3427,40 +3253,19 @@ class Session:
                 "device": m["device"][a:hi_idx][keep], "dp": m["dp"][a:hi_idx][keep],
                 "channel": m["channel"][a:hi_idx][keep]}
 
-    def _port_bit_window_uis(self, lo_sample: int, hi_sample: int):
-        """(start_ui, end_ui) source-UI range covering the capture-sample window
-        [lo_sample, hi_sample], for the on-demand windowed bit-sample decode. Returns
-        None when there are no edges or the range is empty.
-
-        DLV: clock_edges aren't per-UI, so map through the recovered-UI helper
-        (`_ui_for_sample`); searchsorting the sparse edges gives far-too-small UIs."""
-        if self.is_dlv:
-            lo_ui = self._ui_for_sample(max(0, int(lo_sample)))
-            hi_ui = self._ui_for_sample(int(hi_sample))
-            return (lo_ui, hi_ui) if hi_ui > lo_ui else None
-        ce = self.capture.clock_edges
-        if ce is None or len(ce) == 0:
-            return None
-        n = int(len(ce))
-        lo_ui = int(_searchsorted(ce, max(0, int(lo_sample)), side="left"))
-        hi_ui = min(int(_searchsorted(ce, int(hi_sample), side="right")), n - 1)
-        if hi_ui <= lo_ui:
-            return None
-        return lo_ui, hi_ui
-
     def port_bit_marks(self, lo_sample: int, hi_sample: int,
                        max_marks: int = 8000) -> Dict[str, np.ndarray]:
         """Per-data-bit sample points for the active data ports within
-        [lo_sample, hi_sample].
+        [lo_sample, hi_sample).
 
-        Each record is the exact clock edge at which one data bit was latched, with
-        the (device, dp, channel) that read it and `is_start` set on the MSB — the
-        bit that begins that sample's interval. This is what shows *which* edges are
-        bit samples (vs the value's start/end span from :meth:`port_sample_marks`).
+        Each record is the sample at which one data bit was latched, with the (device, dp,
+        channel) that read it and `is_start` set on the MSB — the bit that begins that
+        sample's interval. This is what shows *which* edges are bit samples (vs the value's
+        start/end span from :meth:`port_sample_marks`).
 
-        Decoded ON DEMAND for just this window (no full-capture collection / re-decode):
-        the C++ core restores the nearest transport-phase checkpoint recorded during the
-        initial decode and ticks the schedule across the window (see
+        Decoded ON DEMAND for exactly the UIs whose bit is read inside the window
+        (row_clock.uis_covering): the C++ core restores the nearest transport-phase checkpoint
+        recorded during the initial decode and ticks the schedule across those UIs (see
         Decoder::bitSamplesInWindow) — so enabling the overlay and navigating are cheap
         and every region (however far into the capture) resolves. Returns parallel arrays
         `sample, device, dp, channel, is_start`; empty when the window holds more than
@@ -3468,10 +3273,10 @@ class Session:
         empty = {"sample": np.zeros(0, np.int64), "device": np.zeros(0, np.int32),
                  "dp": np.zeros(0, np.int32), "channel": np.zeros(0, np.int32),
                  "is_start": np.zeros(0, np.uint8)}
-        window = self._port_bit_window_uis(lo_sample, hi_sample)
-        if window is None:
+        u0, u1 = self.row_clock.uis_covering(lo_sample, hi_sample)
+        if u1 <= u0:
             return empty
-        b = self.decoder.bit_samples_window(window[0], window[1])
+        b = self.decoder.bit_samples_window(u0, u1 - 1)
         s = np.asarray(b["sample"], dtype=np.int64)
         if s.size == 0 or s.size > max_marks:
             return empty
@@ -3484,23 +3289,13 @@ class Session:
                 "channel": np.asarray(b["channel"], dtype=np.int32)[order],
                 "is_start": np.asarray(b["is_start"], dtype=np.uint8)[order]}
 
-    def _symbol_start_ui(self, desired: int, origin: int, cols: int, cds: int = 0) -> int:
-        """Snap a desired symbol-decode start UI to a Column-0 boundary. decode_symbols
-        counts columns from `start_ui` (treating it as Column 0) and reads the CDS at
-        `cds_column`, so start_ui MUST land on Column 0 — otherwise the column counter is
-        phase-shifted and it samples the wrong column (for DLV, `origin` is the CDS column
-        at Column 2, so `origin + k*cols` would sit on Column 2, making it read Sync1 as the
-        CDS). Column 0 of `origin`'s row is `origin - cds` (`cds` is the segment's CDS
-        column); snap down to that lattice. For
-        the shared DLV source the seek path needs start_ui > 0, so bump a Column-0-of-row-0
-        result to the next row (row 0 carries only Sync/CDS framing — no data lost)."""
-        if cols <= 0 or origin >= (2 ** 64 - 1):
-            return max(0, int(desired))
-        col0 = int(origin) - int(cds)                             # Column-0 UI (== origin for FBCSE)
-        s = int(desired) - ((int(desired) - col0) % cols)         # snap down to a Column-0 boundary
-        if self.is_dlv and s <= 0:
-            s = col0 + cols                                       # row 1's Column 0 (seek path needs > 0)
-        return max(0, s)
+    def _symbol_start_ui(self, row: int, dlv: bool) -> int:
+        """The UI a symbol decode starts at to frame bus `row`: its Column 0, the UI
+        decode_symbols counts columns from. A DLV window read seeks the shared source, which
+        needs a start past UI 0, so row 0 of a DLV decode starts at row 1 (row 0 carries only
+        Sync/CDS framing)."""
+        ui = int(self.row_clock.ui_of_row(row))
+        return int(self.row_clock.ui_of_row(row + 1)) if dlv and ui <= 0 else ui
 
     def _hub_depth_list(self) -> List[int]:
         """Device i's hub depth at index i, for decode_symbols: the symbol pane frames a
@@ -3511,115 +3306,95 @@ class Session:
         """Re-decode the CDS into classified 8b/10b symbols (fresh source), framed with the
         session's hub depths as the decode frames them.
 
-        With no `start_ui`, decodes from the FIRST segment using that segment's
-        column count (not the final one) so the start of a multi-config capture
-        frames correctly. Rows match the streaming decoder via the segment's
-        Column-0 origin + cumulative row base. The decode ends at the next segment's
-        Column-0 UI, as symbols_around's does, so no symbol is framed with the first
-        segment's column count past it.
+        Decodes the FIRST segment with that segment's column count (not the final one), so
+        the start of a multi-config capture frames correctly, from the Column 0 of the row
+        holding `start_ui` (the segment's first row with none). Rows match the streaming
+        decoder (the segment's anchor UI + row base). The decode ends at the next segment's
+        anchor UI, as symbols_around's does, so no symbol is framed with the first segment's
+        column count past it.
         """
-        seg = self.segments[0] if self.segments else None
-        cols = seg["column_count"] if seg else self.column_count
-        origin = seg["start_ui"] if seg else (2 ** 64 - 1)
-        base = seg["row_base"] if seg else 0
-        cds = self._seg_cds(seg)
-        su = self._symbol_start_ui(start_ui or (seg["start_ui"] if seg else 0), origin, cols, cds)
-        after = ([int(s["start_ui"]) for s in self.segments if int(s["start_ui"]) > origin]
-                 if seg else [])
-        end_ui = min(after) if after else 0
+        clock = self.row_clock
+        seg = clock.segments[0]
         src, dlv, cds = self._symbol_source(seg)
-        return swi3score.decode_symbols(src, cols, max_symbols, su, origin, base,
-                                        end_ui, dlv, cds, hub_depths=self._hub_depth_list())
+        if not self.segments:
+            return swi3score.decode_symbols(src, self.column_count, max_symbols, max(0, start_ui),
+                                            2 ** 64 - 1, 0, 0, dlv, cds,
+                                            hub_depths=self._hub_depth_list())
+        row = max(seg.row_base, int(clock.row_of_ui(start_ui))) if start_ui else seg.row_base
+        nxt = clock.segment_after(seg)
+        return swi3score.decode_symbols(src, seg.columns, max_symbols,
+                                        self._symbol_start_ui(row, dlv), seg.start_ui,
+                                        seg.row_base, nxt.start_ui if nxt else 0, dlv, cds,
+                                        hub_depths=self._hub_depth_list())
 
     def symbols_around(self, sample: int, max_symbols: int = 1024) -> List[dict]:
-        """Symbols at/just before the Column-0 row containing `sample`, framed with
-        the column count of the segment that covers `sample` and numbered on the
-        same continuous bus-row scale as the command table.
+        """Symbols at/just before the row containing `sample`, framed with the column count
+        of the segment that covers `sample` and numbered on the same continuous bus-row scale
+        as the command table.
 
-        The window starts a small margin BEFORE the target row: the 8b/10b decoder
-        must re-acquire on a comma after the seek, and a command's SPM comma sits
-        ~10 rows before the start_sample the parser reports — without the backup
-        the window would skip past this command's comma to the next one's.
+        The window starts a margin of rows BEFORE the target row (about half the window), so
+        selecting a command JUMPS to its comma (an SPM comma sits ~10 rows before the
+        start_sample the parser reports) and keeps the earlier symbols in the buffer for the
+        user to scroll back to.
 
-        The decode is capped at the NEXT segment's Column-0 UI (`end_ui`) so a seek
-        into the tail of a segment can't run this segment's framing into the next
-        region's different width (which would send the comma hunt racing forward and
-        report runaway row numbers)."""
-        seg = self._segment_for_sample(sample)
-        if seg is None:
+        The decode is capped at the NEXT segment's anchor UI so a seek into the tail of a
+        segment can't run this segment's framing into the next region's different width."""
+        if not self.segments:
             return self.symbols(max_symbols)
-        cols = max(2, seg["column_count"])
-        origin = seg["start_ui"]
-        target = self._ui_for_sample(sample)
-        # Back up a large margin (about half the window) so selecting a command JUMPS
-        # to its comma but keeps the earlier symbols in the buffer — the pane scrolls
-        # the selection to the top, and the user can still scroll BACK in time rather
-        # than the window filtering everything before the command away. (The full
-        # capture isn't decoded; the window just centres the target instead of starting
-        # a few rows before it.)
-        BACKUP_ROWS = max(24, max_symbols // 2)
-        k = max(0, (target - origin) // cols - BACKUP_ROWS)
-        start_ui = self._symbol_start_ui(origin + k * cols, origin, cols, self._seg_cds(seg))
-        # Cap at the start of the following segment (0 = no cap for the last one).
-        after = [int(s["start_ui"]) for s in self.segments if int(s["start_ui"]) > origin]
-        end_ui = min(after) if after else 0
+        clock = self.row_clock
+        seg = clock.segment_of(int(sample))
+        backup_rows = max(24, max_symbols // 2)
+        row = max(seg.row_base, int(clock.row_of(int(sample))) - backup_rows)
+        nxt = clock.segment_after(seg)
         src, dlv, cds = self._symbol_source(seg)
-        return swi3score.decode_symbols(src, cols, max_symbols, start_ui, origin,
-                                        seg["row_base"], end_ui, dlv, cds,
+        return swi3score.decode_symbols(src, max(2, seg.columns), max_symbols,
+                                        self._symbol_start_ui(row, dlv), seg.start_ui,
+                                        seg.row_base, nxt.start_ui if nxt else 0, dlv, cds,
                                         hub_depths=self._hub_depth_list())
 
     def symbols_before(self, sample: int, max_symbols: int = 512) -> List[dict]:
-        """The nearest chunk of CDS symbols BEFORE the Column-0 row containing `sample`
-        — for decode-on-scroll back-history in the symbol pane. Decoded with the framing
-        of the section covering that region (on the continuous bus-row scale), so repeated
-        calls walk backward chunk by chunk, crossing config-section boundaries (each with
-        its own column count). Returns [] only at the capture start (nothing earlier).
+        """The nearest chunk of CDS symbols BEFORE `sample` — for decode-on-scroll
+        back-history in the symbol pane. Decoded with the framing of the section covering
+        that region (on the continuous bus-row scale), so repeated calls walk backward chunk
+        by chunk, crossing config-section boundaries (each with its own column count).
+        Returns [] only at the capture start (nothing earlier).
 
-        A window of ROWS ending at the anchor is walked backward until it decodes to
+        A window of ROWS ending at the anchor's UI is walked backward until it decodes to
         symbols. Realistic captures idle the CDS between the Manager's periodic keep-alive
         Pings ({ASW2601}), so the rows immediately before a Ping can be pure idle with no
         symbols — that is NOT the start, so skip the idle gap and keep looking rather than
         dead-ending. The window spans several Ping intervals, so the previous symbols are
         normally found in one step."""
         anchor = int(sample)
-        target = self._ui_for_sample(anchor)
-        if target <= 1 or not self.segments:
+        clock = self.row_clock
+        end_ui = int(clock.ui_of(anchor))
+        if end_ui <= 1 or not self.segments:
             return []
         # Rows per window: wide enough to comfortably span an idle Ping interval so a
         # single step lands on the previous symbols in the common case (~10 rows/symbol
         # when the CDS is dense, so max_symbols*10 also yields ~max_symbols there).
         win_rows = max(4096, max_symbols * 10)
-        idx = self.segments.index(self._segment_for_sample(max(0, anchor - 1))
-                                  or self.segments[0])
-        end_ui = target
-        guard = 0
-        while idx >= 0 and guard < 4096:
-            guard += 1
-            seg = self.segments[idx]
-            cols = max(2, seg["column_count"])
-            origin = seg["start_ui"]
-            rows_end = (end_ui - origin) // cols        # window end, rows from origin
-            if rows_end <= 0:                           # window is before this segment
-                idx -= 1
-                end_ui = origin
-                continue
+        seg: Optional[Segment] = clock.segment_of(max(0, anchor - 1))
+        for _ in range(4096):
+            if seg is None:
+                break
+            rows_end = int(clock.row_of_ui(end_ui)) - seg.row_base     # window end, in rows
             k = max(0, rows_end - win_rows)
-            start_ui = self._symbol_start_ui(origin + k * cols, origin, cols,
-                                             self._seg_cds(seg))
-            src, dlv, cds = self._symbol_source(seg)
-            # end_ui caps the decode at the window end
-            syms = swi3score.decode_symbols(src, cols, max_symbols + 64, start_ui, origin,
-                                            seg["row_base"], end_ui, dlv, cds,
-                                            hub_depths=self._hub_depth_list())
-            syms = [s for s in syms if int(s.get("start_sample", 0)) < anchor]
-            if syms:
-                return syms
-            # Idle window: step it further back (into the previous section at the origin).
-            if k > 0:
-                end_ui = start_ui
-            else:
-                idx -= 1
-                end_ui = origin
+            if rows_end > 0:
+                src, dlv, cds = self._symbol_source(seg)
+                start_ui = self._symbol_start_ui(seg.row_base + k, dlv)
+                syms = swi3score.decode_symbols(src, max(2, seg.columns), max_symbols + 64,
+                                                start_ui, seg.start_ui, seg.row_base, end_ui,
+                                                dlv, cds, hub_depths=self._hub_depth_list())
+                syms = [s for s in syms if int(s.get("start_sample", 0)) < anchor]
+                if syms:
+                    return syms
+                if k > 0:                       # idle window: step it further back
+                    end_ui = start_ui
+                    continue
+            # Before this section's rows: the previous section, up to this one's anchor.
+            end_ui = seg.start_ui
+            seg = clock.segments[seg.index - 1] if seg.index > 0 else None
         return []
 
     def register_files_at(self, sample: Optional[int]) -> Dict[int, DeviceRegisterFile]:
@@ -3641,13 +3416,12 @@ class Session:
         lo = bisect.bisect_left(reg_eff, reset)
         hi = bisect.bisect_right(reg_eff, int(sample))
         start, at = self._reg_checkpoint(reg_replay, lo, hi)
-        index = self.segment_index_for_sample(int(sample))
+        seg = self.row_clock.segment_of(int(sample))
         # Between a later Cold Start's Bus Reset and its restart the decode is still in the
         # old section, but the bus was reset: that section's what-ifs do not apply.
-        stale = bool(reset and self.segments
-                     and int(self.segments[index]["start_sample"]) < reset)
+        stale = bool(reset and self.segments and seg.start_sample < reset)
         return self._build_register_files_from_replay(reg_replay[at:hi],
-                                                      None if stale else index, start=start)
+                                                      None if stale else seg.index, start=start)
 
     #: Register-replay entries between two register checkpoints (`_reg_checkpoint`).
     REG_CHECKPOINT_EVERY = 512
@@ -3766,9 +3540,12 @@ class Session:
                 ov_next.add((d, a))                       # _NEXT-base rank
             else:
                 ov_curr.add((d, a))                       # single-ranked: its one bank is _CURR
-        # A region's imported config CSV is a baseline like the whole-capture one: CSV
-        # provenance, under any what-if (the same address in ov_* wins as UI).
-        region = self._csv_section_cfg.get(section) if section is not None else None
+        # The section's config CSV is a baseline: CSV provenance, under any what-if (the same
+        # address in ov_* wins as UI). Which one is the section's configuration source
+        # (_section_source; the last section's for the whole capture).
+        source = self._section_source(section)
+        region = (self._csv_section_cfg.get(section)
+                  if section is not None and source == "region" else None)
         csv_bases = region.written if region is not None else set()
         override_bases = ov_next | ov_curr
         snap = self._registers_snapshot(replay, overrides, start)
@@ -3784,12 +3561,12 @@ class Session:
 
         # C++ Source tag -> display Provenance; a what-if override wins as UI.
         src_prov = {1: Provenance.WRITTEN, 2: Provenance.READ}
-        # CSV-import baseline (Provenance.CSV): seed UNDERNEATH the snooped writes/reads
-        # so a post-commit capture (nothing on the wire) shows the CSV config, while any
-        # real bus write/read re-seeds the same address below and wins. The CSV is the
-        # capture's configuration through every bring-up (the decode keeps its ports
-        # across a later Cold Start too), so it seeds the state after a bus reset as well.
-        for dev, addr, cur, has_cur, _cs, nxt, has_next, _ns in self._csv_snap:
+        # CSV-import baseline (Provenance.CSV) of a section running the whole-capture CSV's
+        # ports: seed UNDERNEATH the snooped writes/reads so a post-commit capture (nothing
+        # on the wire) shows the CSV config, while any real bus write/read re-seeds the same
+        # address below and wins.
+        for dev, addr, cur, has_cur, _cs, nxt, has_next, _ns in (
+                self._csv_snap if source == "whole" else []):
             if (dev, addr) in override_bases:
                 continue
             file_for(dev).seed(addr, cur, bool(has_cur), Provenance.CSV,
@@ -3809,11 +3586,25 @@ class Session:
                               value: int) -> None:
         """Debug what-if: force (device, address) to `value` for config section
         `section_index`. Re-decodes so the Bus Grid, Register Map AND audio all
-        reflect it (Provenance.UI in the map). Section-scoped — see register_overrides."""
+        reflect it (Provenance.UI in the map). Section-scoped — see register_overrides.
+        Each argument is read in its DECODE_INPUT_DOMAINS range (`_checked_override`); one
+        outside raises ValueError naming it, and nothing changes."""
+        key, v = self._checked_override((section_index, device, address), value)
         with self._undone_on_failure():
-            self.register_overrides[(int(section_index), int(device), int(address))] = (
-                int(value) & 0xFF)
+            self.register_overrides[key] = v
             self._redecode()
+
+    @staticmethod
+    def _checked_override(key, value) -> Tuple[Tuple[int, int, int], int]:
+        """((section, device, address), value) of a what-if, each a whole number in its
+        DECODE_INPUT_DOMAINS range (`untrusted.checked_whole`), as a reopen reads it."""
+        if not isinstance(key, (tuple, list)) or len(key) != 3:
+            raise ValueError(f"register override key {untrusted.shown(key)} is not "
+                             f"(section, device, address)")
+        sect, dev, addr = (untrusted.checked_whole(k, *DECODE_INPUT_DOMAINS[f], f)
+                           for k, f in zip(key, ("section", "device", "address")))
+        return (sect, dev, addr), untrusted.checked_whole(value, *DECODE_INPUT_DOMAINS["value"],
+                                                          "value")
 
     # ---- Bus Grid label fields (pure display; no decode effect) ----
     #: Visualizer default: Channel|Bit (DisplayField.CHANNEL | DisplayField.BIT).
@@ -4011,8 +3802,8 @@ class Session:
 
     # ---- region-scoped forced column count ----
     def force_column_count_at(self, sample: Optional[int], columns: int) -> int:
-        """Pin the bus column count for the config region containing `sample`, and
-        re-decode. `columns` 0 removes the pin. Returns the section index affected.
+        """Pin the bus column count for the config region containing `sample`
+        (`force_column_count_in`), and return the section index affected.
 
         Per-region: a capture that reconfigures mid-stream has several real widths, so
         only the region under the cursor is pinned and the rest decode as the wire says.
@@ -4022,22 +3813,34 @@ class Session:
         which regions exist, and re-deriving the index afterwards would let the pin walk
         to a different region on each call."""
         sect = self.segment_index_for_sample(int(sample)) if sample is not None else 0
-        cols = int(columns)
-        if cols and not (_MIN_COLUMNS <= cols <= _MAX_COLUMNS):
-            raise ValueError(f"column count {cols} out of range ({_MIN_COLUMNS}..{_MAX_COLUMNS})")
+        self.force_column_count_in(sect, columns)
+        return sect
+
+    def force_column_count_in(self, section: int, columns: int) -> None:
+        """Pin the bus column count of config section `section` to `columns` and re-decode;
+        `columns` 0 or None removes the pin. A section outside DECODE_INPUT_DOMAINS
+        (`_checked_section`), or a count `checked_forced_column_count` does not take, raises
+        ValueError naming it."""
+        section = self._checked_section(section)
+        cols = checked_forced_column_count(columns, None)
         if cols:
-            if self.forced_column_sections.get(sect) == cols:
-                return sect                      # unchanged -> skip the full re-decode
-        elif sect not in self.forced_column_sections:
-            return sect
+            if self.forced_column_sections.get(section) == cols:
+                return                           # unchanged -> skip the full re-decode
+        elif section not in self.forced_column_sections:
+            return
         with self._undone_on_failure():
             if cols:
-                self.forced_column_sections[sect] = cols
+                self.forced_column_sections[section] = cols
             else:
-                del self.forced_column_sections[sect]
+                del self.forced_column_sections[section]
             self._store_forced_columns()
             self._redecode()
-        return sect
+
+    @staticmethod
+    def _checked_section(section) -> int:
+        """`section` as a config section index in its DECODE_INPUT_DOMAINS range
+        (`untrusted.checked_whole`); ValueError naming it otherwise."""
+        return untrusted.checked_whole(section, *DECODE_INPUT_DOMAINS["section"], "section")
 
     def clear_forced_column_sections(self) -> None:
         """Remove every region column-count pin and re-decode."""
@@ -4060,29 +3863,46 @@ class Session:
 
     # ---- a config CSV imposed on one region ----
     def apply_config_csv_at(self, sample: Optional[int], path: Optional[str]) -> int:
-        """Impose a Visualizer config CSV on the config region containing `sample` only,
-        and re-decode. `path` None/"" removes that region's CSV. Returns the section index.
-
-        Unlike apply_config_csv (ONE config from row 0, with the decoder in its CSV mode,
-        which stops it following the wire), the CSV becomes the region's register
-        state, through the section-scoped what-if path (both ranks, so it is in
-        effect without a commit) plus its width as a region pin, and every other region
-        decodes as the wire says. An explicit pin or what-if on the region still wins.
-
-        The section index is resolved before the re-decode, as force_column_count_at
-        does, so the CSV cannot walk to another region on a second call."""
+        """Impose a Visualizer config CSV on the config region containing `sample` only
+        (`apply_config_csv_in`), and return the section index. The index is resolved before
+        the re-decode, as force_column_count_at does, so the CSV cannot walk to another
+        region on a second call."""
         sect = self.segment_index_for_sample(int(sample)) if sample is not None else 0
-        if not path and sect not in self.csv_sections:
-            return sect
-        with self._undone_on_failure():
-            if path:
-                self.csv_sections[sect] = str(path)
-            else:
-                del self.csv_sections[sect]
-            self._store_csv_sections()
-            self._csv_section_cfg = self._read_csv_sections(report={sect} if path else set())
-            self._redecode()
+        self.apply_config_csv_in(sect, path)
         return sect
+
+    def apply_config_csv_in(self, section: int, path: Optional[str]) -> None:
+        """Impose a Visualizer config CSV on config section `section` only, and re-decode;
+        `path` None/"" removes that region's CSV. The file is read first
+        (`ConfigCsvSource.read`): one a global import refuses is refused with the same
+        exception, and nothing changes.
+
+        The CSV becomes the region's register state (its configuration source is "region",
+        which outranks a whole-capture CSV there), through the section-scoped what-if path
+        (both ranks, so it is in effect without a commit) plus its width as a region pin. A
+        whole-capture CSV (apply_config_csv) is the register state the capture starts from in
+        each region framed at its NumColumns: the capture's writes and commits apply on top of
+        it and later writes win, as the decode, the bus grid, the register map and the
+        exported config all build it (Decoder.h, ConfigSource). The capture's bring-ups and
+        commits frame the geometry, so every region with no CSV of its own decodes by that
+        rule, the wire's ports where no CSV applies. An explicit pin or what-if on the region
+        still wins."""
+        section = self._checked_section(section)
+        if not path and section not in self.csv_sections:
+            return
+        src = ConfigCsvSource.read(path) if path else None
+        with self._undone_on_failure():
+            regions = dict(self._csv_region)
+            if src is not None:
+                self.csv_sections[section] = src.path
+                regions[section] = src
+            else:
+                del self.csv_sections[section]
+                regions.pop(section, None)
+            self._csv_region = regions
+            self._csv_section_cfg = self._region_configs()
+            self._store_csv_sections()
+            self._redecode()
 
     def csv_section_at(self, sample: Optional[int]) -> str:
         """The config CSV imposed on the region containing `sample`, or "" if none."""
@@ -4096,42 +3916,30 @@ class Session:
         for sect, path in sorted(self.csv_sections.items()):
             self.source[f"{CSV_SECTION_KEY}{sect}"] = path
 
-    def _read_csv_sections(self, report: Optional[Set[int]] = None) -> Dict[int, RegionCsv]:
-        """Each region CSV, read. Its overrides set a dual-ranked register's _CURR rank as
-        well as the _NEXT the CSV writes, so the config is in effect from the region's
-        start without the commit the wire never sent; `written` keeps the addresses as
-        the CSV names them, which is how the register snapshot keys them. A CSV that
-        cannot be read is skipped (the workspace's Locate asks for a missing one before
-        this runs), leaving that region decoding as the wire says.
-
-        The import warnings of the regions in `report` (all of them when None) are
-        reported: what the upgrade and the native loader did not read as written, and a
-        CSV skipped as unreadable."""
+    def _read_region_csv(self, section: int, path: str):
+        """The region CSV entry a Session is made with: its `ConfigCsvSource`, or, for a file
+        that cannot be read (the workspace's Locate asks for a missing one before this
+        runs), an `UnreadCsv` that stays listed and decodes nothing, with a note."""
         from . import import_notes
-        from .ingest import visualizer_csv
+        try:
+            return ConfigCsvSource.read(path)
+        except (OSError, ValueError) as exc:
+            import_notes.warn(import_notes.source_name(path),
+                              f"not read ({read_reason(exc)}); region {int(section) + 1} "
+                              "decodes as the wire says.")
+            return UnreadCsv()
+
+    def _region_configs(self) -> Dict[int, RegionCsv]:
+        """Each region CSV the decode reads (`_csv_region`), as the decode and the views use
+        it. Its overrides set a dual-ranked register's _CURR rank as well as the _NEXT the
+        CSV writes, so the config is in effect from the region's start without the commit
+        the wire never sent; `written` keeps the addresses as the CSV names them, which is
+        how the register snapshot keys them."""
         out: Dict[int, RegionCsv] = {}
-        for sect, path in self.csv_sections.items():
-            loud = report is None or sect in report
-            norm = ""
-            try:
-                with contextlib.ExitStack() as quiet:
-                    if not loud:
-                        quiet.enter_context(import_notes.collect())
-                    norm = visualizer_csv.normalized_path(path)
-                    seed = swi3score.registers_from_csv(norm)
-                    visualizer_csv.report_csv_warnings(norm, path)
-            except Exception as exc:              # noqa: BLE001 - see the docstring
-                if loud:
-                    import_notes.warn(import_notes.source_name(path),
-                                      f"not read ({exc}); region {int(sect) + 1} decodes "
-                                      "as the wire says.")
+        for sect, src in self._csv_region.items():
+            if not isinstance(src, ConfigCsvSource):
                 continue
-            finally:
-                if norm and norm != path:
-                    try:
-                        os.remove(norm)
-                    except OSError:
-                        pass
+            seed = swi3score.registers_from_config(src.text)
             regs: Dict[Tuple[int, int], int] = {}
             written: Set[Tuple[int, int]] = set()
             width = 0
@@ -4183,9 +3991,9 @@ class Session:
     def set_register_overrides(self, overrides) -> None:
         """Bulk-replace the section-scoped what-if register overrides
         ({(section, device, address): value}) and re-decode once. Used to restore a
-        saved workspace's overlay in a single decode. See set_register_override."""
-        new = {(int(s), int(d), int(a)): int(v) & 0xFF
-               for (s, d, a), v in dict(overrides or {}).items()}
+        saved workspace's overlay in a single decode. Every entry is read as
+        set_register_override reads one, before any is stored."""
+        new = dict(self._checked_override(k, v) for k, v in dict(overrides or {}).items())
         if new == self.register_overrides:
             return                               # unchanged -> skip the full re-decode
         with self._undone_on_failure():
@@ -4230,25 +4038,19 @@ class Session:
         stays whole and in use. Every attribute is shared except the dict, list and set
         values, which are copied (`source` deeply), so nothing done to the fork reaches this
         Session, and the fork's decoder and source are its own once it re-decodes. The fork
-        starts with no on-disk results (`results_dir`) and no audio store of its own: what its
-        re-decode writes goes to a results directory of its own, and `close()` on a fork
-        that is not adopted removes that directory and leaves this Session's alone. Make it
-        on the thread that owns this Session; `adopt(fork)` there takes the result back."""
+        starts with no audio store of its own, so `close()` on a fork that is not adopted
+        closes only the stores it built. Make it on the thread that owns this Session;
+        `adopt(fork)` there takes the result back."""
         fork = object.__new__(_SessionFork)
         state = fork.__dict__
         for k, v in self.__dict__.items():
             state[k] = copy.copy(v) if type(v) in (dict, list, set) else v
         state["source"] = copy.deepcopy(self.source)
-        state["_results"] = None
-        state["_mapped_stores"] = []
-        state.pop("_replaced_results", None)
-        state.pop(_FORKS, None)
+        state["_audio_store"] = None
+        state.pop("_replaced_stores", None)
         state[_FORK_ASSIGNED] = set()
         state[_FORK_SOURCE_BASE] = copy.deepcopy(self.source)
         state[_FORK_PERIPHERAL_BASE] = dict(self.peripheral_maps)
-        state[_FORK_CONFIG_TMP] = self.__dict__.get("_config_csv_tmp")
-        state[_FORK_PARENT] = weakref.ref(self)
-        self.__dict__.setdefault(_FORKS, weakref.WeakSet()).add(fork)
         return fork
 
     def adopt(self, fork: "Session") -> None:
@@ -4260,22 +4062,18 @@ class Session:
         stays; a register map bound here meanwhile rebuilds the register files over the
         adopted decode.
 
-        A fork that re-decoded brings its own on-disk results and audio stores, which take
-        the place of this Session's. The replaced ones are kept until `release_replaced()`
-        (or `close()`), since an audio store made over them may still be on screen."""
+        A fork's audio store, built or cleared by its re-decode, takes the place of this
+        Session's. The replaced one is kept, with the stores the fork replaced, until
+        `release_replaced()` (or `close()`), since a view of it may still be on screen."""
         if not isinstance(fork, _SessionFork):
             raise TypeError("adopt() takes a Session made by fork()")
         state = fork.__dict__
         mine = self.__dict__
-        (mine.get(_FORKS) or set()).discard(fork)
-        state[_FORK_PARENT] = None
-        if "decoder" in state[_FORK_ASSIGNED]:
-            old = (mine.get("_results"), list(mine.get("_mapped_stores") or ()))
-            if old[0] is not None or old[1]:
-                mine.setdefault("_replaced_results", []).append(old)
-            mine["_results"] = state.get("_results")
-            mine["_mapped_stores"] = list(state.get("_mapped_stores") or ())
-        taken = (state[_FORK_ASSIGNED] | set(self._DECODE_INPUT_MAPS)) - {"source"}
+        if "_audio_store" in state[_FORK_ASSIGNED] and mine.get("_audio_store") is not None:
+            mine["_replaced_stores"] = [*mine.get("_replaced_stores", ()), mine["_audio_store"]]
+        mine["_replaced_stores"] = [*mine.get("_replaced_stores", ()),
+                                    *state.get("_replaced_stores", ())]
+        taken = (state[_FORK_ASSIGNED] | set(self._DECODE_INPUT_MAPS)) - {"source", "_replaced_stores"}
         for k in taken:
             if k in state:
                 mine[k] = state[k]
@@ -4296,37 +4094,10 @@ class Session:
                 self._config_commands_since_reset(), None)
 
 
-def _close_maps(maps, results) -> None:  # noqa: ARG001 - `results` is held, not used
-    """Close the memmaps `maps` of an audio store being collected. `results`, the
-    ResultsStore holding their files, is an argument only so it outlives them."""
-    for m in maps:
-        try:
-            m.close()
-        except (BufferError, ValueError, OSError):
-            pass
-
-
-def _release_results(results, mapped) -> None:
-    """Close each live audio store `mapped` refers to (weak references), then remove the
-    ResultsStore `results`; either may be None or empty."""
-    for ref in mapped or ():
-        store = ref()
-        if store is not None:
-            store.close()
-    if results is not None:
-        results.close()
-
-
 # The bookkeeping a fork keeps for Session.adopt, held in its __dict__ and never adopted.
 _FORK_ASSIGNED = "_fork_assigned"
 _FORK_SOURCE_BASE = "_fork_source_base"
 _FORK_PERIPHERAL_BASE = "_fork_peripheral_base"
-# The config CSV upgrade copy a fork shares with its Session and does not own (None once
-# it owns it), and a weak reference to that Session until it is adopted.
-_FORK_CONFIG_TMP = "_fork_config_tmp"
-_FORK_PARENT = "_fork_parent"
-# A Session's open forks (a WeakSet), held in its __dict__ and never copied into a fork.
-_FORKS = "_open_forks"
 
 
 class _SessionFork(Session):

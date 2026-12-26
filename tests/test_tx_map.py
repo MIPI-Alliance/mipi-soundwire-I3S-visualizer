@@ -39,7 +39,7 @@ def test_tx_raster_matches_edge_into_ui():
     # The raster draws at the OPERATIONAL geometry (the demo starts in safe-lock-2 and
     # widens 2 -> 8 -> 16 to the audio config), so recompute against that same geometry —
     # NOT segments[0], which is the narrow safe-lock preamble.
-    origin, cols = sess._tx_geometry()
+    origin, cols, _end = sess._tx_bounds(None)
     checked = 0
     for i in range(0, 64, 5):
         for c in range(cols):
@@ -151,7 +151,7 @@ def test_persistence_relabels_rows_0_to_n():
     # Anchor mid-capture, in the operational segment: there the real bus-row labels start
     # above 0, so only relabelling can make the gutter read 0..N-1.
     s = win._session
-    origin, cols = s._tx_geometry()
+    origin, cols, _end = s._tx_bounds(None)
     ui = min(origin + max(1, s.tx_total_rows() // 3) * cols, int(s.capture.clock_edges.size) - 1)
     samp = int(s.capture.clock_edges[ui])
     seen = {}
@@ -223,14 +223,14 @@ def test_tx_raster_uses_operational_geometry_not_preamble():
     r = sess.tx_raster(0, 8)
     assert r["column_count"] == 16, r["column_count"]         # not the 2-col preamble
     assert r["tx"].shape == (8, 16)
-    origin, cols = sess._tx_geometry()
+    origin, cols, _end = sess._tx_bounds(None)
     assert (origin, cols) == (401, 16)                        # anchored at the audio segment
     # tx_total_rows uses the same geometry (16-col rows), so the scrollbar agrees.
     avail = int(sess.capture.clock_edges.size) - 401
     assert sess.tx_total_rows() == max(1, (avail + 15) // 16)
     # Fallback: if no segment matches column_count, the widest wins.
     sess.column_count = 99
-    assert sess._tx_geometry()[1] == 16
+    assert sess._tx_bounds(None)[1] == 16
 
 
 def test_show_toggles_opens_at_cursor_row():
@@ -242,7 +242,7 @@ def test_show_toggles_opens_at_cursor_row():
     win = MainWindow()
     win.load_demo()
     s = win._session
-    origin, cols = s._tx_geometry()
+    origin, cols, _end = s._tx_bounds(None)
     ce = s.capture.clock_edges
     # A sample about a third of the way through -> a mid TX-map row.
     target_row = max(1, s.tx_total_rows() // 3)

@@ -10,15 +10,15 @@ the decode on load (fast, and keeps workspaces tiny + portable).
 from __future__ import annotations
 
 import json
-import ntpath
 import os
 from dataclasses import asdict, dataclass, field, fields, replace
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import import_notes
+from . import import_notes, paths, untrusted
 from .fsutil import write_whole
-from .model.registers import bundled_data_path
-from .session import CSV_SECTION_KEY, MAX_HUB_DEPTH, Session
+from .session import CSV_SECTION_KEY, DECODE_INPUT_DOMAINS, Session
+from .untrusted import clipped, repeats, shown
 
 # The format a save writes: per-Link state in `links` (one entry per Link, each with its
 # source and time offset) and bookmarks that carry the Link they are on. A file of version 3
@@ -102,31 +102,21 @@ class LinkSpec:
                 note(f"'{key}' is not a {'list' if kind is list else 'mapping'}; not read")
                 continue
             got[key] = v
-        rows, bad = _rows(got.get("overlay", []), _overlay_row)
-        if bad:
-            note(f"{_plural(bad, 'register override')} not read (not [region, device "
-                 f"0..{_DEVICES - 1}, 32-bit address, value 0..255] whole numbers)")
-        got["overlay"] = rows
-        rows, bad = _rows(got.get("device_scramblers", []), _scrambler_row)
-        if bad:
-            note(f"{_plural(bad, 'scrambler override')} not read (not [device "
-                 f"-1..{_DEVICES - 1}, data port, true/false])")
-        got["device_scramblers"] = rows
-        rows, bad = _rows(got.get("even_timing", []), _pair_row)
-        if bad:
-            note(f"{_plural(bad, 'Evenly Spaced stream')} not read (not [device "
-                 f"-1..{_DEVICES - 1}, data port])")
-        got["even_timing"] = rows
+        for key, read, what, form in _ROW_LISTS:
+            rows, bad = _rows(got.get(key, []), read)
+            if bad:
+                note(f"{_plural(bad, what)} not read (not {form})")
+            got[key] = rows
         for key, what, check, why in (
                 ("device_names", "device name", lambda v: isinstance(v, str), "is not text"),
-                ("device_hub_depths", "hub depth", _hub_depth,
-                 f"is not 0..{MAX_HUB_DEPTH}"),
+                ("device_hub_depths", "hub depth", lambda v: _hub_depth(v) is not None,
+                 f"is not {_span('hub_depth')}"),
                 ("device_regmaps", "register map", lambda v: isinstance(v, dict),
                  "is not a map")):
             mapping = got.get(key, {})
             kept, dropped = {}, 0
             # A key the file names twice is collapsed by the parse, which counts it.
-            repeated = sum(1 for k in _repeats(mapping) if _device(k) is not None)
+            repeated = sum(1 for k in repeats(mapping) if _device(k) is not None)
             for k, v in mapping.items():
                 dev = _device(k)
                 if dev is None or not check(v):
@@ -134,10 +124,10 @@ class LinkSpec:
                     continue
                 if str(dev) in kept:
                     repeated += 1
-                kept[str(dev)] = int(v) if key == "device_hub_depths" else v
+                kept[str(dev)] = _hub_depth(v) if key == "device_hub_depths" else v
             if dropped:
                 note(f"{_plural(dropped, what)} not read: the device is not "
-                     f"0..{_DEVICES - 1} or the value {why}")
+                     f"{_span('device')} or the value {why}")
             if repeated:
                 note(f"{_plural(repeated, what)} for a device named twice not read; "
                      f"the last is used")
@@ -145,12 +135,13 @@ class LinkSpec:
         view = d.get("view")
         if view is not None and not isinstance(view, dict):
             note("its saved view is not a mapping; not read")
-        offset = _whole(d.get("offset_ps", 0))
+        saved_offset = d.get("offset_ps", 0)
+        offset = untrusted.whole(saved_offset, -_MAX_OFFSET_PS, _MAX_OFFSET_PS)
         if offset is None:
-            note("its saved time offset is not a whole number; 0 is used")
-            offset = 0
-        elif abs(offset) > _MAX_OFFSET_PS:
-            note(f"its saved time offset is outside ±{_MAX_OFFSET_PS} ps; 0 is used")
+            outside = untrusted.whole(saved_offset) is not None \
+                or saved_offset in (float("inf"), float("-inf"))
+            note(f"its saved time offset is outside ±{_MAX_OFFSET_PS} ps; 0 is used" if outside
+                 else "its saved time offset is not a whole number; 0 is used")
             offset = 0
         return cls(source=d["source"], name=name,
                    offset_ps=offset,
@@ -159,8 +150,8 @@ class LinkSpec:
                    device_names=got["device_names"],
                    device_hub_depths=got["device_hub_depths"],
                    device_scramblers=got["device_scramblers"],
-                   stream_colors=got.get("stream_colors", []),
-                   stream_processing=got.get("stream_processing", []),
+                   stream_colors=got["stream_colors"],
+                   stream_processing=got["stream_processing"],
                    even_timing=got["even_timing"],
                    view=_dict_or_empty(view))
 
@@ -169,14 +160,13 @@ def link_lead(index: int, name: str) -> str:
     """How a note names the Link at `index` (0-based) called `name`: "Link 2 (Amp)", or
     "Link 2" alone when `name` is that position's default name."""
     default = f"Link {index + 1}"
-    return default if name == default else f"{default} ({name})"
+    return default if name == default else f"{default} ({clipped(name)})"
 
 
 # What LinkSpec.from_dict checks a saved Link's values against.
 _LINK_SHAPES = {"overlay": list, "device_regmaps": dict, "device_names": dict,
                 "device_hub_depths": dict, "device_scramblers": list, "stream_colors": list,
                 "stream_processing": list, "even_timing": list}
-_DEVICES = 12                    # devices 0..11 (a command's Device Mask)
 
 
 def _plural(n: int, noun: str) -> str:
@@ -188,87 +178,67 @@ def _was(n: int) -> str:
     return "was" if n == 1 else "were"
 
 
-def _whole(v) -> Optional[int]:
-    """`v` as an integer when it is a JSON number with no fraction, else None. Text and
-    a fractional number are not read as integers."""
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))
-                                 or v != int(v)):
-        return None
-    return int(v)
-
-
-# The largest workspace file read, in characters: a workspace is a few KB of settings.
-MAX_WORKSPACE_CHARS = 8 << 20
+# The largest workspace file read or written, in characters: register maps are its large part.
+MAX_WORKSPACE_CHARS = 64 << 20
 # The most Links a workspace opens: each is a decode and a set of panes.
 MAX_WORKSPACE_LINKS = 64
+_INDENT = 2                      # the indent of a saved workspace's text
 _MAX_SAMPLE = 2 ** 63 - 1        # the cursor signal carries a signed 64-bit sample
-_MAX_ADDRESS = 2 ** 32 - 1       # a register address is 32 bits
-_MAX_SECTION = 2 ** 31 - 1       # a config section index is a signed 32-bit value
-_MAX_PORT = 2 ** 31 - 1          # a data-port number is a non-negative 32-bit value
 _MAX_BOOKMARK_INDEX = 2 ** 31 - 1
 _MAX_OFFSET_PS = 2 ** 63 - 1     # a Link's time offset is a signed 64-bit count of ps
 
 
-def _sample(v) -> Optional[int]:
-    """`v` as a sample number (0 .. 2**63 - 1), or None."""
-    n = _whole(v)
-    return n if n is not None and 0 <= n <= _MAX_SAMPLE else None
+def _domain(name: str):
+    """The reader of a whole number in DECODE_INPUT_DOMAINS[`name`]."""
+    return partial(untrusted.whole, lo=DECODE_INPUT_DOMAINS[name][0],
+                   hi=DECODE_INPUT_DOMAINS[name][1])
+
+
+def _span(name: str) -> str:
+    lo, hi = DECODE_INPUT_DOMAINS[name]
+    return f"{lo}..{hi}"
+
+
+_sample = partial(untrusted.whole, lo=0, hi=_MAX_SAMPLE)
+_hub_depth = _domain("hub_depth")
+
+
+def _kept(v):
+    """An entry kept as saved, for its owner's reader (line_style, StreamProcessing)."""
+    return v
 
 
 def _device(k) -> Optional[int]:
-    """A device-keyed mapping's key as a device 0..11, or None. A key is the device's
-    decimal text with no sign, space, separator or leading zero (a JSON object key is
-    text), or a whole number."""
+    """A device-keyed mapping's key as a device, or None. A key is the device's decimal text
+    with no sign, space, separator or leading zero (a JSON object key is text), or a whole
+    number."""
+    lo, hi = DECODE_INPUT_DOMAINS["device"]
     if isinstance(k, str):
-        if not (k.isascii() and k.isdigit()) or (len(k) > 1 and k[0] == "0"):
-            return None
-        d: Optional[int] = int(k)
-    else:
-        d = _whole(k)
-    return d if d is not None and 0 <= d < _DEVICES else None
+        return untrusted.whole_text(k, lo, hi)
+    return untrusted.whole(k, lo, hi)
 
 
-def _hub_depth(v) -> bool:
-    d = _whole(v)
-    return d is not None and 0 <= d <= MAX_HUB_DEPTH
+def _keyed(*rest):
+    """The reader of a stream row [device, data port, *rest]: the device (the Manager, -1,
+    included) and the data port are read as decode inputs, the other entries by `rest`."""
+    return lambda v: untrusted.row(v, _domain("scrambler_device"), _domain("port"), *rest)
 
 
-def _in(v, lo: int, hi: int) -> Optional[int]:
-    """`v` as a whole JSON number lo..hi, or None."""
-    n = _whole(v)
-    return n if n is not None and lo <= n <= hi else None
-
-
-def _overlay_row(row) -> Optional[list]:
-    """[section, device, address, value] as whole JSON numbers: a section >= 0, a device
-    0..11, an address of 32 bits and a register value 0..255. The row as integers, or None."""
-    if not (isinstance(row, list) and len(row) == 4):
-        return None
-    out = [_in(row[0], 0, _MAX_SECTION), _in(row[1], 0, _DEVICES - 1),
-           _in(row[2], 0, _MAX_ADDRESS), _in(row[3], 0, 0xFF)]
-    return None if None in out else out
-
-
-def _scrambler_row(row) -> Optional[list]:
-    """[device, data port, on]: a device -1..11 (-1 is the Manager, the core's key for a
-    Manager data port) and a non-negative 32-bit data port as whole JSON numbers, and an
-    on/off flag as JSON true/false. The row as [int, int, bool], or None."""
-    if not (isinstance(row, list) and len(row) == 3 and isinstance(row[2], bool)):
-        return None
-    device, port = _in(row[0], -1, _DEVICES - 1), _in(row[1], 0, _MAX_PORT)
-    return None if device is None or port is None else [device, port, row[2]]
-
-
-def _pair_row(row) -> Optional[list]:
-    """[device, data port] as whole JSON numbers: a device -1..11 (-1 is the Manager, the
-    core's key for a Manager data port) and a non-negative 32-bit data port. The row as
-    integers, or None."""
-    if not (isinstance(row, list) and len(row) == 2):
-        return None
-    device, port = _in(row[0], -1, _DEVICES - 1), _in(row[1], 0, _MAX_PORT)
-    return None if device is None or port is None else [device, port]
+# The row lists a Link holds: (key, row reader, what a row is, the form a row must have).
+_ROW_LISTS = (
+    ("overlay", lambda v: untrusted.row(v, _domain("section"), _domain("device"),
+                                        _domain("address"), _domain("value")),
+     "register override", f"[region, device {_span('device')}, 32-bit address, value "
+                          f"{_span('value')}] whole numbers"),
+    ("device_scramblers", _keyed(untrusted.flag), "scrambler override",
+     f"[device {_span('scrambler_device')}, data port, true/false]"),
+    ("even_timing", _keyed(), "Evenly Spaced stream",
+     f"[device {_span('scrambler_device')}, data port]"),
+    ("stream_colors", _keyed(_kept, _kept), "stream colour",
+     f"[device {_span('scrambler_device')}, data port, theme, colour]"),
+    ("stream_processing", _keyed(_kept), "Filter & Gain setting",
+     f"[device {_span('scrambler_device')}, data port, settings]"),
+)
 
 
 def _rows(rows: list, read) -> Tuple[list, int]:
@@ -281,39 +251,7 @@ def _dict_or_empty(v) -> dict:
     return v if isinstance(v, dict) else {}
 
 
-class _Parsed(dict):
-    """A JSON object as _parse_json reads it: `repeated` lists each key the object named
-    more than once (the last value is kept), and `reported` is set once a note names them."""
-    repeated: List[str]
-    reported: bool
-
-
-def _parse_json(text: str) -> Tuple[Any, List[_Parsed]]:
-    """`text` parsed as JSON, and every object in it that names a key twice."""
-    with_repeats: List[_Parsed] = []
-
-    def pairs(items):
-        out = _Parsed()
-        out.repeated, out.reported = [], False
-        for k, v in items:
-            if k in out:
-                out.repeated.append(k)
-            out[k] = v
-        if out.repeated:
-            with_repeats.append(out)
-        return out
-    return json.loads(text, object_pairs_hook=pairs), with_repeats
-
-
-def _repeats(mapping) -> List[str]:
-    """The keys `mapping` named twice in its file, marked as reported."""
-    if not isinstance(mapping, _Parsed) or not mapping.repeated:
-        return []
-    mapping.reported = True
-    return mapping.repeated
-
-
-def _note_repeats(with_repeats: List[_Parsed], source: str) -> None:
+def _note_repeats(with_repeats: List[untrusted.Parsed], source: str) -> None:
     """One note for the keys named twice that no more specific note named."""
     keys = sorted({str(k) for m in with_repeats if not m.reported for k in m.repeated})
     n = sum(len(m.repeated) for m in with_repeats if not m.reported)
@@ -336,7 +274,8 @@ class Workspace:
     # Window-wide view state, re-applied after the decode; a Link's own view is on its
     # LinkSpec. The keys, by writer (MainWindow):
     #   save_workspace: Bus Grid and Raw Capture prefs {tx_map, tx_persist, grid_rows,
-    #     tx_start_row, show_clock}
+    #     tx_start_row}; a saved `show_clock` is read as the Hide Clock default for a Link
+    #     whose capture view has none
     #   _link_view_prefs: the multi-Link layout, present only with two or more Links
     #     {pane_links, commands_all, bottom_all, timeline_height}
     #   _window_view_state: {window (geometry, docks, bottom_settle), timeline_ps,
@@ -354,8 +293,17 @@ class Workspace:
         link_kw = {k: kw.pop(k) for k in list(kw) if k in _LINK_KEYS + ("name", "offset_ps")}
         return cls(links=[LinkSpec(source=source, **link_kw)], **kw)
 
+    def to_data(self, base: Optional[str] = None) -> dict:
+        """The document a save writes: every field, with each capture file named relative to
+        the folder `base` (and absolute under "saved_at") when it is given."""
+        if base is None:
+            return asdict(self)
+        return asdict(replace(self, links=[replace(link, source=relative_source(link.source,
+                                                                                base))
+                                           for link in self.links]))
+
     def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2)
+        return _saved_text(self.to_data())
 
     @classmethod
     def from_json(cls, text: str, source: str = "") -> "Workspace":
@@ -363,7 +311,8 @@ class Workspace:
         and a file from a newer version are reported through import_notes under `source`
         (the file's name); a file that is not a workspace raises ValueError. A key named
         twice in one place keeps its last value, with a note."""
-        d, with_repeats = _parse_json(text)
+        d, with_repeats = untrusted.loads(text, source=source or "workspace",
+                                          max_chars=MAX_WORKSPACE_CHARS)
         ws = cls.from_data(d, source)
         _note_repeats(with_repeats, source)
         return ws
@@ -393,7 +342,7 @@ class Workspace:
             links = [LinkSpec.from_dict({k: d[k] for k in ("source",) + _LINK_KEYS
                                          if k in d}, source)]
             known = _WORKSPACE_FIELDS | {"source", *_LINK_KEYS}
-        active = _whole(d.get("active_link", 0))
+        active = untrusted.whole(d.get("active_link", 0))
         if active is None:
             import_notes.warn(source, "the saved active Link is not a number; the first is "
                                       "used")
@@ -403,7 +352,7 @@ class Workspace:
                                       "used")
             active = 0
         elif not 0 <= active < len(links):
-            import_notes.warn(source, f"the saved active Link index {active} is outside the "
+            import_notes.warn(source, f"the saved active Link index {shown(active)} is outside the "
                                       f"{_plural(len(links), 'Link')} saved; the first is used")
             active = 0
         unknown = sorted(str(k) for k in d if k not in known)
@@ -411,12 +360,12 @@ class Workspace:
             import_notes.warn(source, f"{_plural(len(unknown), 'saved setting')} this "
                                       f"version does not read, ignored: "
                                       f"{import_notes.names_listed(unknown)}")
-        version = _whole(d.get("version", WORKSPACE_VERSION))
+        version = untrusted.whole(d.get("version", WORKSPACE_VERSION))
         if version is None:
             import_notes.warn(source, "the saved format version is not a whole number; the "
                                       "file is read as the current format")
         elif version > WORKSPACE_VERSION:
-            import_notes.warn(source, f"saved in workspace format {version}, newer than the "
+            import_notes.warn(source, f"saved in workspace format {shown(version)}, newer than the "
                                       f"{WORKSPACE_VERSION} this version reads: what that "
                                       f"format adds is not restored")
         view = d.get("view", {})
@@ -457,44 +406,45 @@ class Workspace:
                    view=view)    # a save writes WORKSPACE_VERSION
 
     def save(self, path: str) -> None:
-        """Write the workspace, each capture file named relative to the workspace's folder
-        (and absolute as a fallback), so a folder holding both can be moved or shared. The
-        file is written to a uniquely named file beside the file `path` resolves to and
-        moved over that file, so a failed write leaves the previous workspace intact and a
-        symbolic link at `path` stays a link; the new file is synced to disk before it
-        replaces the old (`fsutil.write_whole`). An existing file keeps its permission bits;
+        """Write the workspace as `_saved_text`, each capture file named relative to the
+        workspace's folder (and absolute as a fallback), so a folder holding both can be
+        moved or shared. The file is written to a uniquely named file beside the file
+        `path` resolves to and moved over that file, so a failed write leaves the previous
+        workspace intact and a symbolic link at `path` stays a link; the new file is on the
+        disk before it replaces the old (`fsutil.write_whole`, `fsync`). An existing file keeps its permission bits;
         a new one gets the mode a plain file created there gets. A file that is not writable
-        is refused with PermissionError, and a writable file in a folder that cannot hold
-        the temporary file is written in place."""
-        base = os.path.dirname(os.path.abspath(path))
-        out = replace(self, links=[replace(link, source=relative_source(link.source, base))
-                                   for link in self.links])
-        text = out.to_json()
+        is refused with PermissionError, and a writable file in a folder that does not allow
+        a new file is written in place, its previous content put back if the write fails.
+
+        A workspace that Open Workspace would refuse or cut (no Links, more than
+        `MAX_WORKSPACE_LINKS`, over `MAX_WORKSPACE_CHARS` characters, nested deeper than
+        `untrusted.MAX_DEPTH`) is not written: WorkspaceNotSaved names `path` and the limit,
+        and a file at `path` is left as it was."""
+        data = self.to_data(os.path.dirname(os.path.abspath(path)))
+        text, problem = _saved_form(data)
+        if problem is not None:
+            raise WorkspaceNotSaved(f"{path}: not saved: {problem}")
         write_whole(path, lambda f: f.write(text), mode="w", fsync=True, encoding="utf-8")
 
     @classmethod
     def load(cls, path: str) -> "Workspace":
         """Read a workspace and find its capture files: relative to the workspace's folder
         first, then where they were when it was saved. `missing_files` lists any not found.
-        A file that cannot be read, is not UTF-8, is over `MAX_WORKSPACE_CHARS` characters, is
-        not JSON or is nested too deeply raises ValueError naming `path`, and a device or pipe
-        is read no further than the limit; one that is JSON but not a workspace raises
-        ValueError. A leading byte-order mark is skipped, and a key named twice in one place
+        A number in the file that is not of its setting's kind is left out with a note and the
+        rest opens; only a file that cannot be read, is not UTF-8, is over
+        `MAX_WORKSPACE_CHARS` characters, nests deeper than `untrusted.MAX_DEPTH` or is not
+        JSON raises ValueError naming `path` (a device or pipe is read no further than the
+        limit), and one that is JSON but not a workspace raises ValueError. A leading byte-order mark is skipped, and a key named twice in one place
         keeps its last value, with a note."""
         try:
             with open(path, encoding="utf-8-sig") as f:
                 text = f.read(MAX_WORKSPACE_CHARS + 1)
-            if len(text) > MAX_WORKSPACE_CHARS:
-                raise ValueError(f"over {MAX_WORKSPACE_CHARS:,} characters, too large for a "
-                                 f"workspace")
-            d, with_repeats = _parse_json(text)
-        except (ValueError, RecursionError, OSError) as e:
+            d, with_repeats = untrusted.loads(text, source="the file",
+                                              max_chars=MAX_WORKSPACE_CHARS)
+        except (ValueError, OSError) as e:
             raise ValueError(f"{path}: not a readable workspace ({e})") from None
         name = import_notes.source_name(path)
-        try:
-            ws = cls.from_data(d, name)
-        except RecursionError as e:
-            raise ValueError(f"{path}: not a readable workspace ({e})") from None
+        ws = cls.from_data(d, name)
         _note_repeats(with_repeats, name)
         base = os.path.dirname(os.path.abspath(path))
         for link in ws.links:
@@ -502,19 +452,78 @@ class Workspace:
         return ws
 
     def missing_files(self) -> List[Tuple[int, str, str]]:
-        """(Link index, source key, path looked for) for each capture file not found."""
+        """(Link index, source key, path looked for) for each file not found, a capture or a
+        config CSV. A path not fully qualified on this system (another system's, or a Windows
+        name with a drive and no root or a root and no drive) is listed as saved and never
+        looked for."""
         return [(i, key, str(link.source[key])) for i, link in enumerate(self.links)
-                for key in source_files(link.source) if not os.path.isfile(link.source[key])]
+                for key in source_files(link.source)
+                if not (paths.fully_qualified(link.source[key])
+                        and os.path.isfile(link.source[key]))]
 
     def locate(self, link: int, key: str, path: str) -> None:
-        """The user found a missing file at `path`. Any other missing file with the same
-        name in that folder is taken from there too: a capture folder moves as a whole."""
-        self.links[link].source = {**self.links[link].source, key: os.path.abspath(path)}
-        folder = os.path.dirname(os.path.abspath(path))
+        """The user found a missing file at `path`. The folder it was looked for in is taken
+        to have moved to the folder `path` is in, with the folders the two share at their
+        ends: each other missing file that was under it is taken from the same place under
+        the new one, where it is there (`paths.relocate`)."""
+        looked_for = str(self.links[link].source[key])
+        found = os.path.abspath(path)
+        self.links[link].source = {**self.links[link].source, key: found}
         for i, k, saved in self.missing_files():
-            candidate = os.path.join(folder, import_notes.source_name(saved))
-            if os.path.isfile(candidate):
-                self.links[i].source = {**self.links[i].source, k: candidate}
+            moved = paths.relocate(saved, looked_for, found)
+            if moved is not None:
+                self.links[i].source = {**self.links[i].source, k: moved}
+
+
+class WorkspaceNotSaved(ValueError):
+    """Save Workspace refused a workspace Open Workspace would refuse or cut."""
+
+
+def _saved_form(data: dict) -> Tuple[str, Optional[str]]:
+    """The text Save writes for the document `data`, and why Open Workspace would refuse it
+    or cut its Links (None when it opens whole). A text over the size limit names its
+    largest part; a document refused before its text is written has the text ""."""
+    links = data["links"]
+    if not links:
+        return "", "it has no Links"
+    if len(links) > MAX_WORKSPACE_LINKS:
+        return "", (f"it has {len(links)} Links, more than the {MAX_WORKSPACE_LINKS} Open "
+                    f"Workspace opens")
+    try:
+        untrusted.check_depth(data, source="the workspace")
+    except ValueError as e:
+        return "", str(e)
+    text = _saved_text(data)
+    if len(text) > MAX_WORKSPACE_CHARS:
+        size, part = _largest_part(data)
+        return text, (f"the workspace is {len(text):,} characters, more than the "
+                      f"{MAX_WORKSPACE_CHARS:,} Open Workspace reads; its largest part, "
+                      f"{part}, holds {size:,}")
+    return text, None
+
+
+def _largest_part(data: dict) -> Tuple[int, str]:
+    """The field of the saved document `data` whose value takes the most characters of its
+    saved text, those characters, and its name: "Link N's 'key'" for a field of a Link, "'key'"
+    for one of the workspace. A value written at nesting level L (1 for a workspace field,
+    3 for a Link's) takes its own text and _INDENT * L spaces after each of its newlines."""
+    parts = [(v, 3, f"Link {i + 1}'s '{k}'") for i, link in enumerate(data["links"])
+             for k, v in link.items()]
+    parts += [(v, 1, f"'{k}'") for k, v in data.items() if k != "links"]
+    return max((_written(v, level), name) for v, level, name in parts)
+
+
+def _written(value, level: int) -> int:
+    text = _saved_text(value)
+    return len(text) + _INDENT * level * text.count("\n")
+
+
+def _saved_text(value) -> str:
+    """`value` as a saved workspace writes it: JSON indented by _INDENT, each character as
+    itself, and a lone surrogate, which UTF-8 cannot hold, as its \\u escape. A high
+    surrogate directly before a low one reopens as the character they spell."""
+    return json.dumps(value, indent=_INDENT, ensure_ascii=False).encode(
+        "utf-8", "backslashreplace").decode("utf-8")
 
 
 # The keys a saved workspace and a saved Link may carry.
@@ -534,12 +543,12 @@ def _bookmark_state(b, n_links: int) -> str:
     number); _BOOKMARK_UNREAD otherwise."""
     if not (isinstance(b, dict) and _sample(b.get("sample")) is not None):
         return _BOOKMARK_UNREAD
-    if _in(b.get("index", 1), 0, _MAX_BOOKMARK_INDEX) is None:
+    if untrusted.whole(b.get("index", 1), 0, _MAX_BOOKMARK_INDEX) is None:
         return _BOOKMARK_UNREAD
     if not all(isinstance(b.get(k, ""), str) for k in ("group", "label")):
         return _BOOKMARK_UNREAD
-    link = _whole(b.get("link", 0))
-    return _BOOKMARK_READS if link is not None and 0 <= link < n_links else _BOOKMARK_OFF_LINK
+    link = untrusted.whole(b.get("link", 0), 0, n_links - 1)
+    return _BOOKMARK_READS if link is not None else _BOOKMARK_OFF_LINK
 
 
 def _readable_bookmarks(bookmarks: list, n_links: int) -> Tuple[list, int, int]:
@@ -578,9 +587,7 @@ _SAVED_AT = "saved_at"         # the absolute paths at save time, under this sou
 
 def source_files(source: dict) -> List[str]:
     """The keys of `source` that hold a file path."""
-    keys = list(_FILE_KEYS.get(str(source.get("type")), ()))
-    if source.get("config_csv"):
-        keys.append("config_csv")
+    keys = list(_FILE_KEYS.get(str(source.get("type")), ())) + ["config_csv"]
     keys += sorted(k for k in source if str(k).startswith(CSV_SECTION_KEY))
     return [k for k in keys if isinstance(source.get(k), str) and source.get(k)]
 
@@ -603,24 +610,22 @@ def relative_source(source: dict, base: str) -> dict:
 
 
 def resolve_source(source: dict, base: str) -> dict:
-    """`source` with each file as an absolute path that exists if one can be found: a
-    relative path against `base`, then the path it had when saved. A relative file found
-    nowhere is anchored to `base`, never to the working directory; an absolute one (this
-    platform's, or a Windows drive or UNC path) keeps the path it was saved with. Either is
-    what `Workspace.missing_files` reports."""
+    """`source` with each file as a path that exists if one can be found: its saved name
+    relative to `base`, then the path it had when saved. Each name is read by the rules of the
+    system that saved it (`saved_at`), so a relative name is found under `base`, never in the
+    working directory, and an absolute path of another system, or a Windows name with a drive
+    and no root or a root and no drive, is kept as saved and not looked for. A file found
+    nowhere keeps the first of those paths, which `Workspace.missing_files` reports."""
     out = {k: v for k, v in source.items() if k != _SAVED_AT}
     saved = _dict_or_empty(source.get(_SAVED_AT))
     for key in source_files(out):
         p = out[key]
-        absolute = os.path.isabs(p) or bool(ntpath.splitdrive(p)[0])
-        tries = [p] if absolute else [os.path.join(base, p)]
-        if isinstance(saved.get(key), str):
-            tries.append(saved[key])
-        found = next((os.path.normpath(t) for t in tries if os.path.isfile(t)), None)
-        if found is not None:
-            out[key] = found
-        elif not absolute:
-            out[key] = os.path.normpath(tries[0])
+        at = saved.get(key) if isinstance(saved.get(key), str) else None
+        first = paths.resolve_saved(p, base, paths.writer_flavour(at, p))
+        tries = [t for t in (first, at) if t is not None and paths.fully_qualified(t)]
+        found = next((t for t in tries if os.path.isfile(t)), None)
+        out[key] = os.path.normpath(found) if found is not None else (
+            first if first is not None else p)
     return out
 
 
@@ -629,10 +634,10 @@ DEMO_WORKSPACES = {"phy1": "phy1.swi3s", "phy2": "phy2.swi3s",
                    "phy2_flow_control": "phy2_flow_control.swi3s", "phy3": "phy3.swi3s"}
 
 
-def demo_dir() -> str:
-    """Path to the bundled demo workspaces (data/demos), across dev, installed (pip
-    data-files) and PyInstaller layouts."""
-    return bundled_data_path("demos")
+def demo_dir() -> Optional[str]:
+    """The bundled demo workspaces (data/demos) of the running app's layout
+    (`paths.data_file`), or None when it holds none."""
+    return paths.data_file("data/demos")
 
 
 def demo_workspace(key: str, samples: int) -> Workspace:
@@ -640,7 +645,10 @@ def demo_workspace(key: str, samples: int) -> Workspace:
     source set to `samples` audio samples per channel. Raises OSError when the file is
     missing and ValueError when it does not read as a workspace."""
     name = DEMO_WORKSPACES[key]
-    with open(os.path.join(demo_dir(), name), encoding="utf-8") as f:
+    path = paths.data_file(f"data/demos/{name}")
+    if path is None:
+        raise FileNotFoundError(f"the demo workspace {name} is not where the app was installed")
+    with open(path, encoding="utf-8") as f:
         ws = Workspace.from_json(f.read(), name)
     for link in ws.links:
         if link.source.get("type") != "demo":

@@ -106,8 +106,8 @@ def test_every_link_picker_has_the_chevron():
     assert "::down-arrow" in theme.analyzer_stylesheet()      # the Commands picker's
     for mode in ("dark", "light"):
         assert (pathlib.Path(theme._ASSETS) / f"chevron-down-{mode}.svg").is_file()
-    spec = (pathlib.Path(__file__).resolve().parent.parent / "swi3s-studio.spec").read_text()
-    assert '"swi3s_studio", "ui", "assets"' in spec          # shipped with the app
+    pyproject = (pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
+    assert '"swi3s_studio.ui" = ["assets/*.svg"]' in pyproject   # in the wheel and the bundle
 
 
 def test_the_band_labels_are_as_narrow_as_the_names_allow():

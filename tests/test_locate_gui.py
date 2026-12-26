@@ -164,3 +164,44 @@ def test_locate_reports_a_reference_that_cannot_be_read(monkeypatch, tmp_path):
     assert win._locate_dlg is None and win._locate_worker is None
     assert win._locate_session is None                  # the failed search holds no Session
     assert len(win._bookmarks) == 0
+
+
+@pytest.mark.parametrize("typed", [0, 12_288_000])
+def test_locate_reads_a_csv_reference_at_the_rate_typed(typed, monkeypatch, tmp_path):
+    """A CSV reference read at a coarser grid offers the rate box in Locate's dialog too:
+    a typed rate is the reference's rate, and 0 keeps the rate read from the times."""
+    import time
+
+    from conftest import open_via_dialog
+    from PySide6.QtWidgets import QMessageBox
+
+    from swi3s_studio.ui.main_window import MainWindow
+    rows = [f"{k * 10 / 12.288e6:.9f},{k % 2},{(k // 3) % 2}" for k in range(300)]
+    ref = tmp_path / "ref.csv"
+    ref.write_text("\n".join(["Time [s],Channel 0,Channel 1"] + rows) + "\n")
+    real = MainWindow._reference_capture
+    rates = []
+
+    def reference(pr, req):
+        cap = real(pr, req)
+        rates.append(cap.sample_rate_hz)
+        return cap
+
+    def edit(dlg):
+        assert dlg._rate_spin is not None
+        dlg._rate_spin.setValue(typed)
+    QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.load_demo()
+    open_via_dialog(monkeypatch, [str(ref)], edit)
+    monkeypatch.setattr(MainWindow, "_reference_capture", staticmethod(reference))
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: 0)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: None)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    win.locate_subcapture()
+    deadline = time.time() + 60
+    while getattr(win, "_locate_thread", None) is not None:
+        assert time.time() < deadline, "the search never finished"
+        QApplication.instance().processEvents()
+        time.sleep(0.01)
+    assert rates == [typed or 1_228_800]

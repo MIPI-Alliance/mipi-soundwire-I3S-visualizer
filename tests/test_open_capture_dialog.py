@@ -217,8 +217,159 @@ def test_an_analog_threshold_that_is_not_a_number_asks_for_volts(hi, lo):
     assert dlg._problem.text() == "Link 1: thresholds: give each as a number of volts."
 
 
+def _rate_csv(path, times):
+    """A digital CSV whose clock toggles on every row and whose data toggles on every third,
+    at `times` (seconds, printed to the ns)."""
+    rows = [f"{t:.9f},{k % 2},{(k // 3) % 2}" for k, t in enumerate(times)]
+    path.write_text("\n".join(["Time [s],Channel 0,Channel 1"] + rows) + "\n")
+    return str(path)
+
+
+def _guessed_csv(tmp_path):
+    """125 MHz, a clock every 100th sample and two data edges 3 samples after a clock edge,
+    printed to the ns: the times allow several rates, so the rate is a guess."""
+    clock = [k * 100 / 125e6 for k in range(200)]
+    rows = sorted([(t, "c") for t in clock] + [((100 * 60 + 3) / 125e6, "d"),
+                                                ((100 * 130 + 3) / 125e6, "d")])
+    lvl, out = [0, 0], []
+    for k, (t, which) in enumerate(rows):
+        if k:
+            lvl[which == "d"] ^= 1
+        out.append(f"{t:.9f},{lvl[0]},{lvl[1]}")
+    p = tmp_path / "guess.csv"
+    p.write_text("\n".join(["Time [s],Channel 0,Channel 1"] + out) + "\n")
+    return str(p)
+
+
+def test_a_csv_whose_times_give_no_rate_opens_at_a_typed_rate(tmp_path, monkeypatch):
+    """Every row at one time: the probe reads no rate, the dialog asks for one, and the
+    capture opens at the rate typed."""
+    from swi3s_studio.ingest import probe as probe_mod
+    path = _rate_csv(tmp_path / "one.csv", [0.0] * 50)
+    pr = probe_mod.probe([path])
+    assert pr.asks_rate and not pr.sample_rate_hz
+    win = _window()
+
+    def typed(dlg):
+        assert dlg._rate_spin is not None and dlg._rate_spin.minimum() == 1
+        dlg._rate_spin.setValue(1)
+        assert dlg._rate_spin.text() == "1"     # the minimum is a rate, not "read from the times"
+        dlg._rate_spin.setValue(1_000_000)
+    open_via_dialog(monkeypatch, [path], typed)
+    win.open_capture()
+    pump_loads(win)
+    (link,) = list(win.links)
+    assert link.session.capture.sample_rate_hz == 1_000_000
+
+
+@pytest.mark.parametrize("typed", [0, 125_000_000, 100_000_000])
+def test_a_guessed_csv_opens_at_its_guess_or_a_typed_rate(typed, tmp_path, monkeypatch):
+    """A guessed rate shows as a guess, and the dialog asks for the rate with 0 (the rate read
+    from the times) as its default: 0 opens at the guess with its note, and a typed rate
+    opens at that rate, counting the times off its grid."""
+    from swi3s_studio.ingest import probe as probe_mod
+    path = _guessed_csv(tmp_path)
+    pr = probe_mod.probe([path])
+    assert pr.rate_guessed and pr.asks_rate
+    win = _window()
+
+    def edit(dlg):
+        assert "(a guess)" in dlg.findChildren(QLabel)[0].text()
+        assert dlg._rate_spin is not None and dlg._rate_spin.value() == 0
+        dlg._rate_spin.setValue(typed)
+    open_via_dialog(monkeypatch, [path], edit)
+    win.open_capture()
+    pump_loads(win)
+    (link,) = list(win.links)
+    text = " ".join(n.message for n in link.session.import_warnings)
+    assert link.session.capture.sample_rate_hz == (typed or int(pr.sample_rate_hz))
+    assert ("guess" in text) == (not typed), text
+    assert ("off the 100,000,000 Hz grid of the rate given" in text) == (
+        typed == 100_000_000), text
+    assert link.session.source["sample_rate_how"] == ("typed" if typed else "guessed")
+
+
+@pytest.mark.parametrize("typed", [0, 12_288_000])
+def test_a_csv_read_at_a_coarser_grid_offers_the_rate_box(typed, tmp_path, monkeypatch):
+    """12.288 MHz times every 10th sample read at 1,228,800 Hz with the note that the rate
+    may be a whole multiple of it: the note names Open Capture, so the dialog offers the box,
+    0 opens at the rate read with its note, and a typed 12.288 MHz opens at that rate."""
+    from swi3s_studio.ingest import probe as probe_mod
+    path = _rate_csv(tmp_path / "gaps.csv", [k * 10 / 12.288e6 for k in range(300)])
+    pr = probe_mod.probe([path])
+    assert pr.sample_rate_hz == 1_228_800 and not pr.rate_guessed and pr.asks_rate
+    win = _window()
+
+    def edit(dlg):
+        assert dlg._rate_spin is not None and dlg._rate_spin.value() == 0
+        assert dlg._rate_spin.text() == "read from the times"
+        dlg._rate_spin.setValue(typed)
+    open_via_dialog(monkeypatch, [path], edit)
+    win.open_capture()
+    pump_loads(win)
+    (link,) = list(win.links)
+    text = " ".join(n.message for n in link.session.import_warnings)
+    assert link.session.capture.sample_rate_hz == (typed or 1_228_800)
+    assert ("any whole multiple of 1,228,800 Hz" in text) == (not typed), text
+    assert link.session.source["sample_rate_how"] == ("typed" if typed else "inferred")
+
+
+def _type_rate(spin, text):
+    spin.lineEdit().setText(text)
+    spin.interpretText()                                 # as Enter or leaving the box does
+
+
+@pytest.mark.parametrize("typed", [6_250_000_000, 20_000_000_000])
+def test_the_rate_box_takes_a_rate_above_2_ghz_exactly(typed, tmp_path, monkeypatch):
+    """Times every 5th sample of 6.25 GS/s read at 1.25 GHz, a grid the rate may be any whole
+    multiple of: the box takes any whole rate up to the readers' limit, and the capture opens
+    at the rate typed, exactly."""
+    import numpy as np
+
+    from swi3s_studio.ingest import probe as probe_mod
+    from swi3s_studio.ingest.capture import Capture
+    from swi3s_studio.ingest.raw_export import export_csv
+    rng = np.random.default_rng(1)
+    ce = (np.cumsum(rng.integers(2, 9, 2000)) * 5).astype(np.uint64)
+    de = np.sort(rng.choice(ce, 400, replace=False)) + np.uint64(10)
+    path = str(tmp_path / "scope.csv")
+    export_csv(Capture(ce, de, False, False, 6_250_000_000, source="t"), path)
+    pr = probe_mod.probe([path])
+    assert pr.sample_rate_hz == 1_250_000_000 and pr.asks_rate
+    win = _window()
+
+    def edit(dlg):
+        _type_rate(dlg._rate_spin, str(typed))
+        assert dlg.result_request().sample_rate_hz == typed
+    open_via_dialog(monkeypatch, [path], edit)
+    win.open_capture()
+    pump_loads(win)
+    (link,) = list(win.links)
+    assert link.session.capture.sample_rate_hz == typed
+    assert link.session.source["sample_rate_how"] == "typed"
+
+
+def test_the_rate_box_refuses_a_rate_past_the_readers_limit_and_names_it():
+    """The limit is typed whole; a digit more is refused, and the tooltip names the limit."""
+    from PySide6.QtGui import QValidator
+
+    from swi3s_studio.ingest.timebase import MAX_RATE_HZ
+    pr = _probe(rate=None)
+    pr.times_only = True
+    spin = _dlg(pr)._rate_spin
+    limit = int(MAX_RATE_HZ)
+    _type_rate(spin, str(limit))
+    assert spin.rate() == limit
+    _type_rate(spin, "20000000000")
+    assert spin.validate(str(limit + 1), 0)[0] == QValidator.State.Invalid
+    _type_rate(spin, str(limit + 1))
+    assert spin.rate() == 20_000_000_000
+    assert f"{limit:,}" in spin.toolTip()
+
+
 def test_a_bin_pair_without_a_readable_rate_asks_for_one():
     pr = _probe(n=2, edges=(10, 1), kind="saleae_binary", rate=None, two_file=True)
+    pr.times_only = True
     dlg = _dlg(pr)
     assert dlg._rate_spin is not None
     dlg._rate_spin.setValue(250_000_000)
@@ -763,3 +914,117 @@ def test_locate_refuses_a_wfm_reference_whose_files_do_not_share_a_time_base(tmp
         reference_capture(pr, req)
     _write_synthetic_wfm(data, codes, dt=1e-9)
     assert reference_capture(pr, req).clock_edges.size > 0
+
+
+def _sal_whose_headers_disagree(tmp_path):
+    """A .sal at 100 MHz whose data channel's header says 200 MHz and whose meta.json gives
+    no digital rate."""
+    import json
+    import struct
+    import zipfile
+
+    import numpy as np
+
+    from swi3s_studio.ingest import sal_export
+    from swi3s_studio.ingest.capture import Capture
+    rng = np.random.default_rng(0)
+    ce = np.cumsum(rng.integers(5, 30, 3000)).astype(np.uint64)
+    de = np.sort(rng.choice(ce, 500, replace=False)) + np.uint64(2)
+    src, dst = str(tmp_path / "a.sal"), str(tmp_path / "b.sal")
+    sal_export.export_sal(Capture(ce, de, False, False, 100_000_000, source="t"), src)
+    with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, "w") as zo:
+        for info in zi.infolist():
+            data = zi.read(info.filename)
+            if info.filename == "meta.json":
+                m = json.loads(data)
+                m["data"]["legacySettings"]["sampleRate"].pop("digital", None)
+                data = json.dumps(m).encode()
+            elif info.filename.endswith("digital-1.bin"):
+                data = data[:17] + struct.pack("<d", 200_000_000.0) + data[25:]
+            zo.writestr(info, data)
+    return dst
+
+
+def test_a_sal_whose_headers_disagree_with_no_meta_rate_asks_for_the_rate(tmp_path,
+                                                                          monkeypatch):
+    """A .sal whose channels' headers disagree, with no rate in meta.json, declares no rate
+    its times can decide: Open Capture asks for one and opens at the rate typed, and opened
+    with none the refusal names each header's rate and Open Capture."""
+    from swi3s_studio.ingest import probe as probe_mod
+    from swi3s_studio.ingest import saleae_sal
+    path = _sal_whose_headers_disagree(tmp_path)
+    assert probe_mod.probe([path]).asks_rate
+    with pytest.raises(ValueError, match=(
+            r"no digital sample rate in meta\.json or in the channels' headers, which "
+            r"disagree \(digital ch0 100,000,000 Hz, digital ch1 200,000,000 Hz\); set the "
+            r"sample rate in the Open Capture dialog")):
+        saleae_sal.load_capture(path, 0, 1)
+    win = _window()
+
+    def typed(dlg):
+        assert dlg._rate_spin is not None and dlg._rate_spin.minimum() == 1
+        dlg._rate_spin.setValue(100_000_000)
+    open_via_dialog(monkeypatch, [path], typed)
+    win.open_capture()
+    pump_loads(win)
+    (link,) = list(win.links)
+    assert link.session.capture.sample_rate_hz == 100_000_000
+
+
+def _shown(monkeypatch) -> list:
+    """The `plain` message boxes shown, recorded as (icon, title, text)."""
+    from swi3s_studio.ui import plain
+    shown: list = []
+    for icon in ("critical", "warning", "information"):
+        monkeypatch.setattr(plain, icon, lambda _p, title, text, *_a, _i=icon, **_k:
+                            shown.append((_i, title, text)))
+    return shown
+
+
+def test_open_capture_reports_an_unsupported_blob_version_as_such(tmp_path, monkeypatch):
+    """A probe refusing the picked file's blob version shows "Unsupported format" with the
+    probe's message, and nothing is opened."""
+    from PySide6.QtWidgets import QFileDialog
+
+    from swi3s_studio.ingest import probe as probe_mod
+    from swi3s_studio.ingest import saleae_binary
+    path = str(tmp_path / "v7.sal")
+    win = _window()
+    shown = _shown(monkeypatch)
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a, **k: ([path], ""))
+    refused = saleae_binary.UnsupportedSaleaeVersion(7, "v7.sal")
+
+    def probe(_paths):
+        raise refused
+    monkeypatch.setattr(probe_mod, "probe", probe)
+    win.open_capture()
+    assert shown == [("warning", "Unsupported format", str(refused))]
+    assert "version 7" in shown[0][2]
+    assert win._session is None
+    win.close()
+
+
+def test_an_open_request_of_a_kind_with_no_loader_is_refused():
+    """A probe kind no loader reads raises ValueError naming the kind, before any load."""
+    from types import SimpleNamespace
+
+    from swi3s_studio.ui.open_capture_dialog import LinkRequest, OpenRequest
+    win = _window()
+    pr = SimpleNamespace(kind="seventh", name="pick", paths=["pick.x"])
+    with pytest.raises(ValueError, match="no loader for 'seventh'"):
+        win._open_request(pr, OpenRequest(links=[LinkRequest("", 0, 1)]))
+    assert win._session is None and win._load_thread is None
+    win.close()
+
+
+def test_a_reference_capture_of_a_kind_with_no_reader_is_refused():
+    """Locate's reference of a probe kind no reader reads raises ValueError naming the pick."""
+    from types import SimpleNamespace
+
+    from swi3s_studio.ui.locate_controller import reference_capture
+    pr = SimpleNamespace(kind="seventh", name="pick", paths=["pick.x"], sample_rate_hz=None)
+    req = SimpleNamespace(links=[SimpleNamespace(clock=0, data=1, auto_clock=False,
+                                                 clock_thresh=None, data_thresh=None)],
+                          sample_rate_hz=None, window_s=None)
+    with pytest.raises(ValueError, match="pick: unsupported sub-capture format"):
+        reference_capture(pr, req)

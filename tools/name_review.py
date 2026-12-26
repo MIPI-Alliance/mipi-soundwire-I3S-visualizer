@@ -14,20 +14,24 @@ A LIST OF NEW NAMES, NOT ANOTHER PATTERN. The leak scan is a denylist: it catche
 someone thought to list, and nothing else. This lists what is NEW between two releases, which
 is short enough for a person to read.
 
-WHAT IS READ. Every file's relative path (reported as line 0) and its content, decoded the way
-tools/leak_scan.py decodes it: UTF-8, UTF-16, or the printable ASCII runs of a binary file.
+WHAT IS READ. Every file's relative path (reported as line 0) and its content, in every
+reading tools/leak_scan.py makes of it (its text_views: UTF-8, UTF-16 and UTF-32, the members
+of a gzip or zip file, and the strings of a binary); the baseline from the blobs git stores.
 A symlink, to a file or a directory, is read as its target path, as git stores it. A file
-over 4 MB is not read; each one the baseline does not hold byte-for-byte is listed by name
-with its SHA-256, and the digest approves that content: changing the file's bytes changes the
-digest.
+over 4 MB, or with a member that cannot be read, is not read; each one the baseline does not
+hold byte-for-byte is listed by name with its SHA-256, and the digest approves that content:
+changing the file's bytes changes the digest.
 
 WHAT COUNTS AS A WORD. Identifiers are split at underscores, hyphens and case changes
 (`VendorXmlImporter` -> vendor, xml, importer), so a name hidden inside an identifier is still
 seen. A token that mixes letters and digits is also kept whole (`QRT7731` -> qrt7731, as
-well as qrt), so a part number is listed as itself. A letter is any Unicode letter, read
+well as qrt), and with the digits before its first letter (`7731QRT` -> 7731qrt, as well as
+qrt), so a part number is listed as itself. A letter is any Unicode letter, read
 after NFC normalisation, so an accented or non-Latin name is one word (`Ødegård` ->
-ødegård), and a run of a script without case (CJK, kana) is one word. Words are lowercased
-and compared as words, at three letters or more, or two for a caseless run. Numbers, `0x`
+ødegård), and a run of a script without case (CJK, kana) is one word. Words are read in each
+form of the text tools/leak_scan.py reads: as written, and with escapes decoded and invisible
+(default-ignorable) characters removed, so a name written with either is one word. Words are
+lowercased and compared as words, at three letters or more, or two for a caseless run. Numbers, `0x`
 literals and hex-shaped tokens are skipped, except a token of two or more hex letters followed
 by two or more digits, ten characters at most (`FADE42` -> fade42), which is the shape of a
 part number rather than of a hash. There is NO DICTIONARY FILTER: a company or a codename can
@@ -48,31 +52,20 @@ preparing a publish must ask the maintainer for it rather than copy it from the 
 from __future__ import annotations
 
 import hashlib
-import importlib.util
-import io
 import os
 import re
-import subprocess
 import sys
-import tarfile
 import unicodedata
 from collections import defaultdict
 from typing import Dict, Iterable, List, Set, Tuple
 
+# A review never writes into the tree it reviews: its siblings are imported without bytecode.
+sys.dont_write_bytecode = True
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import leak_scan  # noqa: E402,I001 — tools/ is not a package; loaded from beside this file
+import outcome  # noqa: E402
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _load_decoder():
-    """tools/leak_scan.py's decode_bytes, loaded by path (tools/ is not a package)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leak_scan.py")
-    spec = importlib.util.spec_from_file_location("_name_review_leak_scan", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.decode_bytes
-
-
-decode_bytes = _load_decoder()
 
 # Words are found in a CLASS STRING the length of the text, one code per character:
 # A an upper- or titlecase letter, a a lowercase letter, x a letter of a script without case
@@ -121,9 +114,22 @@ _SHOWN = 3                                   # locations listed per word
 
 
 def words_in(text: str) -> Iterable[str]:
-    """The comparable words of `text`, lowercased: identifier parts split out, and a token
-    mixing letters and digits also kept whole. Letters are Unicode letters, read after NFC
-    normalisation; a run of caseless letters is one word."""
+    """The comparable words of `text`, lowercased, in each form of it tools/leak_scan.py reads
+    (`forms`: as written, and with escapes decoded and invisible characters removed), each word
+    once: identifier parts split out, and a token mixing letters and digits also kept whole, and with
+    the digits before it.
+    Letters are Unicode letters, read after NFC normalisation; a run of caseless letters is one
+    word."""
+    seen: Set[str] = set()
+    for form in leak_scan.forms(text):
+        for w in _words(form):
+            if w not in seen:
+                seen.add(w)
+                yield w
+
+
+def _words(text: str) -> Iterable[str]:
+    """words_in for one form of the text."""
     text = _COLOUR.sub(" ", _HEX_LITERAL.sub(" ", text))
     if not text.isascii():
         text = unicodedata.normalize("NFC", text)
@@ -135,6 +141,11 @@ def words_in(text: str) -> Iterable[str]:
                  for m in _PART.finditer(tok_codes)]
         if "0" in tok_codes and len(parts) > 1:
             parts.append((tok, False))
+        lead = start
+        while lead and codes[lead - 1] == "0":
+            lead -= 1
+        if lead < start:
+            parts.append((text[lead:tok_m.end()], False))
         for part, caseless in parts:
             w = part.lower()
             if len(w) < (_MIN_CASELESS if caseless else _MIN_CASED) or w.isdigit():
@@ -145,10 +156,14 @@ def words_in(text: str) -> Iterable[str]:
 
 
 def _text_of(data: bytes) -> str | None:
-    """The file's text as tools/leak_scan.py reads it, or None for a file over _MAX_BYTES."""
+    """Every reading tools/leak_scan.py makes of the file (text_views), one after another;
+    None for a file over _MAX_BYTES or one with a part that cannot be read (NotScanned)."""
     if len(data) > _MAX_BYTES:
         return None
-    return decode_bytes(data)[0]
+    try:
+        return "\n".join(v.text for v in leak_scan.text_views(data))
+    except leak_scan.NotScanned:
+        return None
 
 
 def _sha(data: bytes) -> str:
@@ -204,30 +219,28 @@ def vocabulary_of_dir(root: str) -> Dict[str, List[Tuple[str, int, str]]]:
 
 
 def _read_rev(rev: str, cwd: str | None = None) -> Tuple[Set[str], Dict[str, str]]:
-    """(every word, unread path -> sha256) of the tree at git revision `rev`, read from
-    `git archive`, paths included. A symlink is read as its target path."""
-    out = subprocess.run(["git", "archive", "--format=tar", rev], cwd=cwd or _ROOT,
-                         capture_output=True)
-    if out.returncode != 0:
-        raise RuntimeError(out.stderr.decode(errors="replace").strip() or f"no tree at {rev}")
+    """(every word, unread path -> sha256) of the tree at git revision `rev`, paths included,
+    read from the blobs git stores (one listing, one blob reader). A symlink is read as its
+    target path; a gitlink has no content."""
+    listing = leak_scan.git(["ls-tree", "-r", "-z", "--full-tree", rev], cwd or _ROOT)
+    if listing.returncode != 0:
+        raise RuntimeError(listing.err.strip() or f"no tree at {rev}")
+    entries = [(meta.split()[2], path) for meta, path in
+               (entry.split("\t", 1) for entry in listing.names()) if meta.split()[1] == "blob"]
+    try:
+        blobs = leak_scan.git_blobs([blob for blob, _path in entries], cwd or _ROOT,
+                                    [path for _blob, path in entries])
+    except leak_scan.Unreadable as e:
+        raise RuntimeError(str(e)) from None
     words: Set[str] = set()
     unread: Dict[str, str] = {}
-    with tarfile.open(fileobj=io.BytesIO(out.stdout)) as tar:
-        for member in tar:
-            if member.issym():
-                words.update(words_in(member.name))
-                words.update(words_in(member.linkname))
-                continue
-            if not member.isfile():
-                continue
-            words.update(words_in(member.name))
-            f = tar.extractfile(member)
-            data = f.read() if f is not None else b""
-            text = _text_of(data)
-            if text is None:
-                unread[member.name] = _sha(data)
-            else:
-                words.update(words_in(text))
+    for (_blob, path), data in zip(entries, blobs):
+        words.update(words_in(path))
+        text = _text_of(data)
+        if text is None:
+            unread[path] = _sha(data)
+        else:
+            words.update(words_in(text))
     return words, unread
 
 
@@ -317,6 +330,8 @@ def _tolerant_output() -> None:
 
 
 def main(argv: List[str] | None = None) -> int:
+    """The review on the command line `argv` (without the program name; sys.argv's when None);
+    its exit status."""
     _tolerant_output()
     argv = sys.argv[1:] if argv is None else argv
     bad = [a for a in argv
@@ -377,4 +392,4 @@ def main(argv: List[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    outcome.tool_main(main)

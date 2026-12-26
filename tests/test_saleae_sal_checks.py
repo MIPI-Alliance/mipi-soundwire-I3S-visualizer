@@ -5,7 +5,6 @@ the limits of `export_sal`, and the fallback of a
 failed streamed window read (its error says the channels are read whole and why), and
 a clock channel that is also the data channel."""
 import json
-import logging
 import warnings
 import zipfile
 
@@ -64,8 +63,11 @@ def test_a_repeated_device_channel_keeps_the_first_file_and_says_so(tmp_path):
 def test_a_malformed_sample_rate_is_noted_and_taken_as_absent(tmp_path, rate):
     meta = json.dumps(_meta(rate))
     info = ss.read_info(_sal(tmp_path, meta))
-    assert info.sample_rate_hz == 0
-    assert any("sampleRate" in n for n in info.notes)
+    assert info.meta_rate_hz == 0
+    assert any("sampleRate" in n for n in info.rate_notes)
+    assert not any("sampleRate" in n for n in info.notes)
+    assert info.sample_rate_hz == _RATE                  # the channels' headers give it
+    assert any("meta.json gives no sample rate" in n for n in info.decided)
 
 
 def test_a_malformed_device_channel_is_skipped_with_a_note(tmp_path):
@@ -179,38 +181,19 @@ def test_a_fractional_window_end_is_cut_at_the_sample_it_is_rounded_to(tmp_path)
     assert np.array_equal(high.clock_edges, above.clock_edges)
 
 
-def test_a_failed_streamed_read_is_logged_and_read_whole(tmp_path, monkeypatch, caplog):
+def test_an_error_in_the_streamed_read_is_not_retried_whole(tmp_path, monkeypatch):
+    """A windowed read of a walked chain has one path: an error inside it propagates, and
+    the member is never read whole instead."""
     path = _sal(tmp_path, _meta())
-    ref = ss.load_capture(path, 0, 1, max_bytes=0, window=(0, 300))
 
     def boom(*a, **k):
         raise IndexError("streaming bug")
-    monkeypatch.setattr(ss, "_decode_v3_window_streaming", boom)
-    with caplog.at_level(logging.WARNING, logger=ss.logger.name):
-        cap = ss.load_capture(path, 0, 1, max_bytes=0, window=(0, 300))
-    assert np.array_equal(cap.clock_edges, ref.clock_edges)
-    assert any("streamed window read" in r.getMessage() for r in caplog.records)
-
-
-def test_a_failed_streamed_read_does_not_escape_the_memory_guard(tmp_path, monkeypatch):
-    path = _sal(tmp_path, _meta())
-    cost = ss.estimate_cost(path, channels=[0, 1])
-    budget = cost.est_peak_bytes // 2
-    assert budget > 1
-    monkeypatch.setattr(ss, "memory_budget", lambda max_bytes=None: budget)
-    monkeypatch.setattr(ss.SalCost, "window_peak_bytes", lambda self, model, window: 1)
-    assert ss.load_capture(path, 0, 1, window=(0, 300)).clock_edges.size   # window fits
-
-    def boom(*a, **k):
-        raise IndexError("streaming bug")
-    monkeypatch.setattr(ss, "_decode_v3_window_streaming", boom)
-    with pytest.raises(ss.SalTooLargeError) as caught:
-        ss.load_capture(path, 0, 1, window=(0, 300))
-    err = caught.value
-    assert err.window == (0, 300) and not err.streamed
-    assert "choose a window" not in str(err).lower()
-    assert "whatever the window" in str(err)
-    assert "IndexError: streaming bug" in str(err)
+    whole = []
+    monkeypatch.setattr(ss.saleae_v3, "read_stream", boom)
+    monkeypatch.setattr(ss, "_decode_channel", lambda *a, **k: whole.append(a))
+    with pytest.raises(IndexError, match="streaming bug"):
+        ss.load_capture(path, 0, 1, max_bytes=0, window=(0, 300))
+    assert whole == []
 
 
 # ---------------------------------------------------- huge numbers in meta.json
@@ -219,15 +202,15 @@ def test_a_failed_streamed_read_does_not_escape_the_memory_guard(tmp_path, monke
                                   int(ss.MAX_RATE_HZ) + 1])
 def test_a_sample_rate_beyond_the_maximum_is_noted_and_taken_as_absent(tmp_path, rate):
     info = ss.read_info(_sal(tmp_path, json.dumps(_meta(rate))))
-    assert info.sample_rate_hz == 0
-    assert any("sampleRate" in n and "from 1 to" in n for n in info.notes)
-    assert all(len(n) < 300 for n in info.notes)
+    assert info.meta_rate_hz == 0
+    assert any("sampleRate" in n and "from 1 to" in n for n in info.rate_notes)
+    assert all(len(n) < 300 for n in info.rate_notes)
 
 
 def test_the_largest_accepted_sample_rate_and_the_smallest_are_read(tmp_path):
-    assert ss.read_info(_sal(tmp_path, _meta(int(ss.MAX_RATE_HZ)))).sample_rate_hz == int(
+    assert ss.read_info(_sal(tmp_path, _meta(int(ss.MAX_RATE_HZ)))).meta_rate_hz == int(
         ss.MAX_RATE_HZ)
-    assert ss.read_info(_sal(tmp_path, _meta(1))).sample_rate_hz == 1
+    assert ss.read_info(_sal(tmp_path, _meta(1))).meta_rate_hz == 1
 
 
 def test_a_huge_device_channel_is_kept_without_an_error(tmp_path):
@@ -328,7 +311,7 @@ def test_a_given_sample_rate_outside_the_range_is_refused_by_name(tmp_path, rate
 @pytest.mark.parametrize("top", [(1 << 62) - 1, 1 << 40])
 def test_an_exported_sal_below_the_sample_limit_reads_back_exactly(tmp_path, top):
     cap = Capture(np.array([top - 3, top], dtype=np.uint64),
-                  np.array([top - 2], dtype=np.uint64), False, True, _RATE)
+                  np.array([top - 2], dtype=np.uint64), False, True, _RATE, source="test")
     path = str(tmp_path / "e.sal")
     sal_export.export_sal(cap, path)
     got = ss.load_capture(path, 0, 1, max_bytes=0)
@@ -336,10 +319,10 @@ def test_an_exported_sal_below_the_sample_limit_reads_back_exactly(tmp_path, top
     assert np.array_equal(got.data_edges, cap.data_edges)
 
 
-@pytest.mark.parametrize("top", [1 << 62, (1 << 63) + 7, (1 << 64) - 1])
-def test_export_sal_refuses_an_edge_past_the_sample_limit_before_writing(tmp_path, top):
+def test_export_sal_refuses_an_edge_past_the_sample_limit_before_writing(tmp_path):
+    top = 1 << 62                    # a Capture holds no edge at 2**63 or past it
     cap = Capture(np.array([5, top], dtype=np.uint64), np.array([6], dtype=np.uint64),
-                  False, True, _RATE)
+                  False, True, _RATE, source="test")
     path = tmp_path / "e.sal"
     with pytest.raises(ValueError, match=r"export_sal: the edge at sample .* is past the "
                                          r"4,611,686,018,427,387,904 samples a \.sal holds"):
@@ -358,12 +341,12 @@ def test_a_failed_export_leaves_the_existing_file_and_no_temporary_one(tmp_path)
     """Two edges of one channel on one sample cannot be written as a .sal; the project that
     was at the path stays as it was and nothing else is left in the directory."""
     good = Capture(np.array([5, 10, 20], dtype=np.uint64), np.array([7], dtype=np.uint64),
-                   False, True, 1_000_000)
+                   False, True, 1_000_000, source="test")
     path = tmp_path / "x.sal"
     sal_export.export_sal(good, str(path))
     before = path.read_bytes()
     bad = Capture(np.array([5, 10, 10, 20], dtype=np.uint64), np.array([7], dtype=np.uint64),
-                  False, True, 1_000_000)
+                  False, True, 1_000_000, source="test")
     with pytest.raises(ValueError, match="at most one transition per sample"):
         sal_export.export_sal(bad, str(path))
     assert path.read_bytes() == before
@@ -374,7 +357,7 @@ def test_a_failed_export_leaves_the_existing_file_and_no_temporary_one(tmp_path)
 
 def test_a_failed_export_to_a_new_path_creates_nothing(tmp_path):
     bad = Capture(np.array([5, 10, 10, 20], dtype=np.uint64), np.array([7], dtype=np.uint64),
-                  False, True, 1_000_000)
+                  False, True, 1_000_000, source="test")
     with pytest.raises(ValueError):
         sal_export.export_sal(bad, str(tmp_path / "new.sal"))
     assert list(tmp_path.iterdir()) == []
@@ -395,9 +378,31 @@ def test_a_window_beyond_2_pow_53_cuts_on_exact_sample_numbers(tmp_path, window,
     are not merged by a float conversion."""
     base = 1 << 60
     cap = Capture(np.array([base + 1, base + 2, base + 3], dtype=np.uint64),
-                  np.array([base + 2], dtype=np.uint64), False, False, _RATE)
+                  np.array([base + 2], dtype=np.uint64), False, False, _RATE, source="test")
     path = str(tmp_path / "big.sal")
     sal_export.export_sal(cap, path)
     got = ss.load_capture(path, 0, 1, window=(base + window[0], base + window[1]), max_bytes=0)
     assert got.clock_edges.tolist() == clock and got.initial_clock == initial_clock
     assert got.data_edges.tolist() == data and got.initial_data == initial_data
+
+
+def test_a_probe_notes_a_version_0_member_whose_header_cannot_be_read(tmp_path):
+    """A member that starts as a version-0 blob but stops inside its header: the probe says
+    the version-0 channels' times cannot be read, and goes on."""
+    from test_sal_declared_rate import logic, sal
+
+    from swi3s_studio.ingest import probe
+    cut = sb.SALEAE_MAGIC + bytes(4) + bytes(8)
+    pr = probe.probe([sal(tmp_path, [logic(50_000_000), cut], 50_000_000)])
+    assert any(n.startswith("the version-0 channels' times cannot be read (") for n in pr.notes)
+
+
+def test_a_windowed_load_of_a_member_whose_header_walk_fails_names_it(tmp_path):
+    """A windowed load whose version-3 member's header walk fails raises the walk's error,
+    naming the channel."""
+    from test_sal_declared_rate import logic, sal
+    bad = bytearray(logic(50_000_000))
+    bad[44:] = b"\xff" * (len(bad) - 44)
+    path = sal(tmp_path, [logic(50_000_000), bytes(bad)], 50_000_000)
+    with pytest.raises(sb.MalformedSaleaeV3, match="digital ch1"):
+        ss.load_capture(path, 0, 1, window=(0, 1000))

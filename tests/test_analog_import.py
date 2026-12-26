@@ -336,7 +336,8 @@ def test_a_header_of_unique_names_makes_no_header_note(tmp_path):
 
 
 def test_from_analog_csv_selects_a_repeated_name_by_position(tmp_path):
-    """With two columns named CH1, clock=0 and data=1 read the first and the second."""
+    """With two columns named CH1, clock=0 and data=1 read the first and the second, also as
+    numpy integers."""
     n = 400
     k = np.arange(n)
     fast, slow = (k // 5) % 2, (k // 50) % 2
@@ -346,10 +347,13 @@ def test_from_analog_csv_selects_a_repeated_name_by_position(tmp_path):
     from swi3s_studio import import_notes
     with import_notes.collect() as notes:
         s = Session.from_analog_csv(str(p), clock=0, data=1, auto_clock=False)
+        by_numpy = Session.from_analog_csv(str(p), clock=np.int64(0), data=np.uint8(1),
+                                           auto_clock=False)
         swapped = Session.from_analog_csv(str(p), clock="CH1 (2)", data="CH1",
                                           auto_clock=False)
     assert notes and all("repeats the name 'CH1'" in str(m) for m in notes)
     assert (s.source["clock"], s.source["data"]) == ("CH1", "CH1 (2)")
+    assert (by_numpy.source["clock"], by_numpy.source["data"]) == ("CH1", "CH1 (2)")
     assert s.capture.clock_edges.size > s.capture.data_edges.size > 0
     assert swapped.capture.clock_edges.size < swapped.capture.data_edges.size
 
@@ -418,7 +422,7 @@ def _slice_capture(main: Capture, clock_lo_idx: int, clock_hi_idx: int) -> tuple
         data_edges=sub_dat.astype(np.uint64),
         initial_clock=initial_clock,
         initial_data=initial_data,
-        sample_rate_hz=main.sample_rate_hz,
+        sample_rate_hz=main.sample_rate_hz, source="test"
     )
     return sub, origin
 
@@ -535,3 +539,24 @@ def test_read_wfm_pair_rejects_a_pair_that_does_not_share_a_time_base(tmp_path):
     _write_synthetic_wfm(data_path, codes, dt=1e-9)
     clk, dat = wfm_ingest.read_wfm_pair(clock_path, data_path)
     assert clk["time"].size == dat["time"].size == 4000
+
+
+def test_capture_from_analog_refuses_fewer_than_two_samples():
+    """One sample cannot form a capture: ValueError before any thresholding."""
+    from swi3s_studio.ingest.analog import capture_from_analog
+    one = np.array([0.0])
+    with pytest.raises(ValueError, match="capture_from_analog: not enough samples to form a "
+                                         "capture"):
+        capture_from_analog(one, one, one, source="scope.csv")
+
+
+def test_capture_from_analog_refuses_fewer_than_two_finite_times():
+    """Samples whose time is not finite are skipped with a warning; when fewer than two are
+    left, ValueError naming the source."""
+    from swi3s_studio.import_notes import ImportIssueWarning
+    from swi3s_studio.ingest.analog import capture_from_analog
+    t = np.array([0.0, np.nan, np.inf])
+    with pytest.warns(ImportIssueWarning, match="2 samples with a time that is not a finite"), \
+            pytest.raises(ValueError, match="scope.csv: fewer than two samples have a finite "
+                                            "time"):
+        capture_from_analog(t, np.zeros(3), np.zeros(3), source="scope.csv")

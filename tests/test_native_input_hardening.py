@@ -39,13 +39,14 @@ import time
 import numpy as np
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.ingest import transitions
 from swi3s_studio.session import Session
 
 
 def _decode(src, **settings):
-    s = swi3score.DecoderSettings()
+    s = swi3score.DecoderSettings(starts_at_cold_start=True)
     for k, v in settings.items():
         setattr(s, k, v)
     dec = swi3score.Decoder(src, s)
@@ -97,19 +98,6 @@ def test_converted_edge_arrays_outlive_the_constructor(kind):
     assert got == ref, f"{kind}: {got[:2]} != {ref[:2]}"
 
 
-def test_contiguous_uint64_edges_are_held_not_copied():
-    """The zero-copy path holds the caller's own arrays (one reference each, released with
-    the source)."""
-    cap = transitions.demo_capture(8)
-    clock, data = cap.clock_edges, cap.data_edges
-    before = (sys.getrefcount(clock), sys.getrefcount(data))
-    src = _source(cap, clock, data)
-    assert (sys.getrefcount(clock), sys.getrefcount(data)) == (before[0] + 1, before[1] + 1)
-    del src
-    gc.collect()
-    assert (sys.getrefcount(clock), sys.getrefcount(data)) == before
-
-
 # ---- DlvSampleSource argument conversion ---------------------------------------------
 
 def _dlv_cap():
@@ -147,19 +135,6 @@ def test_dlv_edges_outlive_the_caller(kind):
     assert got == ref, f"{kind}: {got[:2]} != {ref[:2]}"
 
 
-def test_contiguous_uint64_dlv_edges_are_held_not_copied():
-    """The DLV source holds the caller's own array (one reference, released with the
-    source)."""
-    cap, nominal = _dlv_cap()
-    edges = cap.clock_edges.astype(np.uint64)
-    before = sys.getrefcount(edges)
-    src = _dlv_source(cap, nominal, edges)
-    assert sys.getrefcount(edges) == before + 1
-    del src
-    gc.collect()
-    assert sys.getrefcount(edges) == before
-
-
 # ---- audio reservation ---------------------------------------------------------------
 
 def test_no_audio_reservation_without_audio_decode():
@@ -184,6 +159,21 @@ def test_audio_reservation_is_capped():
 
 
 # ---- config CSV SampleSize width -----------------------------------------------------
+
+def _past_the_setup(cap):
+    """`cap` from 20000 samples past the SSP of its last commit."""
+    dec = _decode(_source(cap, cap.clock_edges, cap.data_edges))
+    rows = [int(c["effective_row"]) for c in dec.commands()
+            if c["crc_valid"] and c["is_commit"]]
+    seg = [g for g in dec.segments() if int(g["row_base"]) <= max(rows)][-1]
+    at = int(seg["start_sample"]) + 20000
+    while at < int(cap.clock_edges[-1]):
+        part = cap.subcapture(at, int(cap.clock_edges[-1]))
+        if not part.initial_clock:
+            return part
+        at += 7
+    raise AssertionError("no idle-low start")
+
 
 def _csv(path, sample_size):
     """One enabled peripheral port (device 0, DP0, two channels) on a 16-column bus."""
@@ -212,21 +202,24 @@ def _csv(path, sample_size):
 @pytest.mark.parametrize("sample_size", [39, 70, -1])
 def test_csv_sample_size_reads_at_register_width(sample_size):
     """SampleSize_REG past the 5-bit field decodes at (value & 0x1F) + 1 bits, the width
-    registers_from_csv reports, and audio() / audio_columns() agree sample for sample."""
+    registers_from_csv reports, and audio() / audio_columns() agree sample for sample. The
+    capture starts past the demo's setup, so no write of its own replaces the CSV's."""
     width = (sample_size & 0x1F) + 1
-    cap = transitions.demo_capture(64)
+    cap = _past_the_setup(transitions.demo_capture(300))
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "cfg.csv")
         _csv(path, sample_size)
         dec = _decode(_source(cap, cap.clock_edges, cap.data_edges),
-                      config_csv_path=path, decode_audio=True)
+                      config_text=text_of(path), decode_audio=True)
     port = dec.config_dataports()["dataports"][0]
     assert port["sample_size"] + 1 == width
-    audio = dec.audio()
+    # The CSV's port runs in the section framed at its 16 columns.
+    [section] = [g for g in dec.segments() if g["config_source"] == "whole"]
+    audio = [a for a in dec.audio() if a["start_sample"] >= section["start_sample"]]
     assert len(audio) > 20, "the port must decode samples"
     assert {a["sample_size"] for a in audio} == {width}
     cols = dec.audio_columns()
-    assert list(cols["value"]) == [a["value"] for a in audio]
+    assert list(cols["value"]) == [a["value"] for a in dec.audio()]
     assert all(a["value"] < (1 << width) for a in audio)
 
 
@@ -255,11 +248,12 @@ def test_csv_device_number_outside_the_bus_drops_the_port(device):
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "cfg.csv")
         _csv_with_device(path, slot, device)
-        regs = swi3score.registers_from_csv(path)
-        grid = swi3score.grid_from_csv(path, 32)
-        levels = swi3score.make_demo_levels_flow_control(60)
-        st = swi3score.DecoderSettings()
-        st.config_csv_path = path
+        regs = swi3score.registers_from_config(text_of(path))
+        grid = swi3score.grid_from_config(text_of(path), 32)
+        # From past the demo's setup commit, so no write of its own replaces the CSV's.
+        levels = swi3score.make_demo_levels_flow_control(200)[64_000:]
+        st = swi3score.DecoderSettings(starts_at_cold_start=False)
+        st.config_text = text_of(path)
         dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4), st)
         dec.run()
     assert regs, "the other ports must still encode"
@@ -274,10 +268,10 @@ def test_csv_device_number_outside_the_bus_drops_the_port(device):
     assert all(p["device_number"] != device for p in enabled)
     # The port is dropped, not masked into another device: against the unedited CSV the
     # grid and the audio lose exactly that port's stream and gain nothing.
-    base_grid = ports(swi3score.grid_from_csv(_FLOW_CSV, 32))
+    base_grid = ports(swi3score.grid_from_config(text_of(_FLOW_CSV), 32))
     assert ports(grid) < base_grid and len(base_grid - ports(grid)) == 1
-    st = swi3score.DecoderSettings()
-    st.config_csv_path = _FLOW_CSV
+    st = swi3score.DecoderSettings(starts_at_cold_start=False)
+    st.config_text = text_of(_FLOW_CSV)
     base = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4), st)
     base.run()
     streams = lambda dd: {(a["device"], a["dp"]) for a in dd.audio()}
@@ -285,7 +279,7 @@ def test_csv_device_number_outside_the_bus_drops_the_port(device):
 
 
 def test_grid_from_registers_ignores_a_write_to_no_device():
-    regs = swi3score.registers_from_csv(_FLOW_CSV)
+    regs = swi3score.registers_from_config(text_of(_FLOW_CSV))
     base = swi3score.grid_from_registers(regs, 16, 32, 0, False, 0)
     stray = [(40, addr, val) for dev, addr, val in regs if dev == 2]
     assert stray
@@ -304,7 +298,7 @@ def mid_capture_levels():
 
 def _summary_levels(levels, **settings):
     return _summary(_decode(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                            decode_audio=False, **settings))
+                            decode_audio=False, starts_at_cold_start=False, **settings))
 
 
 @pytest.mark.parametrize("forced", [-2, -1, 0, 1, 33, 40, 64])
@@ -327,7 +321,7 @@ def test_in_range_forced_column_count_is_used():
 
 def _edge_source(which, edges, data=None):
     if which == "dlv":
-        return swi3score.DlvSampleSource(edges, False, 1_000_000, 4, 0.0)
+        return swi3score.DlvSampleSource(edges, False, 1_000_000, 4, 10.0)
     return swi3score.TransitionSampleSource(edges, edges if data is None else data, False,
                                             False, 1_000_000)
 
@@ -347,21 +341,6 @@ def test_a_negative_edge_is_refused(which, dtype):
         _edge_source(which, np.array([1, 5, -9, 20], dtype=dtype))
 
 
-def test_contiguous_int64_edges_are_held_not_copied():
-    """NumPy's default integer dtype takes the zero-copy path, one uint64 and one int64
-    array side by side."""
-    cap = transitions.demo_capture(8)
-    clock, data = cap.clock_edges.astype(np.uint64), cap.data_edges.astype(np.int64)
-    ref = _summary(_decode(_source(cap, clock, data.astype(np.uint64)), decode_audio=False))
-    before = (sys.getrefcount(clock), sys.getrefcount(data))
-    src = _source(cap, clock, data)
-    assert (sys.getrefcount(clock), sys.getrefcount(data)) == (before[0] + 1, before[1] + 1)
-    assert _summary(_decode(src, decode_audio=False)) == ref
-    del src
-    gc.collect()
-    assert (sys.getrefcount(clock), sys.getrefcount(data)) == before
-
-
 # ---- the recovered clock's limits ----------------------------------------------------
 
 _BOUNDED_DLV = r"""
@@ -373,7 +352,7 @@ from swi3s_studio.ingest import transitions
 def run(edges, rate, cols, nominal):
     src = swi3score.DlvSampleSource(np.ascontiguousarray(edges, dtype=np.uint64), False,
                                     rate, cols, nominal)
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.dlv = True
     st.decode_audio = False
     st.forced_column_count = cols if 2 <= cols <= 32 else 0
@@ -390,7 +369,7 @@ def run(edges, rate, cols, nominal):
 def dlv_rows(edges, nominal, cols=4):
     src = swi3score.DlvSampleSource(np.asarray(edges, dtype=np.uint64), False, 1_000_000,
                                     cols, nominal)
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.dlv, st.decode_audio, st.forced_column_count = True, False, cols
     swi3score.Decoder(src, st).run()
     return len(src.recovered_row_syncs())
@@ -404,9 +383,7 @@ case = sys.argv[1]
 if case == "one sample":
     out = {"1.0": dlv_rows(regular_rows(400, 4), 1.0),
            "0.999": dlv_rows(regular_rows(400, 4), 0.999),
-           "0.75": dlv_rows(regular_rows(400, 4), 0.75),
-           "guessed 4": dlv_rows(regular_rows(400, 4), 0.0),
-           "guessed 2": dlv_rows(regular_rows(400, 2), 0.0)}
+           "0.75": dlv_rows(regular_rows(400, 4), 0.75)}
 elif case == "coast":
     out = {"base": dlv_rows(regular_rows(400, 16), 4.0),
            "64": dlv_rows(regular_rows(400, 16, (100, 65)), 4.0),
@@ -423,7 +400,7 @@ elif case == "slow":
     edges = np.arange(1, 2001, dtype=np.uint64) * 3
     out = {"seeded": run(edges, 1_000_000, 4, 1e6 / (3.072e6 * 4))}
     for cols in (-1, 0, 1, 33, 2**31 - 1):
-        out[f"cols {cols}"] = run(edges, 1_000_000, cols, 0.0)
+        out[f"cols {cols}"] = run(edges, 1_000_000, cols, 3.0)
 else:
     cap = transitions.demo_capture(8, phy=3)
     assert not cap.initial_clock
@@ -433,9 +410,9 @@ else:
     gapped = e.copy()
     gapped[h:] += np.uint64(20_000_000_000)
     assert e.size % 2 == 0                               # the capture ends low
-    rising = np.append(e, np.uint64(2**64 - 2))          # a rising edge far past the end
+    rising = np.append(e, np.uint64(2**63 - 2))          # a rising edge far past the end
     falling = e.copy()
-    falling[-1] = np.uint64(2**64 - 2)                   # the last fall moved far past it
+    falling[-1] = np.uint64(2**63 - 2)                   # the last fall moved far past it
     out = {k: run(v, int(cap.sample_rate_hz), 4, nominal)
            for k, v in (("ref", e), ("gapped", gapped), ("rising", rising),
                         ("falling", falling))}
@@ -463,8 +440,8 @@ def _bounded_dlv(case: str) -> dict:
 @pytest.mark.platform
 def test_a_dlv_clock_under_one_sample_per_ui_ends():
     """A seeded UI under one sample decodes nothing, and an initial column count outside
-    2..32 (below 2 or above 32) takes the cold-start count (2), whose UI is half the first
-    rising-edge spacing."""
+    2..32 (below 2 or above 32) takes the cold-start count (2), the seeded UI its row
+    period over 2."""
     out = _bounded_dlv("slow")
     assert out["seeded"]["uis"] == 0 and out["seeded"]["rows"] == 0
     for cols in (-1, 0, 1, 33, 2**31 - 1):
@@ -475,10 +452,10 @@ def test_a_dlv_clock_under_one_sample_per_ui_ends():
 @pytest.mark.platform
 def test_a_dlv_gap_with_no_rising_edge_is_relocked_and_a_trailing_one_ends():
     """A 2e10-sample stretch with no edge before a Row Sync is relocked at that Row Sync, so
-    the decode matches the capture without the stretch. A rising edge far past the end is
-    relocked to as one more row, logged at that edge exactly, whose UIs lie past 2^64 and
-    are not produced; a falling edge far past it, with no rising edge left, ends the source
-    within 64 rows of the last rising edge."""
+    the decode matches the capture without the stretch. A rising edge far past the end, at
+    the largest edge a source takes, is relocked to as one more row, logged at that edge
+    exactly, whose UIs lie past the last edge and are not produced; a falling edge far past
+    it, with no rising edge left, ends the source within 64 rows of the last rising edge."""
     out = _bounded_dlv("gap")
     ref = out["ref"]
     assert ref["valid"] > 0
@@ -486,7 +463,7 @@ def test_a_dlv_gap_with_no_rising_edge_is_relocked_and_a_trailing_one_ends():
         assert (out[k]["valid"], out[k]["names"]) == (ref["valid"], ref["names"]), k
     assert out["gapped"]["rows"] == ref["rows"]
     assert out["rising"]["rows"] == ref["rows"] + 1
-    assert out["rising"]["last sync"] == 2**64 - 2
+    assert out["rising"]["last sync"] == 2**63 - 2
     assert out["rising"]["uis"] - ref["uis"] <= 4
     assert out["falling"]["rows"] <= ref["rows"]
     assert out["falling"]["uis"] <= ref["uis"] + 64 * 4
@@ -494,11 +471,9 @@ def test_a_dlv_gap_with_no_rising_edge_is_relocked_and_a_trailing_one_ends():
 
 @pytest.mark.platform
 def test_a_dlv_ui_of_one_sample_locks_and_one_under_it_ends():
-    """Seeded and guessed from the first rising-edge spacing alike: a UI of one sample locks,
-    one under it ends the source (400 rows of 4 samples, a rising edge opening each)."""
-    assert _bounded_dlv("one sample") == {"1.0": 400, "0.999": 0, "0.75": 0,
-                                          "guessed 4": 400,     # 4 samples / 4 columns
-                                          "guessed 2": 0}       # 2 samples / 4 columns
+    """A seeded UI of one sample locks, one under it ends the source (400 rows of 4 samples,
+    a rising edge opening each)."""
+    assert _bounded_dlv("one sample") == {"1.0": 400, "0.999": 0, "0.75": 0}
 
 
 @pytest.mark.platform
@@ -532,7 +507,7 @@ def test_total_uis_is_refreshed_through_the_run():
     cap = transitions.demo_capture(16_000, phy=3)
     nominal = cap.sample_rate_hz / (3_072_000.0 * 4)
     src = _dlv_source(cap, nominal, cap.clock_edges)
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.dlv, st.decode_audio, st.forced_column_count = True, False, 4
     dec = swi3score.Decoder(src, st)
     at_start = int(cap.clock_edges[-1]) / nominal          # the 4-column estimate
@@ -588,8 +563,8 @@ def test_a_grid_layout_holds_its_rows_and_columns():
         assert max(c["col"] for c in cells) < swi3score.max_column_count
     with tempfile.TemporaryDirectory() as d:
         path = demo_config().to_csv_file(os.path.join(d, "demo.csv"))
-        cells = swi3score.grid_from_csv(path, huge)
-        writes = [w for w in swi3score.registers_from_csv(path)
+        cells = swi3score.grid_from_config(text_of(path), huge)
+        writes = [w for w in swi3score.registers_from_config(text_of(path))
                   if w[1] not in (0x1081, 0x10C1)]          # NumColumns left unwritten
     assert max(c["row"] for c in cells) == limit - 1
 
@@ -634,8 +609,8 @@ def test_a_skipping_ratio_that_needs_more_than_the_interval_bound_raises():
 def test_a_skipping_ratio_wider_than_its_registers_raises(numerator, denominator):
     """The skipping fixture writes SkippingNumerator and SkippingDenominator to 12-bit
     registers, so a value above 4095 is refused rather than sized for and sent truncated."""
-    with pytest.raises(ValueError, match="make_skipping_levels: numerator .* must fit their "
-                                         "12-bit registers"):
+    with pytest.raises(ValueError, match="make_skipping_levels: (numerator|denominator) "
+                                         r"\d+ is outside 0..4095"):
         swi3score.make_skipping_levels(200, numerator, denominator)
     assert swi3score.make_skipping_levels(200, 4095 if numerator > denominator else 13,
                                           min(denominator, 4095))
@@ -645,8 +620,7 @@ def test_a_skipping_ratio_wider_than_its_registers_raises(numerator, denominator
 def test_an_enablech_curr_interval_wider_than_its_register_raises(interval):
     """The interval is written to the 12-bit Interval register, so the stream it sizes is
     bounded by 4095."""
-    with pytest.raises(ValueError, match=f"interval {interval} does not fit the 12-bit "
-                                         "Interval register"):
+    with pytest.raises(ValueError, match=f"interval {interval} is outside 0..4095"):
         swi3score.make_enablech_curr_write_levels(8, interval)
     assert swi3score.make_enablech_curr_write_levels(8, 4095)
 

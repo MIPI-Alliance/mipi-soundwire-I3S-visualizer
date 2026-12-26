@@ -44,7 +44,6 @@ that starts at or after a reset sees only what the bus carried since it.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Dict, Iterable, List, Optional
 
 from ..model.registers import (
@@ -87,11 +86,6 @@ class RegisterEvent:
     @property
     def failed(self) -> bool:
         return self.status != "OK"
-
-
-@lru_cache(maxsize=1)
-def _default_map() -> RegisterMap:
-    return RegisterMap.load()
 
 
 def _status(cmd: dict, access: str) -> str:
@@ -193,7 +187,7 @@ def register_history(commands: List[dict], device: int, address: int,
     (Session.bus_reset_samples())."""
     bit = 1 << int(device)
     address = int(address)
-    rmap = register_map or _default_map()
+    rmap = register_map or RegisterMap.default()
     next_addr = _next_alias(rmap, address)
     curr_addr = _curr_alias(rmap, address)
     targets: Dict[int, str] = {address: ""}           # address -> the other alias's rank

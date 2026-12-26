@@ -30,7 +30,6 @@ without the vendor file.
 
 from __future__ import annotations
 
-import codecs
 import json
 import os
 import re
@@ -38,8 +37,10 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .. import import_notes
-from .registers import FieldSpec, RegisterSpec, _parse_int, bundled_data_path
+from .. import import_notes, untrusted
+from ..paths import data_file
+from ..untrusted import clipped
+from .registers import FieldSpec, RegisterSpec, _parse_int
 
 # Normalized-JSON schema tag (bump if the on-disk shape changes).
 REGMAP_SCHEMA = "swi3s-studio-regmap/1"
@@ -160,7 +161,8 @@ class PeripheralRegisterMap:
         name = meta.pop("name", "")
         meta.pop("schema", None)
         src = source or str(name or "register map")
-        lead = f"register map {name!r}: " if name and source and source != name else ""
+        lead = (f"register map {untrusted.quoted(str(name))}: "
+                if name and source and source != name else "")
         reg_list = doc.get("registers", [])
         if not isinstance(reg_list, list):
             wrong.append("registers is not a list")
@@ -283,7 +285,11 @@ class PeripheralRegisterMap:
 
     @classmethod
     def from_json(cls, text: str, source: str = "") -> "PeripheralRegisterMap":
-        return cls.from_json_dict(json.loads(text), source)
+        """`from_json_dict` of JSON `text` read by `untrusted.loads`: ValueError naming
+        `source` when it is not JSON or is past MAX_REGMAP_BYTES characters."""
+        doc, _repeats = untrusted.loads(text, source=source or "register map",
+                                        max_chars=MAX_REGMAP_BYTES)
+        return cls.from_json_dict(doc, source)
 
 
 def _parse_hex(value: Optional[str]) -> Optional[int]:
@@ -301,22 +307,16 @@ def _count(items: List[str], noun: str, plural: str = "s") -> str:
     return f"{len(items)} {noun}{plural if len(items) != 1 else ''}"
 
 
-def _clip(text, n: int = 40) -> str:
-    """`text` as a string of at most `n` characters, for a warning that echoes file input."""
-    t = str(text)
-    return t if len(t) <= n else t[:n] + "…"
-
-
 def _first(items: List[str], n: int = 3) -> str:
     """The first `n` of `items`, each clipped to 120 characters, and a count of the rest."""
     more = f", and {len(items) - n} more" if len(items) > n else ""
-    return ", ".join(_clip(i, 120) for i in items[:n]) + more
+    return ", ".join(clipped(str(i)) for i in items[:n]) + more
 
 
 def _listed(items: List[str], n: int = 8) -> str:
     """The first `n` of `items`, each clipped, and a count of the rest."""
     more = f", and {len(items) - n} more" if len(items) > n else ""
-    return ", ".join(_clip(i) for i in items[:n]) + more
+    return ", ".join(clipped(str(i)) for i in items[:n]) + more
 
 
 def _field_json(fs: FieldSpec) -> dict:
@@ -389,12 +389,19 @@ def _xml_tolerant_parse(text: str, source: str = "") -> ET.Element:
     # Escape ampersands that don't start a valid entity (&amp; &#123; &name;).
     text = re.sub(r"&(?!#?\w+;)", "&amp;", text)
     try:
-        return ET.fromstring(f"{_ROOT_OPEN}{text}</__regmap_root__>")
+        root = ET.fromstring(f"{_ROOT_OPEN}{text}</__regmap_root__>")
     except ET.ParseError as exc:
         line = exc.position[0] if getattr(exc, "position", None) else 0
         what = str(exc).split(": line ")[0]
         where = f"{source}: " if source else ""
         raise ValueError(f"{where}not well-formed XML ({what}, line {line})") from None
+    # Elements and attributes are read by their local names: a namespace hides nothing.
+    for el in root.iter():
+        if isinstance(el.tag, str) and "}" in el.tag:
+            el.tag = el.tag.split("}", 1)[1]
+        if any("}" in k for k in el.attrib):
+            el.attrib = {k.split("}", 1)[-1]: v for k, v in el.attrib.items()}
+    return root
 
 
 class RegisterMapImporter:
@@ -402,11 +409,12 @@ class RegisterMapImporter:
     format_name = "generic"
 
     @staticmethod
-    def sniff(text: str) -> bool:                       # pragma: no cover - overridden
+    def sniff(root: ET.Element) -> bool:                # pragma: no cover - overridden
+        """Whether the parsed document `root` (`_xml_tolerant_parse`) is this format."""
         return False
 
     def parse(self, text: str, source_name: str = "",
-              coalesce: bool = True, default_access: str = "") \
+              coalesce: bool = True, default_access: str = "", root=None) \
             -> Tuple[PeripheralRegisterMap, ImportReport]:   # pragma: no cover
         raise NotImplementedError
 
@@ -436,7 +444,7 @@ def _report_access(report: "ImportReport", audit: Dict[str, List[str]]) -> None:
     spellings listed and the rest counted (`ImportReport.add_each`)."""
     for value, names in audit.items():
         report.add_each("access spelling",
-                        f"{len(names)} register(s) or field(s) with access {_clip(value)!r}, "
+                        f"{len(names)} register(s) or field(s) with access {clipped(str(value))!r}, "
                         f"which is not RW, RO, WO or RW1C; kept as written: "
                         f"{_listed(names, 3)}")
 
@@ -449,15 +457,17 @@ class BitListXmlImporter(RegisterMapImporter):
     format_name = "bit-list-xml"
 
     @staticmethod
-    def sniff(text: str) -> bool:
-        head = text[:4000]
-        return "<register" in head and "<bit " in head and "position=" in head
+    def sniff(root: ET.Element) -> bool:
+        """A `register` element with a `bit` child that carries a position."""
+        return any(_position(b) is not None for r in root.iter("register")
+                   for b in r.findall("bit"))
 
     def parse(self, text: str, source_name: str = "",
-              coalesce: bool = True, default_access: str = "") \
+              coalesce: bool = True, default_access: str = "", root=None) \
             -> Tuple[PeripheralRegisterMap, ImportReport]:
         report = ImportReport(source_name=source_name, format=self.format_name)
-        root = _xml_tolerant_parse(text, source_name)
+        if root is None:
+            root = _xml_tolerant_parse(text, source_name)
 
         name = source_name or "peripheral"
         registers: List[RegisterSpec] = []
@@ -473,19 +483,19 @@ class BitListXmlImporter(RegisterMapImporter):
             addr = _parse_int(reg_el.get("address"))
             if addr is None:
                 report.add_each("missing address",
-                                f"register {_clip(reg_name)!r}: missing/invalid address "
+                                f"register {clipped(str(reg_name))!r}: missing/invalid address "
                                 f"— skipped")
                 continue
             if not 0 <= addr <= 0xFFFFFFFF:
                 report.add_each("address outside 32 bits",
-                                f"register {_clip(reg_name)!r}: address "
-                                f"{_clip(reg_el.get('address'))!r} is outside 0..0xFFFFFFFF "
+                                f"register {clipped(str(reg_name))!r}: address "
+                                f"{clipped(str(reg_el.get('address')))!r} is outside 0..0xFFFFFFFF "
                                 f"— skipped")
                 continue
             if addr in seen_addr:
                 report.add_each("duplicate address",
-                                f"duplicate address 0x{addr:08X} ({_clip(reg_name)!r} and "
-                                f"{_clip(seen_addr[addr])!r})")
+                                f"duplicate address 0x{addr:08X} ({clipped(str(reg_name))!r} and "
+                                f"{clipped(str(seen_addr[addr]))!r})")
             seen_addr[addr] = reg_name
             if not in_peripheral_space(addr):
                 in_spec_space += 1
@@ -497,7 +507,7 @@ class BitListXmlImporter(RegisterMapImporter):
                 bad_reset.append(reg_name)
             elif reg_reset is not None and not 0 <= reg_reset <= 0xFF:
                 report.add_each("reset outside a byte",
-                                f"{_clip(reg_name)!r}: <reset hex> {_clip(reset_hex)!r} is "
+                                f"{clipped(str(reg_name))!r}: <reset hex> {clipped(str(reset_hex))!r} is "
                                 f"outside one byte 0..0xFF — read as no reset")
                 reg_reset = None
             dropped_reg.update(a for a in reg_el.attrib if a not in ("name", "address", "access"))
@@ -506,16 +516,16 @@ class BitListXmlImporter(RegisterMapImporter):
             # Collect bits (position, name, access); note dropped vendor attrs.
             bits: List[Tuple[int, str, str]] = []
             for bit_el in reg_el.findall("bit"):
-                pos = _parse_int(bit_el.get("position"))
+                pos = _parse_int(_position(bit_el))
                 if pos is None or not (0 <= pos <= 7):
                     report.add_each("bit position out of range",
-                                    f"{_clip(reg_name)!r}: bit position "
-                                    f"{_clip(bit_el.get('position'))!r} out of range 0-7 "
+                                    f"{clipped(str(reg_name))!r}: bit position "
+                                    f"{clipped(str(_position(bit_el)))!r} out of range 0-7 "
                                     f"— skipped")
                     continue
                 if any(b[0] == pos for b in bits):
                     report.add_each("bit position listed twice",
-                                    f"{_clip(reg_name)!r}: bit position {pos} is listed "
+                                    f"{clipped(str(reg_name))!r}: bit position {pos} is listed "
                                     f"twice — both kept")
                 bit_name = bit_el.get("name", "?")
                 bits.append((pos, bit_name, _access_of(
@@ -535,7 +545,7 @@ class BitListXmlImporter(RegisterMapImporter):
                 dual_ranked=False, curr_offset=None, fields=fields))
             if reg_reset is None and not fields:
                 report.add_each("no reset and no fields",
-                                f"{_clip(reg_name)!r}: no reset and no fields")
+                                f"{clipped(str(reg_name))!r}: no reset and no fields")
 
         registers.sort(key=lambda r: r.abs_address)
         report.register_count = len(registers)
@@ -620,9 +630,9 @@ def _field_from_run(base: str, run: List[Tuple[int, int, str]], field_reset,
     accesses = {acc for _, _, acc in run}
     if len(accesses) > 1:
         report.add_each("mixed access",
-                        f"{_clip(reg_name)!r}: field {_clip(base)!r} has mixed access "
-                        f"[{_listed([repr(_clip(a)) for a in sorted(accesses)])}] — "
-                        f"using {_clip(run[0][2])!r}")
+                        f"{clipped(str(reg_name))!r}: field {clipped(str(base))!r} has mixed access "
+                        f"[{_listed([repr(clipped(str(a))) for a in sorted(accesses)])}] — "
+                        f"using {clipped(str(run[0][2]))!r}")
     name = base
     if indexed:
         first, last = run[0][1], run[-1][1]
@@ -725,19 +735,27 @@ def _note_default(report: "ImportReport", what: str, el) -> None:
     text, fmt = (d_el.text or "").strip(), d_el.get("format", "")
     if fmt.strip() and fmt.strip().lower() not in _FORMATS:
         report.add_each("default format",
-                        f"{what}: default {_clip(text)!r} has format {_clip(fmt)!r}, which is "
+                        f"{what}: default {clipped(str(text))!r} has format {clipped(str(fmt))!r}, which is "
                         f"not hex, bin or dec — read as nothing known")
     elif (text and text.upper() != "X" and not _all_unknown(text, fmt)
           and _parse_default(text, 64, fmt) == (0, 0)):
         report.add_each("default not a number",
-                        f"{what}: default {_clip(text)!r} is not a number — read as nothing "
+                        f"{what}: default {clipped(str(text))!r} is not a number — read as nothing "
                         f"known")
     elif _ambiguous_binary(text, fmt):
         digits = text.replace("_", "")
         shown = f" ({int(digits, 2)})" if len(digits) <= 64 else ""
         report.add_each("default read as binary",
-                        f"{what}: default {_clip(text)!r} read as binary{shown}; "
-                        f"write 0b{_clip(text)} or format=\"dec\" if it is decimal")
+                        f"{what}: default {clipped(str(text))!r} read as binary{shown}; "
+                        f"write 0b{clipped(str(text))} or format=\"dec\" if it is decimal")
+
+
+def _position(bit_el) -> Optional[str]:
+    """A bit-list `bit`'s position: its attribute, else its `position` child's text."""
+    pos = bit_el.get("position")
+    if pos is None and bit_el.find("position") is not None:
+        pos = _text(bit_el, "position")
+    return pos
 
 
 def _text(el, tag: str) -> str:
@@ -766,27 +784,30 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
     format_name = "register-field-xml"
 
     @staticmethod
-    def sniff(text: str) -> bool:
-        return all(tag in text for tag in ("<Registers", "<Register>", "<Fields", "<Field>",
-                                           "<Address>"))
+    def sniff(root: ET.Element) -> bool:
+        """A `Registers` element with a `Register` child."""
+        return any(regs.find("Register") is not None for regs in root.iter("Registers"))
 
     def parse(self, text: str, source_name: str = "",
-              coalesce: bool = True, default_access: str = "") \
+              coalesce: bool = True, default_access: str = "", root=None) \
             -> Tuple[PeripheralRegisterMap, ImportReport]:
         report = ImportReport(source_name=source_name, format=self.format_name,
                               raw_unit="fields listed")
-        root = _xml_tolerant_parse(text, source_name)
+        if root is None:
+            root = _xml_tolerant_parse(text, source_name)
         dropped: set = set()
 
         fields_by_reg: Dict[str, List[tuple]] = {}
         swapped: List[str] = []
         bad_values = 0
+        repeated_labels = 0
+        crossing: Dict[Tuple[str, str], int] = {}   # (register, field across bytes) -> labels
         access_audit: Dict[str, List[str]] = {}
         for f_el in root.iter("Field"):
             ref = _BITS_REF_RE.match(_text(f_el, "Address"))
             if not ref:
                 report.add_each("field without a REG[hi:lo] address",
-                                f"field {_clip(_text(f_el, 'Name'))!r}: no REG[hi:lo] "
+                                f"field {clipped(str(_text(f_el, 'Name')))!r}: no REG[hi:lo] "
                                 f"address — skipped")
                 continue
             hi = int(ref.group("hi"))
@@ -796,7 +817,7 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
                 swapped.append(_text(f_el, "Name") or ref.group("reg"))
             if hi >= _MAX_REGISTER_BITS:
                 report.add_each("field past the widest register",
-                                f"field {_clip(_text(f_el, 'Name') or ref.group('reg'))!r}: bit "
+                                f"field {clipped(str(_text(f_el, 'Name') or ref.group('reg')))!r}: bit "
                                 f"{hi} is past the widest register ({_MAX_REGISTER_BITS} bits) "
                                 f"— skipped")
                 continue
@@ -806,17 +827,18 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
                 key = _parse_int(v_el.get("Value"))
                 label = _text(v_el, "Description")
                 if key is not None and label:
+                    repeated_labels += key in enum
                     enum[key] = label
                 else:
                     bad_values += 1
             f_dv = f_el.find("DefaultValue")
             f_fmt = f_dv.get("format", "") if f_dv is not None else ""
             dv, dk = _parse_default(_text(f_el, "DefaultValue") or None, hi - lo + 1, f_fmt)
-            f_what = f"field {_clip(_text(f_el, 'Name') or ref.group('reg'))!r}"
+            f_what = f"field {clipped(str(_text(f_el, 'Name') or ref.group('reg')))!r}"
             if f_dv is not None and _parse_default(_text(f_el, "DefaultValue") or None,
                                                    _MAX_DEFAULT_BITS, f_fmt)[0] >> (hi - lo + 1):
                 report.add_each("field default wider than its field",
-                                f"{f_what}: default {_clip(_text(f_el, 'DefaultValue'))!r} has "
+                                f"{f_what}: default {clipped(str(_text(f_el, 'DefaultValue')))!r} has "
                                 f"bits above the field's {hi - lo + 1}-bit width — dropped")
             _note_default(report, f_what, f_el)
             fields_by_reg.setdefault(ref.group("reg"), []).append((
@@ -841,14 +863,14 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
             if not name or addr is None:
                 if r_el.find("Address") is not None:
                     report.add_each("missing address",
-                                    f"register {_clip(name or '?')!r}: missing/invalid "
+                                    f"register {clipped(str(name or '?'))!r}: missing/invalid "
                                     f"address — skipped")
                 continue
             named.add(name)
             if not 0 <= addr <= 0xFFFFFFFF:
                 report.add_each("address outside 32 bits",
-                                f"register {_clip(name)!r}: address "
-                                f"{_clip(_text(r_el, 'Address'))!r} is outside 0..0xFFFFFFFF "
+                                f"register {clipped(str(name))!r}: address "
+                                f"{clipped(str(_text(r_el, 'Address')))!r} is outside 0..0xFFFFFFFF "
                                 f"— skipped")
                 continue
             dropped.update(c.tag for c in r_el if c.tag not in _REG_READ)
@@ -856,7 +878,7 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
             if name in field_owners:       # a name is a key: its fields belong to the first
                 if fields:
                     report.add_each("duplicate register name",
-                                    f"register {_clip(name)!r} at 0x{addr:08X} repeats a "
+                                    f"register {clipped(str(name))!r} at 0x{addr:08X} repeats a "
                                     f"register name: the fields named for it belong to the "
                                     f"first, so this one has none")
                 fields = []
@@ -879,14 +901,14 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
                 continue
             if addr % (width // 8):
                 report.add_each("alignment",
-                                f"{_clip(name)!r}: 0x{addr:08X} is not aligned to its {width}-bit "
+                                f"{clipped(str(name))!r}: 0x{addr:08X} is not aligned to its {width}-bit "
                                 f"width")
             reg_value, reg_known = _parse_default(raw or None, width, r_fmt)
             if _parse_default(raw or None, _MAX_DEFAULT_BITS, r_fmt)[0] >> width:
                 report.add_each("register default wider than its register",
-                                f"{_clip(name)!r}: default {_clip(raw)!r} has bits above the "
+                                f"{clipped(str(name))!r}: default {clipped(str(raw))!r} has bits above the "
                                 f"register's {width}-bit width — dropped")
-            _note_default(report, f"register {_clip(name)!r}", r_el)
+            _note_default(report, f"register {clipped(str(name))!r}", r_el)
             if reg_known != (1 << width) - 1:
                 unknown_reset += 1
             for hi, lo, f_name, f_value, f_known, f_has_default, f_raw, *_ in fields:
@@ -894,9 +916,9 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
                 both = f_known & (reg_known >> lo) & f_mask
                 if f_has_default and (f_value ^ (reg_value >> lo)) & both:
                     report.add_each("field default disagreeing with its register",
-                                    f"register {_clip(name)!r} field {_clip(f_name)!r}: field "
-                                    f"default {_clip(f_raw)!r} disagrees with register default "
-                                    f"{_clip(raw)!r} at bits {hi}:{lo} — the field's default "
+                                    f"register {clipped(str(name))!r} field {clipped(str(f_name))!r}: field "
+                                    f"default {clipped(str(f_raw))!r} disagrees with register default "
+                                    f"{clipped(str(raw))!r} at bits {hi}:{lo} — the field's default "
                                     f"is used")
             # Each byte's reset is the register default with every defaulted field's known
             # bits laid over it: a field's default wins over its register's.
@@ -913,8 +935,8 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
                 b_name = name if width == 8 else f"{name}[{b_hi}:{b_lo}]"
                 if b_addr in seen_addr:
                     report.add_each("duplicate address",
-                                    f"duplicate address 0x{b_addr:08X} ({_clip(b_name)!r} and "
-                                    f"{_clip(seen_addr[b_addr])!r})")
+                                    f"duplicate address 0x{b_addr:08X} ({clipped(str(b_name))!r} and "
+                                    f"{clipped(str(seen_addr[b_addr]))!r})")
                 seen_addr[b_addr] = b_name
                 b_reset = _known_bits(m_value, m_known, b_lo, 8)
                 b_fields: List[FieldSpec] = []
@@ -924,6 +946,8 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
                     if p_hi < p_lo:
                         continue
                     whole = (p_hi, p_lo) == (hi, lo)
+                    if not whole and enum:
+                        crossing[(str(name), str(f_name))] = len(enum)
                     if f_has_default:
                         # The field's known bits, and the register default's where the
                         # field's are X.
@@ -949,6 +973,13 @@ class RegisterFieldXmlImporter(RegisterMapImporter):
         if bad_values:
             report.add(f"{bad_values} value label(s) with no parseable Value or no Description "
                        f"dropped")
+        if repeated_labels:
+            report.add(f"{repeated_labels} value label(s) given for a Value already labelled: "
+                       f"the last label is used")
+        if crossing:
+            report.add(f"{sum(crossing.values())} value label(s) on fields across bytes are not "
+                       f"kept (the map stores byte registers): "
+                       f"{_listed(sorted(f'{r}.{f}' for r, f in crossing), 3)}")
         orphans = sorted(set(fields_by_reg) - named)
         if orphans:
             report.add(f"{sum(len(fields_by_reg[o]) for o in orphans)} field(s) name a register "
@@ -982,36 +1013,25 @@ _IMPORTERS: List[type[RegisterMapImporter]] = [BitListXmlImporter, RegisterField
 
 def import_text(text: str, source_name: str = "", coalesce: bool = True,
                 default_access: str = "") -> Tuple[PeripheralRegisterMap, ImportReport]:
-    """Import vendor register-map text, auto-detecting the format."""
+    """Import vendor register-map text, its format recognised on the parsed document. The map
+    returned is the one its stored form reads back (`PeripheralRegisterMap.from_json_dict` of
+    `to_json_dict`), and the report names what the stored form does not hold. ValueError for
+    text that is not well-formed XML or of no known format."""
+    root = _xml_tolerant_parse(text, source_name)    # each importer parses `root`
     for importer_cls in _IMPORTERS:
-        if importer_cls.sniff(text):
-            return importer_cls().parse(text, source_name, coalesce, default_access)
+        if importer_cls.sniff(root):
+            pmap, report = importer_cls().parse(text, source_name, coalesce, default_access,
+                                                root=root)
+            with import_notes.collect() as notes:
+                stored = PeripheralRegisterMap.from_json_dict(pmap.to_json_dict(),
+                                                              source=source_name or pmap.name)
+            report.warnings.extend(n.message for n in notes)
+            if not stored.registers:
+                report.add("no registers")
+            elif not any(r.fields for r in stored.registers):
+                report.add("no fields: the registers are imported with their resets")
+            return stored, report
     raise ValueError("Unrecognized register-map format (no importer matched)")
-
-
-def decode_text(data: bytes) -> Tuple[str, List[str]]:
-    """(text, notes) of a register-map file's bytes. A byte-order mark (UTF-8, UTF-16,
-    UTF-32) or valid UTF-8 decides; otherwise the XML declaration's encoding, then
-    Windows-1252, then Latin-1. A file that was not UTF-8 says which encoding it was read
-    as, so a wrong guess shows in the import warnings."""
-    boms = ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
-            (codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"),
-            (codecs.BOM_UTF16_BE, "utf-16"))
-    tries: List[str] = [enc for bom, enc in boms if data.startswith(bom)][:1]
-    tries.append("utf-8")
-    decl = re.match(rb"\s*<\?xml[^>]*encoding\s*=\s*[\"']([\w.:-]+)[\"']", data)
-    if decl:
-        tries.append(decl.group(1).decode("ascii"))
-    tries += ["cp1252", "latin-1"]
-    for enc in tries:
-        try:
-            text = data.decode(enc)
-        except (UnicodeDecodeError, LookupError):
-            continue
-        if enc in ("utf-8", "utf-8-sig", "utf-16", "utf-32"):
-            return text, []
-        return text, [f"the file is not UTF-8: read as {enc}"]
-    raise AssertionError("latin-1 decodes any bytes")      # pragma: no cover
 
 
 # The largest register-map file read, in bytes: a map is a few MB at most, so a larger file
@@ -1028,7 +1048,7 @@ def read_text(path: str) -> Tuple[str, List[str]]:
     if len(data) > MAX_REGMAP_BYTES:
         raise ValueError(f"{os.path.basename(str(path))}: too large for a register map "
                          f"(over {MAX_REGMAP_BYTES:,} bytes)")
-    return decode_text(data)
+    return untrusted.decode_text(data)
 
 
 def import_file(path: str, coalesce: bool = True, default_access: str = "") \
@@ -1041,6 +1061,6 @@ def import_file(path: str, coalesce: bool = True, default_access: str = "") \
 
 
 def library_dir() -> str:
-    """Path to the bundled register-map library (data/regmaps), across dev,
-    installed (pip data-files), and PyInstaller layouts."""
-    return bundled_data_path("regmaps")
+    """The bundled register-map library (data/regmaps) of the running app's layout
+    (`paths.data_file`), or "" when it holds none."""
+    return data_file("data/regmaps") or ""

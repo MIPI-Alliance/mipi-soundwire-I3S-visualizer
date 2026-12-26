@@ -32,7 +32,7 @@ def _sine(index: int) -> int:
 
 def _decode(levels):
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4),
-                          swi3score.DecoderSettings())
+                          swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     return d
 
@@ -179,7 +179,7 @@ def _scrambler_off_stream(write_at, data):
     cds += write(write_at, data) + _idle(2)
     for _ in range(40):
         cds += _ping() + _idle(2)
-    settings = swi3score.DecoderSettings()
+    settings = swi3score.DecoderSettings(starts_at_cold_start=True)
     settings.forced_column_count = 8
     d = swi3score.Decoder(swi3score.MemorySampleSource(_bus(8, {0: cds + _idle(4)}),
                                                        98_304_000, 4), settings)

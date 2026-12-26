@@ -13,13 +13,20 @@ from swi3s_studio.ingest.capture import Capture
 RATE = transitions.DEFAULT_SAMPLE_RATE_HZ
 
 
+def _with_audio(clk, end):
+    """`clk`, then audio mode from `end`: the clock toggling every 0.2 µs for 20 µs."""
+    step = max(1, int(0.2 * RATE / 1e6))
+    return np.concatenate([clk, end + np.arange(100, dtype=np.uint64) * np.uint64(step)])
+
+
 def test_cold_start_recovers_phy_number():
     for phy, name, kind, safelock in [(1, "PHY1", "FBCSE-slow", 2),
                                        (2, "PHY2", "FBCSE-fast", 2),
                                        (3, "PHY3", "DLV", 4)]:
         clk, dat, end, end_data = transitions.cold_start_edges(phy, RATE)
+        clk = _with_audio(clk, end)
         cap = Capture(clock_edges=clk, data_edges=dat,
-                      initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                      initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
         r = decode_link_control(cap)
         assert r.sequence == "cold", (phy, r.sequence)
         assert r.phy_number == phy, (phy, r.phy_number)
@@ -43,7 +50,7 @@ def test_warm_start_has_no_phy_number():
     clk.append(t)                  # a later edge (audio-ish) so low is bounded
     cap = Capture(clock_edges=np.asarray(clk, np.uint64),
                   data_edges=np.asarray([], np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                  initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     r = decode_link_control(cap)
     assert r.sequence == "warm", r.sequence
     assert r.phy_number is None and r.phy_name is None
@@ -58,7 +65,7 @@ def test_audio_only_capture_is_none():
     # audio-only case explicitly, like the synthetic warm/cold cases above.)
     clk = np.arange(1, 4000, 4, dtype=np.uint64)      # uniform UI-rate clock, short pulses
     cap = Capture(clock_edges=clk, data_edges=np.asarray([], np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                  initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     r = decode_link_control(cap)
     assert r.sequence == "none"
     assert not r.phy_known
@@ -111,7 +118,7 @@ def test_real_world_cold_start_quirks():
     assert np.all(np.diff(edges) > 0), "clock edges must be strictly ascending"
     cap = Capture(clock_edges=edges,
                   data_edges=np.asarray(dat, np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=250_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=250_000_000, source="test")
     r = decode_link_control(cap)
     assert r.sequence == "cold", r.sequence
     assert r.phy_number == 2 and r.phy_name == "PHY2", (r.phy_number, r.phy_name)
@@ -124,7 +131,7 @@ def test_self_orients_when_bringup_is_on_the_data_line():
     capture, then SWAP clock/data and assert it still decodes PHY2."""
     clk, dat, end, _ = transitions.cold_start_edges(2, RATE)
     swapped = Capture(clock_edges=dat, data_edges=clk,        # bring-up now on 'data'
-                      initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                      initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     r = decode_link_control(swapped)
     assert r.sequence == "cold" and r.phy_name == "PHY2", (r.sequence, r.phy_name)
 
@@ -133,9 +140,9 @@ def test_cold_start_emits_sections_and_timing():
     """A cold start yields named timeline sections (Idle → Bus Reset → Cold Start →
     PhyStart) and a §5.2.3 timing table with the observable Manager parameters, each
     flagged pass/fail against its limit (the synthetic cold start is in-spec)."""
-    clk, dat, _end, _ed = transitions.cold_start_edges(2, RATE)
-    cap = Capture(clock_edges=clk, data_edges=dat,
-                  initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+    clk, dat, end, _ed = transitions.cold_start_edges(2, RATE)
+    cap = Capture(clock_edges=_with_audio(clk, end), data_edges=dat,
+                  initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     r = decode_link_control(cap)
     names = [s["name"] for s in r.sections]
     assert names == ["Idle", "Bus Reset", "Cold Start", "PhyStart"], names
@@ -169,61 +176,26 @@ def _joined_late(cut: int = 1_500_000) -> Session:
     de = full.data_edges[full.data_edges >= cut] - np.uint64(cut)
     level_c = bool(full.initial_clock) ^ bool(int(np.sum(full.clock_edges < cut)) % 2)
     level_d = bool(full.initial_data) ^ bool(int(np.sum(full.data_edges < cut)) % 2)
-    return Session(Capture(ce, de, level_c, level_d, full.sample_rate_hz),
+    return Session(Capture(ce, de, level_c, level_d, full.sample_rate_hz, source="test"),
                    source={"type": "fixture"})
 
 
-@pytest.mark.parametrize("phy, variant, edges_fooled",
-                         [(1, "", True), (2, "", True), (2, "flow_control", False)])
-def test_a_capture_without_a_bringup_has_none(phy, variant, edges_fooled):
-    """With or without an edge-only phantom, the Session reports no bring-up; when it
-    drops a phantom, the note says why."""
+@pytest.mark.parametrize("phy, variant", [(1, ""), (2, ""), (2, "flow_control")])
+def test_a_capture_without_a_bringup_has_none(phy, variant):
+    """A capture that starts in audio mode holds no start pulse, so it has no bring-up."""
     s = Session.from_demo(300, phy=phy, variant=variant)
-    assert (decode_link_control(s.capture).sequence != "none") == edges_fooled
+    assert decode_link_control(s.capture).sequence == "none"
     lc = s.link_control
     assert not s.has_bringup and lc.sequence == "none"
     assert not lc.lc_on_data_line and lc.sections == [] and s.audio_start_sample == 0
-    assert ("CRC-valid command" in lc.note) == edges_fooled
 
 
-def test_a_capture_joined_after_audio_began_has_no_bringup():
-    """The edge-only detector reads a Cold Start that never reaches audio into the
-    recording; a CRC-valid command decodes inside its phases, so the Session drops it."""
-    s = _joined_late()
-    phantom = decode_link_control(s.capture)
-    assert phantom.sequence == "cold" and phantom.audio_start_sample is None
-    assert not s.has_bringup and not s.link_control.lc_on_data_line
-
-
-@pytest.mark.parametrize("cut, evidence", [(1_800_000, "a CRC-valid command at sample"),
-                                           (2_000_000, "clock edges")])
-def test_a_warm_start_the_link_was_in_audio_mode_up_to_is_dropped(cut, evidence):
-    """Joined later, the edge-only detector reads a Warm Start that fits between two Pings
-    and reaches audio, with no command inside it. A Warm Start restarts a Link that went
-    inactive, and the Link was in audio mode up to the pulse with no clock stop between: a
-    CRC-valid command (at 1.8 M) or the clock running at audio rate (at 2.0 M) before it."""
+@pytest.mark.parametrize("cut", [1_500_000, 1_800_000, 2_000_000])
+def test_a_capture_joined_after_audio_began_has_no_bringup(cut):
+    """A recording started after audio began holds no start pulse, wherever it starts."""
     s = _joined_late(cut)
-    phantom = decode_link_control(s.capture)
-    assert phantom.sequence == "warm" and phantom.audio_start_sample is not None
-    assert not s.has_bringup and s.link_control.sequence == "none"
-    assert "audio mode up to it" in s.link_control.note and evidence in s.link_control.note
-
-
-def test_a_warm_start_after_a_clock_stop_is_kept():
-    """The same recording with the clock stopped for longer than LINK_IDLE_MIN_US before the
-    Warm Start pulse: the Link went inactive there, so the Warm Start is kept."""
-    from swi3s_studio.analysis.link_control import LINK_IDLE_MIN_US
-    cap = _joined_late(2_000_000).capture
-    rise = next(int(x["start"]) for x in decode_link_control(cap).sections
-                if x["name"] == "Warm Start")
-    gap = np.uint64(int(1.2 * LINK_IDLE_MIN_US * cap.sample_rate_hz / 1e6))
-
-    def stopped(edges):
-        return np.where(edges >= np.uint64(rise), edges + gap, edges)
-    s = Session(Capture(stopped(cap.clock_edges), stopped(cap.data_edges), cap.initial_clock,
-                        cap.initial_data, cap.sample_rate_hz), source={"type": "fixture"})
-    assert s.has_bringup and s.link_control.sequence == "warm"
-    assert s.link_control.audio_start_sample > rise + int(gap)
+    assert decode_link_control(s.capture).sequence == "none"
+    assert not s.has_bringup and not s.link_control.lc_on_data_line
 
 
 @pytest.mark.parametrize("phy, variant", [(1, ""), (2, ""), (3, ""), (2, "flow_control")])
@@ -269,7 +241,7 @@ def test_a_steered_detection_without_evidence_either_way_is_kept(monkeypatch):
     stands, and the decode is its steered one."""
     from swi3s_studio import session as session_mod
     noise = Capture(np.arange(1, 4000, 4, dtype=np.uint64), np.asarray([], np.uint64),
-                    False, False, RATE)
+                    False, False, RATE, source="test")
     monkeypatch.setattr(session_mod, "decode_link_control", lambda cap: _phantom(4))
     s = Session(noise, source={"type": "fixture"})
     assert s.has_bringup and s.link_control.safe_lock_columns == 4
@@ -295,10 +267,11 @@ def test_the_window_rejects_one_valid_command_inside_it():
 
 def test_rate_regions_need_no_guard_against_the_phantom():
     """The no-bring-up PHY2 demo's first measured region starts at its first decode
-    segment (its 2-column opening), not at a phantom's audio start."""
+    segment (its 2-column opening, from its first row's Row Sync Point), not at a phantom's
+    audio start."""
     s = Session.from_demo(300, phy=2)
     regions = [r for r in s.rate_regions() if r[2] is not None]
-    assert regions[0][0] == int(s.segments[0]["start_sample"])
+    assert regions[0][0] == s.sample_at_bus_row(int(s.segments[0]["row_base"]))
     assert regions[0][3] == pytest.approx(12_288_000, rel=1e-3)   # 2 columns at 24.576 MHz
 
 
@@ -388,7 +361,7 @@ def _start_pulse_capture(pulse_us):
     t += us(200)
     clk.append(t)
     return Capture(clock_edges=np.asarray(clk, np.uint64), data_edges=np.asarray([], np.uint64),
-                   initial_clock=False, initial_data=False, sample_rate_hz=1_000_000_000)
+                   initial_clock=False, initial_data=False, sample_rate_hz=1_000_000_000, source="test")
 
 
 def test_warm_start_pulses_are_judged_against_the_482_us_limit():
@@ -414,7 +387,7 @@ def _us_capture(edges_us):
     """A clock-only capture at 1 GS/s with edges at the given microsecond times, DP low first."""
     return Capture(clock_edges=np.asarray([int(round(x * 1000)) for x in edges_us], np.uint64),
                    data_edges=np.asarray([], np.uint64), initial_clock=False,
-                   initial_data=False, sample_rate_hz=1_000_000_000)
+                   initial_data=False, sample_rate_hz=1_000_000_000, source="test")
 
 
 def test_a_capture_that_ends_on_or_just_after_the_start_pulse_decodes_without_error():
@@ -422,9 +395,11 @@ def test_a_capture_that_ends_on_or_just_after_the_start_pulse_decodes_without_er
     ending right after the pulse takes that edge as PhyStart, one ending on the next rising
     edge has none, and a lone edge has no sequence."""
     assert decode_link_control(_us_capture([50])).sequence == "none"
-    for edges, sequence, phystart in (([50, 650], "cold", 650_000),
+    for edges, sequence, phystart in (([50, 650], "cold", None),
+                                      ([50, 650, 670, 700, 800], "cold", 700_000),
                                       ([50, 650, 1300], "cold", None),
-                                      ([50, 200], "warm", 200_000),
+                                      ([50, 200], "warm", None),
+                                      ([50, 200, 300], "warm", 200_000),
                                       ([50, 200, 400], "warm", 200_000)):
         r = decode_link_control(_us_capture(edges))
         assert (r.sequence, r.phystart_sample) == (sequence, phystart), edges
@@ -435,7 +410,7 @@ def test_a_dp_low_longer_than_48_us_after_a_falling_edge_is_phystart_and_exactly
     exactly 48 us still clocks a PHY-number bit."""
     base = [50, 650, 670, 700]                       # Bus Reset pulse, then burst pulses
     for low_us, phystart in ((47.9, False), (48.0, False), (48.1, True), (60.0, True)):
-        r = decode_link_control(_us_capture(base + [700 + low_us]))
+        r = decode_link_control(_us_capture(base + [700 + low_us, 800 + low_us]))
         assert r.sequence == "cold"
         assert (r.phystart_sample == 700_000) is phystart, (low_us, r.phystart_sample)
         assert (r.audio_start_sample is not None) is phystart
@@ -460,7 +435,7 @@ def test_man_tphystart_is_measured_to_the_first_audio_edge_and_judged_against_64
     # The first edge after PhyStart on the DATA line counts as well (audio clock stored there).
     cap = Capture(clock_edges=np.asarray([int(x * 1000) for x in base + [800]], np.uint64),
                   data_edges=np.asarray([int(x * 1000) for x in (770,)], np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000_000, source="test")
     row = _phystart_row(decode_link_control(cap))
     assert abs(row["measured_us"] - 70.0) < 1e-6 and row["ok"] is True
 
@@ -491,60 +466,11 @@ def test_man_tphystart_skips_a_ring_at_phystart_and_a_glitch_on_either_line():
     assert abs(_phystart_row(r)["measured_us"] - 80.0) < 1e-6
     cap = Capture(clock_edges=np.asarray([int(round(x * 1000)) for x in ring], np.uint64),
                   data_edges=np.asarray([710_000, 710_200], np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000_000, source="test")
     row = _phystart_row(decode_link_control(cap))
     assert abs(row["measured_us"] - 80.0) < 1e-6 and row["ok"] is True
     # A single data-line edge is a real level change and still counts.
     cap = Capture(clock_edges=np.asarray([int(round(x * 1000)) for x in ring], np.uint64),
                   data_edges=np.asarray([770_000], np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000_000, source="test")
     assert abs(_phystart_row(decode_link_control(cap))["measured_us"] - 70.0) < 1e-6
-
-
-def _phystart_first_edge_by_scan(edges, phystart, min_gap):
-    """The first edge of audio mode on one line by a scan of every edge after PhyStart: the
-    ring chained to PhyStart skipped, then the first cluster that is odd or spans more than
-    the gap."""
-    e = [int(x) for x in edges if int(x) > phystart]
-    i, prev = 0, phystart
-    while i < len(e) and e[i] - prev <= min_gap:
-        prev, i = e[i], i + 1
-    while i < len(e):
-        j = i + 1
-        while j < len(e) and e[j] - e[j - 1] <= min_gap:
-            j += 1
-        if (j - i) % 2 == 1 or e[j - 1] - e[i] > min_gap:
-            return e[i]
-        i = j
-    return None
-
-
-def test_man_tphystart_matches_a_scan_and_reads_only_the_edges_near_phystart():
-    """The Man_tPhyStart row's first edge equals a scan of every edge on random lines, and a
-    dense audio clock or a long chained ring after PhyStart is not read edge by edge."""
-    from swi3s_studio.analysis import link_control as lc
-    spp, phystart = 1000.0, 10_000
-    gap = max(1, int(lc.GLITCH_MAX_US * spp))
-    rng = np.random.default_rng(7)
-    for _ in range(300):
-        steps = rng.choice([1, gap // 2, gap, gap + 1, 3 * gap], size=int(rng.integers(0, 40)))
-        edges = np.asarray(phystart - 2 * gap + np.cumsum(steps), np.uint64)
-        want = _phystart_first_edge_by_scan(edges, phystart, gap)
-        rows = lc._phystart_row(phystart, spp, edges)
-        got = (round(rows[0]["measured_us"] * spp) + phystart) if rows else None
-        assert got == want, (edges.tolist(), got, want)
-
-    class Counted(np.ndarray):
-        reads = 0
-
-        def __getitem__(self, key):
-            Counted.reads += 1
-            return super().__getitem__(key)
-    clock = np.arange(phystart + 80_000, phystart + 80_000 + 20 * 400_000, 20,
-                      dtype=np.uint64).view(Counted)                 # a dense audio clock
-    ring = np.concatenate([np.arange(phystart + 5, phystart + 5 + 10 * 400_000, 10),
-                           [phystart + 9_000_000]]).astype(np.uint64).view(Counted)
-    Counted.reads = 0
-    rows = lc._phystart_row(phystart, spp, clock, ring)
-    assert abs(rows[0]["measured_us"] - 80.0) < 1e-9
-    assert Counted.reads < 2_000, Counted.reads

@@ -1,7 +1,5 @@
-"""timebase.rate_from_times for times on no grid (the reciprocal of the finest spacing to
-4 significant figures, so the relative error is the same at every rate) and on a grid
-(a fit that stays on the nearest sample), timebase.repeats across its chunks, and the
-sample-rate range rule, and the direct behaviour of `to_samples`, `drop_nonfinite`,
+"""timebase.repeats across its chunks, the sample-rate range rule, and the direct behaviour
+of `to_samples`, `drop_nonfinite`,
 `require_finite`, `same_sample_note` and `require_distinct`.
 
 Run: python3 -m pytest tests/test_timebase.py
@@ -12,22 +10,6 @@ import numpy as np
 import pytest
 
 from swi3s_studio.ingest import timebase
-
-
-@pytest.mark.parametrize("spacing, want", [
-    (1.9e-3, 526), (2.1e-3, 476), (1.2e-3, 833), (0.67e-3, 1493), (0.4e-3, 2500),
-    (3e-3, 333), (1e-6, 1_000_000), (3.0, 1),
-    (7.3e-6, 137_000), (8.1e-6, 123_500), (1.7e-7, 5_882_000)])
-def test_a_spacing_on_no_grid_gives_its_rate_to_four_figures(monkeypatch, spacing, want):
-    monkeypatch.setattr(timebase, "_MAX_SAMPLES_PER_GAP", 1)
-    times = np.array([0.0, spacing, spacing + spacing * np.pi])
-    assert timebase.rate_from_times(times) == want
-
-
-def test_times_on_a_grid_give_that_grid_rate():
-    """A candidate whose timestamps sit up to 0.45 of a sample off its grid is not a fit:
-    these four times are on a 5728 Hz grid, and a 367 Hz candidate holds them to 0.4."""
-    assert timebase.rate_from_times(np.array([0, 218, 234, 421]) / 5728.0) == 5728
 
 
 @pytest.mark.parametrize("chunk", [1, 2, 3, 4, 1 << 20])
@@ -59,19 +41,6 @@ def test_the_rate_range_rule(rate, problem):
             timebase.check_rate(rate, "x.csv")
     else:
         timebase.check_rate(rate, "x.csv")
-
-
-def test_a_spacing_finer_than_float64_can_invert_gives_a_rate_every_reader_refuses():
-    rate = timebase.rate_from_times(np.array([0.0, 5e-324, 1e-323]))
-    assert rate > timebase.MAX_RATE_HZ
-    assert timebase.rate_problem(rate) == "is above 1e+15 Hz"
-
-
-def test_one_huge_time_neither_warns_nor_hides_the_grid_of_the_others(recwarn):
-    times = np.concatenate([np.arange(6) * 1e-6, [1e308], np.arange(6, 3000) * 1e-6])
-    with np.errstate(all="raise"):
-        assert timebase.rate_from_times(times) == 1_000_000
-    assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
 
 
 @pytest.mark.parametrize("t, want", [(0.0, 0), (0.4, 0), (0.5, 0), (0.6, 1), (2.5, 2),

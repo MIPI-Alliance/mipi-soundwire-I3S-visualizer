@@ -1,6 +1,7 @@
 """The demo generator's PCM samples, regenerated: native/swi3score/Demo.cpp's sineSample and
 sineAt, with their TPDF dither (mix64, ditherTpdf, ditheredSample). Each value is the
-unsigned (sample_size + 1)-bit field the wire carries; `signed` sign-extends it.
+unsigned (sample_size + 1)-bit field the wire carries; `signed` sign-extends it. A sample's
+amplitude is at least 3/4 LSB and its value is held to the field's two's-complement range.
 
 The arithmetic is the C++'s step for step: unsigned 64-bit wraparound for the hash, IEEE
 doubles for the sine and the dither, and rounding half away from zero (std::lround).
@@ -35,10 +36,11 @@ def _lround(x: float) -> int:
 
 
 def _dithered(amp: float, w: float, key: int, index: int, sample_size: int) -> int:
-    x = amp * math.sin(w)
+    x = max(amp, 0.75) * math.sin(w)
     if sample_size >= 1:
         x += dither_tpdf(key, index)
-    return _lround(x) & ((1 << (sample_size + 1)) - 1)
+    v = min(max(_lround(x), -(1 << sample_size)), (1 << sample_size) - 1)
+    return v & ((1 << (sample_size + 1)) - 1)
 
 
 def sine_sample(channel: int, index: int, sample_size: int) -> int:

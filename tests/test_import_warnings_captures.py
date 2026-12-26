@@ -12,10 +12,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import swi3score
+from conftest import without_divisor
 from test_ingest_damaged_files import _v0_sal
 
 from swi3s_studio import import_notes
-from swi3s_studio.analysis import dlv_detect
 from swi3s_studio.ingest import (
     analog,
     analog_csv,
@@ -32,6 +32,7 @@ pytestmark = pytest.mark.gui
 
 
 def _messages(notes, source):
+    notes = without_divisor(notes)
     assert all(n.source == source for n in notes), notes
     return [n.message for n in notes]
 
@@ -65,28 +66,34 @@ def test_a_well_formed_vcd_reports_nothing(tmp_path):
     assert notes == []
 
 
-def test_a_vcd_reports_rounding_xz_backwards_time_and_a_bare_hash(tmp_path):
-    p = _vcd(tmp_path, "#0\n0!\n0\"\n#10\n1!\n#20\n0!\nx\"\n#15\n1!\n1\"\n#\n", ts="3 ns")
+def test_a_vcd_reports_rounding_xz_and_a_bare_hash(tmp_path):
+    p = _vcd(tmp_path, "#0\n0!\n0\"\n#10\n1!\n#20\n0!\nx\"\n#25\n1!\n1\"\n#\n", ts="3 ns")
     with import_notes.collect() as notes:
         vcd.load_capture(p, "!", '"')
     assert _messages(notes, "cap.vcd") == [
         "the $timescale of 3 ns is not a whole number of hertz; the sample rate is "
         "rounded to 333,333,333 Hz",
         "1 x/z value on signal 'dat' (first at #20) was read as the level before it",
-        "time goes backwards at 1 place (first to #15); the edges are sorted into time "
-        "order",
         "1 \"#\" with no time was ignored (the dump may be truncated)",
     ]
 
 
-def test_a_vcd_whose_time_goes_backwards_onto_an_edge_reports_the_shared_sample(tmp_path):
-    p = _vcd(tmp_path, "#0\n0!\n0\"\n#5\n1!\n#7\n0!\n#5\n1!\n")
-    with import_notes.collect() as notes:
-        cap = vcd.load_capture(p, "!", '"')
-    assert list(cap.clock_edges) == [5, 5, 7]
-    assert _messages(notes, "cap.vcd")[-1] == (
-        "1 transition lands on the same sample as the one before at 1,000,000,000 Hz (the "
-        "rate is coarser than the transitions)")
+@pytest.mark.parametrize("body, line, before, to", [
+    ("#0\n0!\n0\"\n#5\n1!\n#7\n0!\n#5\n1!\n", 19, 7, 5),
+    ("#0\n0!\n0\"\n#100\n1!\n#50\n0!\n#200\n1!\n1\"\n#300\n0!\n", 17, 100, 50),
+    ("#0 0! 0\" #10 1!\n$comment #3 $end b1 #2\n#20 0! #15 1!\n", 14, 20, 15),
+])
+def test_a_vcd_whose_time_goes_back_is_refused_naming_the_line_and_the_two_times(
+        tmp_path, body, line, before, to):
+    """A dump whose time goes back is not read, whatever its signals do there: the error
+    names the file, the line of the first time stamp earlier than the one before it and
+    both times; a ``$comment`` block's tokens and the identifier after a vector value are
+    no time stamps."""
+    p = _vcd(tmp_path, body)
+    with pytest.raises(ValueError) as e:
+        vcd.load_capture(p, "!", '"')
+    assert str(e.value) == (f"{p}: line {line:,}: the time goes back from #{before} to "
+                            f"#{to}; a VCD whose time goes back is not read")
 
 
 def test_a_vcd_signal_with_no_value_is_reported_as_constant(tmp_path):
@@ -117,7 +124,7 @@ def test_a_well_formed_digital_csv_reports_nothing(tmp_path):
     p.write_text("\n".join(_digital_rows()) + "\n\n")      # a blank line at the end too
     with import_notes.collect() as notes:
         digital_csv.load_capture(str(p), 1, 2)
-    assert notes == []
+    assert without_divisor(notes) == []
 
 
 def test_a_digital_csv_reports_short_rows_bad_times_and_bad_levels(tmp_path):
@@ -169,14 +176,16 @@ def test_a_digital_csv_out_of_time_order_is_reported_sorted(tmp_path):
     assert np.all(np.diff(cap.clock_edges.astype(np.int64)) > 0)
 
 
-def test_a_digital_csv_with_no_rate_in_its_timestamps_reports_the_default(tmp_path):
+def test_a_digital_csv_with_no_rate_in_its_timestamps_is_refused_naming_open_capture(
+        tmp_path):
+    """Timestamps that give no rate (fewer than two distinct times) are refused, naming the
+    file and the Open Capture dialog where the rate is typed; typed, the file reads."""
     p = tmp_path / "d.csv"
     p.write_text("Time,a,b\n0,0,0\n0,1,1\n")
-    with import_notes.collect() as notes:
-        cap = digital_csv.load_capture(str(p), 1, 2)
-    assert cap.sample_rate_hz == 1_000_000
-    assert _messages(notes, "d.csv") == [
-        "the timestamps do not give a sample rate; 1 MHz is assumed"]
+    with pytest.raises(ValueError, match=r"d\.csv: too few distinct times to give a sample "
+                                         r"rate; set the sample rate in the Open Capture"):
+        digital_csv.load_capture(str(p), 1, 2)
+    assert digital_csv.load_capture(str(p), 1, 2, sample_rate_hz=1_000).sample_rate_hz == 1_000
 
 
 def test_a_digital_csv_rate_coarser_than_its_transitions_reports_the_merged_edges(tmp_path):
@@ -184,7 +193,7 @@ def test_a_digital_csv_rate_coarser_than_its_transitions_reports_the_merged_edge
     p.write_text("\n".join(_digital_rows()) + "\n")
     with import_notes.collect() as notes:
         digital_csv.load_capture(str(p), 1, 2, sample_rate_hz=100_000)
-    got = [m for m in _messages(notes, "d.csv") if "sample grid" not in m]
+    got = [m for m in _messages(notes, "d.csv") if "grid" not in m]
     assert got == [
         "42 transitions land on the same sample as the one before at 100,000 Hz (the rate "
         "is coarser than the transitions)"]
@@ -196,29 +205,6 @@ def test_a_digital_csv_rate_below_1_hz_is_refused_by_file(tmp_path, rate):
     p.write_text("\n".join(_digital_rows()) + "\n")
     with pytest.raises(ValueError, match=r"d\.csv: the sample rate must be at least 1 Hz"):
         digital_csv.load_capture(str(p), 1, 2, sample_rate_hz=rate)
-
-
-def test_a_complementary_csv_whose_rate_is_snapped_reports_it(tmp_path):
-    # Edges on a 1.01 µs grid: 990,099 Hz from the spacing, snapped to 1 MHz.
-    rows = ["Time [s],Channel 0,Channel 1"] + [
-        f"{i * 1.01e-6:.9f},{i % 2},{1 - i % 2}" for i in range(20)]
-    p = tmp_path / "dlv.csv"
-    p.write_text("\n".join(rows) + "\n")
-    with import_notes.collect() as notes:
-        assert dlv_detect.true_sample_rate_csv(str(p)) == 1_000_000
-    assert _messages(notes, "dlv.csv") == [
-        "the timestamps' spacing gives a sample rate of 990,099 Hz; it is snapped to the "
-        "standard rate of 1,000,000 Hz"]
-
-
-def test_a_complementary_csv_on_a_standard_rate_reports_nothing(tmp_path):
-    rows = ["Time [s],Channel 0,Channel 1"] + [
-        f"{i * 1e-6:.9f},{i % 2},{1 - i % 2}" for i in range(20)]
-    p = tmp_path / "dlv.csv"
-    p.write_text("\n".join(rows) + "\n")
-    with import_notes.collect() as notes:
-        dlv_detect.true_sample_rate_csv(str(p))
-    assert notes == []
 
 
 # --------------------------------------------------------- analog CSV, front end
@@ -360,7 +346,7 @@ def test_a_wfm_pair_with_a_flat_channel_reports_the_default_thresholds(tmp_path)
     with import_notes.collect() as notes:
         Session.from_wfm(c, d, auto_clock=False)
     assert [str(n) for n in notes] == [
-        "clk.wfm + dat.wfm: the data channel's thresholds could not be detected (it is "
+        "clk.wfm & dat.wfm: the data channel's thresholds could not be detected (it is "
         "flat or holds non-numbers); 0.6 V / 0.4 V are used"]
 
 
@@ -408,8 +394,9 @@ def test_a_bin_pair_reports_extra_bytes_unsorted_and_off_grid_times_and_its_star
         "clk.bin: 3 bytes past the 199 transitions the header counts are ignored",
         "clk.bin: the transition times step back at 1 place; they are sorted into time "
         "order",
-        "clk.bin: the transition times do not sit on the 1,000,000 Hz sample grid (up to "
-        "0.40 of a sample off in the first 199); each is rounded to the nearest sample",
+        "clk.bin + dat.bin: 1 of the 199 times is off the 1,000,000 Hz grid of the rate "
+        "given (the first at 5.14e-05 s, the farthest 0.400 of a sample from it); it is read "
+        "at its nearest sample",
         "clk.bin + dat.bin: the two files start at different times (-1e-06 s and -5e-06 "
         "s); both are read on one timeline from the earlier start",
     ]
@@ -422,10 +409,10 @@ def test_a_bin_pair_read_at_too_coarse_a_rate_reports_merged_transitions(tmp_pat
     with import_notes.collect() as notes:
         saleae_binary.load_capture(c, d, _RATE // 4)
     msgs = [str(n) for n in notes]
-    assert "clk.bin: 148 transitions land on the same sample as the one before at " \
+    assert "clk.bin: 149 transitions land on the same sample as the one before at " \
            "250,000 Hz (the rate is coarser than the transitions)" in msgs
-    assert any(m.startswith("clk.bin: the transition times do not sit on the 250,000 Hz")
-               for m in msgs)
+    assert any(m.startswith("clk.bin + dat.bin: 149 of the 199 times are off the 250,000 Hz "
+                            "grid of the rate given") for m in msgs)
 
 
 # -------------------------------------------------------------------- .sal archive
@@ -506,7 +493,7 @@ def test_opening_a_malformed_capture_shows_the_import_warnings_window(tmp_path):
     dlgs = win.import_warning_dialogs()
     assert len(dlgs) == 1
     assert dlgs[0].windowTitle() == "Import warnings — broken.csv"
-    assert dlgs[0].lines() == [
+    assert without_divisor(dlgs[0].lines()) == [
         "broken.csv: 1 row with a time that is not a finite number was skipped (first at line "
         "101: 'not-a-time')"]
 
@@ -569,7 +556,7 @@ def test_a_bin_pair_skips_and_reports_transition_times_that_are_not_finite(tmp_p
 
 def test_a_sal_v0_channel_reports_what_the_bin_loader_reports_for_the_same_times(tmp_path):
     """A v0 channel inside a .sal gets the order, grid, same-sample and begin-time checks
-    of a .bin pair, and the same edges."""
+    of a .bin pair read at the same typed rate, and the same edges."""
     t = np.arange(1, 200) / _RATE
     bad = t.copy()
     bad[5], bad[6] = bad[6], bad[5]
@@ -581,7 +568,7 @@ def test_a_sal_v0_channel_reports_what_the_bin_loader_reports_for_the_same_times
         want = saleae_binary.load_capture(c, d, _RATE)
     p = _v0_sal(tmp_path, bad, data, data_begin=-5e-6)
     with import_notes.collect() as notes:
-        cap = saleae_sal.load_capture(p, 0, 1, max_bytes=0)
+        cap = saleae_sal.load_capture(p, 0, 1, sample_rate_hz=_RATE, max_bytes=0)
     # The same messages, each naming its channel in the .sal as the .bin names its file.
     prefixes = (("clk.bin + dat.bin: ", "v0.sal: digital ch0 + digital ch1: "),
                 ("clk.bin: ", "v0.sal: digital ch0: "), ("dat.bin: ", "v0.sal: digital ch1: "))
@@ -597,9 +584,9 @@ def test_a_sal_v0_channel_reports_what_the_bin_loader_reports_for_the_same_times
     assert [str(n) for n in notes] == [
         "v0.sal: digital ch0: the transition times step back at 1 place; they are sorted "
         "into time order",
-        "v0.sal: digital ch0: the transition times do not sit on the 1,000,000 Hz sample "
-        "grid (up to 0.40 of a sample off in the first 199); each is rounded to the "
-        "nearest sample",
+        "v0.sal: digital ch0 + digital ch1: 2 of the 200 times are off the 1,000,000 Hz grid "
+        "of the rate given (the first at 1.51e-05 s, the farthest 0.400 of a sample from it); "
+        "each is read at its nearest sample",
         "v0.sal: digital ch0 + digital ch1: the two files start at different times "
         "(-1e-06 s and -5e-06 s); both are read on one timeline from the earlier start",
         "v0.sal: digital ch1: 1 transition lands on the same sample as the one before at "
@@ -632,7 +619,7 @@ def test_a_sal_v0_reports_transitions_on_one_sample(tmp_path):
     with import_notes.collect() as notes:
         saleae_sal.load_capture(p, 0, 1, sample_rate_hz=_RATE // 4, max_bytes=0)
     msgs = [str(n) for n in notes]
-    assert ("v0.sal: digital ch0: 148 transitions land on the same sample as the one "
+    assert ("v0.sal: digital ch0: 149 transitions land on the same sample as the one "
             "before at 250,000 Hz (the rate is coarser than the transitions)") in msgs
 
 

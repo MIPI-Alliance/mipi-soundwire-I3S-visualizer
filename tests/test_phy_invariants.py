@@ -49,10 +49,10 @@ def _row_samples(s: Session) -> float:
 
 
 def test_ui_and_row_mapping_monotonic(sess):
-    """`_ui_for_sample` and `bus_row_for_sample` are monotonic non-decreasing in the
+    """`ui_index` and `bus_row_for_sample` are monotonic non-decreasing in the
     sample number (an under-counted UI index maps a later sample to an earlier row)."""
     pts = _audio_points(sess)
-    uis = np.array([sess._ui_for_sample(int(x)) for x in pts])
+    uis = np.array([sess.ui_index(int(x)) for x in pts])
     rows = np.array([sess.bus_row_for_sample(int(x)) for x in pts])
     assert np.all(np.diff(uis) >= 0), "UI index not monotonic in sample"
     assert np.all(np.diff(rows) >= 0), "bus row not monotonic in sample"
@@ -75,14 +75,14 @@ def test_row_sample_round_trip_stays_in_row(sess):
     clicked command/commit anchors on its own row's Row Sync Point."""
     for x in _audio_points(sess):
         row = sess.bus_row_for_sample(int(x))
-        back = sess._sample_at_bus_row(row)
+        back = sess.sample_at_bus_row(row)
         assert back <= int(x), (back, int(x))              # RSP anchor is at/ before the sample
         assert sess.bus_row_for_sample(back) == row        # and maps back to the same row
 
 
 def test_cursor_geometry_consistent_across_views(sess):
     """The column count a cursor sees must agree across the three ways the UI derives it:
-    the Bus Grid's sample-based `column_count_at`, the segment `_segment_for_sample` falls
+    the Bus Grid's sample-based `column_count_at`, the segment `row_clock.segment_of` falls
     in, AND the segment its BUS ROW falls in (row_base ranges — the Timeline/commands
     path). A wrong bus row would put the cursor in the 4-col segment by row while the grid
     reads 16-col by sample."""
@@ -99,7 +99,7 @@ def test_cursor_geometry_consistent_across_views(sess):
 
     for x in _audio_points(sess):
         by_sample = sess.column_count_at(int(x))
-        by_segment = int(sess._segment_for_sample(int(x))["column_count"])
+        by_segment = sess.row_clock.segment_of(int(x)).columns
         by_row = cols_for_row(sess.bus_row_for_sample(int(x)))
         assert by_sample == by_segment == by_row, (int(x), by_sample, by_segment, by_row)
 
@@ -135,10 +135,8 @@ def test_windowed_bit_samples_resolve_and_are_consistent(sess):
     assert sub.size > 0, "no bit samples resolved in the audio region"
     # Every bit a sub-window query returns must appear at the SAME position in a wider
     # window's decode — proves the seek/position is exact and stable across windows.
-    # (Subset, not equality: the windowed decode yields whole UIs, so a query's last UI
-    # can carry a mid-UI sample just past the exact hi bound — a boundary bit, not drift.)
-    wu = sess._port_bit_window_uis(lo, hi)
-    allb = sess.decoder.bit_samples_window(wu[0], wu[1])
+    u0, u1 = sess.row_clock.uis_covering(lo, hi)
+    allb = sess.decoder.bit_samples_window(u0, u1 - 1)
     allsamp = set(np.asarray(allb["sample"], dtype=np.int64).tolist())
     assert set(sub.tolist()) <= allsamp, "sub-window bit samples not a subset of the wider window"
     # A window far into the capture also resolves (seek reaches deep regions).
@@ -161,7 +159,7 @@ def test_row_math_matches_rsp_ground_truth(sess):
     assert marks.size >= 8, marks.size
     for m in marks:
         r = sess.bus_row_for_sample(int(m))
-        assert sess._sample_at_bus_row(r) == int(m)              # round-trips to the SAME RSP
+        assert sess.sample_at_bus_row(r) == int(m)              # round-trips to the SAME RSP
         assert sess.bus_row_for_sample(int(m) + 2) == r          # RSP opens its row (side='right')
     assert np.all(np.diff([sess.bus_row_for_sample(int(m)) for m in marks]) == 1)  # one row per RSP
 

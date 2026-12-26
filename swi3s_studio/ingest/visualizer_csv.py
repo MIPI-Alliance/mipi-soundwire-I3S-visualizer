@@ -9,8 +9,8 @@ several formats over time:
   ``Data Port Interval Integer`` + ``Data Port Interval Numerator`` and renamed
   the denominator; v1.73 used a single ``Data Port Interval``.
 * **v2.0** — register-style field names (``NumColumns_REG``,
-  ``EnableCh_REG`` …). This is what the C++ ``SwI3sConfig::LoadCsv`` /
-  ``swi3score.grid_from_csv`` parser reads.
+  ``EnableCh_REG`` …). This is what the C++ ``SwI3sConfig::LoadCsvText`` /
+  ``swi3score.read_config`` parser reads.
 * **v3.0.0 (current)** — v2.0 plus a per-DP ``DataPortNumber`` row (logical DP
   number, distinct from the column index).
 
@@ -34,13 +34,12 @@ import csv
 import io
 import logging
 import math
-import os
 import re
-import tempfile
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .. import import_notes
-from .timebase import clipped, quoted
+from ..model import config_csv
+from ..untrusted import clipped, quoted, read_text_head
 
 logger = logging.getLogger(__name__)
 
@@ -114,24 +113,14 @@ def legacy_dict_from_text(text: str) -> Dict[str, List[str]]:
     return {f: v for f, v in _rows(text)}
 
 
-# The largest config CSV read, in characters: a register file is a few KB, so a file over
-# this is not one.
-MAX_CONFIG_CHARS = 8 << 20
-
-
-def read_config_text(path) -> str:
-    """The text of the config CSV at `path` (a spreadsheet's BOM is not a field). ValueError
-    naming the file when it is over `MAX_CONFIG_CHARS` characters or is not UTF-8 text; a
-    device or pipe is read no further than the limit."""
-    name = import_notes.source_name(str(path))
-    try:
-        with open(path, 'r', encoding='utf-8-sig') as f:
-            text = f.read(MAX_CONFIG_CHARS + 1)
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"{name}: not a text config CSV ({exc})") from None
-    if len(text) > MAX_CONFIG_CHARS:
-        raise ValueError(f"{name}: too large for a config CSV (over {MAX_CONFIG_CHARS:,} "
-                         f"characters); is it a capture?")
+def read_config_text(path, source: str = "") -> str:
+    """The text of the config CSV at `path` (`config_csv.read_config_file`); what reading its
+    bytes noted is reported through import_notes under `source` (default the file's name).
+    ValueError naming the file when it is over `config_csv.MAX_CONFIG_BYTES`."""
+    name = import_notes.source_name(str(source or path))
+    text, notes = config_csv.read_config_file(path, source=name)
+    for note in notes:
+        import_notes.warn(name, note)
     return text
 
 
@@ -193,14 +182,14 @@ def convert(old: Dict[str, List[str]], warn: Callable[[str], None],
     Shared by the app's silent open path and the convert_174 CLI. Unrecognised
     fields are reported via ``warn``. A value the converter changes to fit (a count below
     1, more channels than a port has, Row Rate or Rows to Draw outside its range, a flag that is not
-    true/false/1/0/yes/no, which reads as false, a CDS/S0 Handover Width outside 0..3) is
-    reported via ``clamped`` as text
+    true/false/1/0/yes/no, which reads as false, a CDS/S0 Handover Width outside 0..3, a
+    Device Number naming no device, whose port is disabled) is reported via ``clamped`` as text
     naming the field, the port and the value used. The CDS guard, polarity and tail width
     are written to every CDS source. A cell that is not a whole number, a Row Rate that is
     not a finite number, and an interface value the model refuses (Columns per Row, S0 Width,
     CDS Tail Width, Skipping Denominator) raise ValueError naming the field and the cell.
     Per-port numbers are written as given; the native loader range-checks them."""
-    from ..swviz.config.constants import InterfaceRanges, SpecialDevices
+    from ..swviz.config.constants import DataPortRanges, InterfaceRanges, SpecialDevices
     from ..swviz.models import Interface
     from ..swviz.models.enums import DisplayField
     from ..swviz.version import app_version
@@ -359,10 +348,19 @@ def convert(old: Dict[str, List[str]], warn: Callable[[str], None],
         viz_dp.enable_handover = _get_bool(old, 'Draw Data Port Handover', i, True, clamped)
         viz_dp.display_fields = DisplayField.SAMPLE | DisplayField.CHANNEL
 
+        # Only In Manager makes the Manager's port. A device number naming no device is not
+        # assigned (the model holds the Manager and the CDS on negative numbers): the port
+        # is disabled, as the config CSV reader disables it.
+        number = _get_int(old, 'Data Port Device Number', i, 0)
         if _get_bool(old, 'Data Port In Manager', i, False, clamped):
             iface.set_dp_device(i, SpecialDevices.MANAGER)
+        elif 0 <= number <= DataPortRanges.MAX_DEVICE_NUMBER:
+            iface.set_dp_device(i, number)
         else:
-            iface.set_dp_device(i, _get_int(old, 'Data Port Device Number', i, 0))
+            viz_dp.enabled = False
+            if clamped:
+                clamped(f"Data Port Device Number {number} for data port {i} names no device "
+                        f"(0 to {DataPortRanges.MAX_DEVICE_NUMBER}); the port is disabled")
 
     for name in old:
         if name not in _KNOWN:
@@ -386,6 +384,21 @@ def looks_like_config(lines) -> bool:
     return False
 
 
+SNIFF_BYTES = 1 << 16          # the start of a file `is_config_file` reads
+SNIFF_LINES = 40
+
+
+def is_config_file(path) -> bool:
+    """Whether the file at `path` is a Visualizer config: `looks_like_config` of the first
+    SNIFF_LINES whole lines of its first SNIFF_BYTES, read as text as every reader of a config
+    CSV reads it (`untrusted.read_text_head`). ValueError for a path that is not a regular
+    file; OSError when the file cannot be read."""
+    text, cut = read_text_head(path, SNIFF_BYTES, source=import_notes.source_name(str(path)))
+    lines = re.split(r"\r\n|\r|\n", text)
+    whole = lines[:-1] if cut else lines          # a line the cut divides is not read
+    return looks_like_config(whole[:SNIFF_LINES])
+
+
 def detect_version(text: str) -> str:
     """Classify config-CSV `text` as 'legacy', 'register_old' (v2.0, no
     DataPortNumber), 'current' (v3.0), or 'unknown'."""
@@ -397,76 +410,35 @@ def detect_version(text: str) -> str:
     return "unknown"
 
 
-def _fcp_cleared_note(iface) -> str:
-    """The import note for the FCP registers the current-format text writes as 0, or ''."""
-    from ..swviz.io.csv_handler import CSVHandler
-    cleared = CSVHandler.fcp_cleared_on_save(iface)
-    if not cleared:
-        return ""
-    return ("a flow control port is not in use in FlowMode 0 or 1, so its non-zero FCP "
-            f"registers are written as 0: {'; '.join(cleared)}.")
-
-
 def _model_to_text(iface, viz) -> str:
     """Serialise an (Interface, VizConfig) to CURRENT-format CSV text."""
     from ..swviz.io.csv_handler import CSVHandler
-    fd, tmp = tempfile.mkstemp(suffix=".csv", prefix="swi3s_cfg_")
-    os.close(fd)
-    try:
-        CSVHandler.save_csv(tmp, iface, viz)
-        with open(tmp, encoding="utf-8") as f:
-            return f.read()
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    return CSVHandler.save_csv_text(iface, viz)
 
 
 def _upgrade_register_text(text: str, source: str = "") -> str:
-    """Upgrade a v2.0 register-style CSV to current by round-tripping through the
-    swviz model (which fills in the fields v2.0 predates, e.g. DataPortNumber).
-    Falls back to the original text if the model can't load it (the C++/BusConfig
-    parsers already tolerate a v2.0 file, so opening still works). Fields the model
-    does not recognise, which the upgraded text leaves out, the non-zero FCP registers of
-    a port in FlowMode 0 or 1, which it writes as 0, and the fallback are import warnings
-    for `source`."""
-    from ..swviz.io.csv_handler import CSVHandler
-    from ..swviz.models import Interface
-    from ..swviz.viz import VizConfig
-    fd, tmp = tempfile.mkstemp(suffix=".csv", prefix="swi3s_v2_")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
-    try:
-        iface, viz = Interface(), VizConfig()
-        res = CSVHandler.load_csv(tmp, iface, viz)
-        if not getattr(res, "success", True):
-            logger.warning("config CSV: v2.0 upgrade load reported failure; "
-                           "using the file as-is")
-            import_notes.warn(source, "this v2.0 config could not be upgraded to the "
-                              f"current format ({res.error_message or 'the load failed'}); "
-                              "it is read as written, and fields v2.0 does not have take "
-                              "their defaults.")
-            return text
-        notes = res.notes(missing=False)
-        cleared = _fcp_cleared_note(iface)
-        if cleared:
-            notes.append(cleared)
-        for note in notes:
-            import_notes.warn(source, f"upgrading this v2.0 config: {note}")
-        return _model_to_text(iface, viz)
-    except Exception as exc:  # noqa: BLE001 — never block opening a readable v2.0 file
-        logger.warning("config CSV: could not upgrade v2.0 file to current; "
-                       "using it as-is", exc_info=True)
-        import_notes.warn(source, f"this v2.0 config could not be upgraded to the current "
-                          f"format ({exc}); it is read as written, and fields v2.0 does not "
-                          "have take their defaults.")
-        return text
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    """Upgrade a v2.0 register-style CSV to current: it is read by the config reader into a
+    BusConfig, with each data port's number its column's (a v2.0 file has no DataPortNumber
+    row), and written as Save Settings writes it. The flow control port registers of a port
+    in FlowMode 0 or 1 are written as 0, as the Visualizer saves them. Each note reading the
+    file gave that reading the upgraded text does not give again, and each non-zero register
+    cleared, is an import warning for `source`; what the upgraded text's reader notes is
+    that reader's to report."""
+    from ..model.bus_config import NUM_DATA_PORTS, BusConfig
+    numbers = "DataPortNumber," + ",".join(str(i) for i in range(NUM_DATA_PORTS))
+    with import_notes.collect() as read:
+        cfg = BusConfig.from_csv_text(text.rstrip("\r\n") + "\n" + numbers + "\n", source)
+    cleared = cfg.clear_unused_fcp()
+    with import_notes.collect() as again:
+        BusConfig.from_csv_text(cfg.to_csv(), source)
+    repeated = {n.message for n in again}
+    notes = [n.message for n in read if n.message not in repeated]
+    if cleared:
+        notes.append("a flow control port is not in use in FlowMode 0 or 1, so its non-zero "
+                     f"FCP registers are written as 0: {'; '.join(cleared)}.")
+    for note in notes:
+        import_notes.warn(source, f"upgrading this v2.0 config: {note}")
+    return cfg.to_csv()
 
 
 def _legacy_short_rows(old: Dict[str, List[str]]) -> List[str]:
@@ -549,43 +521,44 @@ def to_current_text(text: str, source: str = "") -> str:
     return _upgrade_register_text(text, source)       # register_old (v2.0)
 
 
-def normalized_path(path: str) -> str:
-    """Return a filesystem path to a CURRENT-format version of the CSV at `path`.
-
-    If `path` is already current it is returned unchanged (the native parser and the
-    Visualizer engine both skip a leading byte-order mark); otherwise it is upgraded
-    (legacy or v2.0 -> current) and written to a temp file whose path is returned
-    (the C++ parser reads files, not text). The temp file is left for the OS temp
-    dir to reclaim; callers that want eager cleanup can remove it after use."""
-    text = read_config_text(path)
-    name = import_notes.source_name(path)
+def current_text(path, source: str = "") -> str:
+    """The current-format text of the config CSV at `path`, which every reader of a config
+    CSV the user names reads: the decode (`DecoderSettings.config_text`), the expected
+    registers, the column count and Bus Config. Its bytes become text once
+    (`read_config_text`) and a legacy or v2.0 file is upgraded (`to_current_text`); what each
+    step notes is reported under `source` (default the file's name). What the core's reader
+    notes of the text is reported by its reader (`report_csv_warnings`, Bus Config's read).
+    ValueError naming the file when it is too large or does not upgrade; OSError when it
+    cannot be read."""
+    name = import_notes.source_name(str(source or path))
+    text = read_config_text(path, name)
     try:
-        upgraded = to_current_text(text, name)
+        return to_current_text(text, name)
     except ValueError as exc:
         raise ValueError(f"{name}: {exc}") from None
-    if upgraded == text:
-        return path
-    fd, tmp = tempfile.mkstemp(suffix=".cur.csv", prefix="swi3s_cfg_")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-        f.write(upgraded)
-    return tmp
 
 
-def report_csv_warnings(cfg_path: str, source_path: str = "") -> List[str]:
-    """Report, as import warnings for `source_path` (default `cfg_path`), what the native
-    loader does not read as written in the current-format CSV at `cfg_path`
-    (`swi3score.csv_warnings`): a port disabled for its DeviceNumber_REG, a value masked
-    or clamped to its register field, a Reserved value (CDS_TailWidth 3 and the per-port
-    `bus_config.DP_RESERVED` fields, worded as BusConfig words them, so one file read by both
-    reports each once), an unreadable cell. Returns the messages; empty
-    when the loaded core does not provide `csv_warnings`."""
-    import swi3score
-    fn = getattr(swi3score, "csv_warnings", None)
-    if fn is None or not cfg_path:
-        return []
-    msgs = [str(m) for m in fn(str(cfg_path))]
-    src = import_notes.source_name(source_path or cfg_path)
+def report_csv_warnings(text: str, source: str) -> List[str]:
+    """Report, as import warnings for `source`, what the core's config reader does not read
+    as written in current-format config-CSV `text` (`ConfigRead.warnings`): a port disabled
+    for its DeviceNumber_REG, a value masked or clamped to its register field, a Reserved
+    value, an unreadable cell, and DisplayFields letters it does not read
+    (`bus_config.display_fields_note`). Returns the messages."""
+    from ..model.bus_config import display_fields_note
+    name = import_notes.source_name(str(source))
+    read = config_csv.read_config(text, source=name)
+    display = display_fields_note(read.cells)
+    msgs = [str(m) for m in read.warnings] + ([display] if display else [])
     for m in msgs:
-        import_notes.warn(src, m)
+        import_notes.warn(name, m)
     return msgs
+
+
+def config_csv_text(path, source: str = "") -> str:
+    """`current_text` of the config CSV at `path`, with what the core's reader notes of it
+    reported too: the text a decode reads, every note on it reported once under `source`
+    (default the file's name)."""
+    text = current_text(path, source)
+    report_csv_warnings(text, source or path)
+    return text
 

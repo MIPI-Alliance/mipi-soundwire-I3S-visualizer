@@ -45,7 +45,7 @@ suite (`test_visualizer_engine`, `test_visualizer_placement`) holds them togethe
 | Live capture | **Offline first**, architected live-ready (streaming decode, bounded buffers, partial results) |
 | Platforms | **macOS-first, fully cross-platform** (Qt + portable pybind11 build); packaged with PyInstaller |
 | Register map | **Extracted from the SWI3S spec** → structured JSON; single source of truth for the register view *and* address→field-name resolution |
-| Results store | In-memory results; above `Session.LARGE_CAPTURE_AUDIO_BYTES` of audio, a per-Session temp directory (`store/results_store.py`) holds each audio store's **`np.memmap`** files and the **Apache Arrow/Parquet** command table (a persisted cache nothing reads back), removed with the Session; audio with **min/max pyramids**. Register state at the cursor continues from a **register checkpoint** of the in-memory command list |
+| Results store | In-memory results; above `Session.LARGE_CAPTURE_AUDIO_BYTES` of audio, the audio store keeps every per-sample array (samples, positions, gaps, render pyramid, Filter & Gain results) in files of its own scratch folder, mapped read-only (`store/arrays.py`); the Session's decoded columns and command list stay in RAM; audio with **min/max pyramids**. Register state at the cursor continues from a **register checkpoint** of the in-memory command list |
 | Analyzer plugin | Not part of this repository: it builds only the `swi3score` module |
 
 ---
@@ -56,7 +56,7 @@ suite (`test_visualizer_engine`, `test_visualizer_placement`) holds them togethe
 ┌────────────┐   ┌─────────────────────────┐   ┌──────────────────┐   ┌────────────────┐
 │  ingest    │──►│  swi3score (C++/pybind11)│──►│  results store   │──►│  UI (PySide6)  │
 │  (python)  │   │  decode loop, one pass   │   │  (python)        │   │  dockable      │
-│  .sal      │   │   no SDK dependency      │   │  Arrow cache     │   │  panels +      │
+│  .sal      │   │   no SDK dependency      │   │  in memory       │   │  panels +      │
 │  CSV       │   │  register model, SSP,    │   │  audio min/max   │   │  one shared    │
 │  config    │   │  descramble, audio       │   │  pyramids        │   │  time cursor   │
 │            │   │  via ISampleSource       │   │                  │   │                │
@@ -70,24 +70,32 @@ swi3s_studio/
   session.py       # Session: one Link's decode (source, config CSV, what-if overlay, results)
   dlv_clock.py     # DlvClockAnalysis: one decode's PHY3 recovered clock (Row Sync Points,
                    #   missing edges, PLL lock); the DLV sample source and partial-DLV detection
+  row_clock.py     # RowClock: one decode's sample ↔ UI ↔ row ↔ segment conversions, over the
+                   #   clock edges (FBCSE) or the DLV source's row log; windows are [lo, hi)
   config_csv_import.py  # ConfigCsvImporter: imposing a global config CSV on a Session and the
                    #   grid / register baseline it encodes
   api.py           # decode() / decode_capture(): headless decode through swi3score
   links.py         # LinkSet: the open Links, the active one, offsets and the time mapping
   workspace.py     # the .swi3s workspace: read, write, migrate; capture paths kept relative
   cli.py, app.py   # command line (headless -o model dump) and the GUI entry point
-  fsutil.py        # write_whole: the atomic file writer the exporters share (a new file beside the target, moved into place once complete)
-  ingest/          # capture files -> Capture (clock/data edge arrays) -> TransitionSampleSource:
+  paths.py         # path_class/writer_flavour/resolve_saved/relocate/display_name: a saved name read by the rules of the system that wrote it; data_file: the app's data files from the layout the running package came from
+  untrusted.py     # loads/whole/row/shown: the one reading rule for values from saved files (every integer outside float range reads as ±inf; one nesting limit; one clip rule for notes)
+  fsutil.py        # write_whole: the one file writer (a locked temporary file beside the target, moved into place once complete; in place with a restore where the folder refuses one)
+  ingest/          # capture files -> Capture (clock/data edge arrays) -> TransitionSampleSource;
+                   #   a Capture's edges are checked when it is built: non-decreasing uint64
+                   #   below 2**63, read-only, with an owner no caller can make writeable:
                    #   saleae_sal (.sal), saleae_binary (.bin pair), digital_csv, vcd,
                    #   wfm / analog_csv / analog (scope exports, thresholded to logic),
-                   #   timebase (the rate of a capture that stores times), transitions
+                   #   timebase (the rate of a capture that stores times: infer_rate is
+                   #   the one rate engine, a function of the set of times at their
+                   #   precision; the digital CSV, .bin, v0 .sal and VCD readers read
+                   #   through it, the VCD at its $timescale as declared), transitions
                    #   (the synthetic demos); sal_export / raw_export write captures out;
                    #   visualizer_csv upgrades older config CSVs; probe says what a file is
                    #   before decoding (the Open Capture dialog's Source)
-  store/           # audio_store (AudioStore: per-stream samples, memmap backend, render
-                   #   pyramid, WAV export); command_store (functions: commands to an Arrow
-                   #   table, save/load Parquet, register writes); results_store
-                   #   (ResultsStore: a large capture's temp directory for both)
+  store/           # audio_store (AudioStore: per-stream samples, render pyramid, Filter &
+                   #   Gain, WAV export); transport (the gap and rate rule); arrays (RAM or
+                   #   read-only scratch files for every per-sample array)
   model/           # registers (RegisterMap from data/registers.json, DeviceRegisterFile,
                    #   provenance), regmap_import (peripheral register maps), bus_config
                    #   (the authored BusConfig and its v2.0 CSV), viz_engine (the BusModel
@@ -205,7 +213,10 @@ on a rising edge, so it falls on an even window index; the offset disambiguates
 == 0`, **NRZS-decodes** it against the preceding UI (same level → 1, toggle → 0),
 and feeds the reconstructed CDS bit stream to `CCommandTransportParser`; the score
 is the number of **CRC-16-valid** command phases. Highest score wins (a wrong
-count/phase almost never validates a CRC); below ~2 valid phases it returns nothing
+count/phase almost never validates a CRC), except that the window frames at its start:
+a candidate with at least 2 valid phases completed before the winner's first one wins
+over it, since the window then spans a column-count commit (a short Safe-Lock setup
+followed by a long operational stretch); below ~2 valid phases it returns nothing
 and the decoder falls back to the cold-start column count (so a *truly silent* CDS
 also falls back). Column 0 then recurs every `column_count` UIs from that anchor;
 the Raw-Capture view marks each Row-Sync-Point rising edge from the same segment
@@ -213,7 +224,7 @@ geometry (`session.cds_column_samples`). After 8192 rows with no CRC-valid comma
 resync watchdog re-hunts the comma at the current column count; only when a second such
 window follows with no CRC-valid command in between does it re-run the detection, and a
 different count it adopts opens a segment and is reported as a guessed framing
-(`guessed_width_changes`). A commit-driven width change opens a segment too, as does a later
+(a `resync` entry in `Decoder.guesses()`). A commit-driven width change opens a segment too, as does a later
 link bring-up (§6), so there is one segment per column count or link restart.
 
 ### pybind11 surface
@@ -238,14 +249,26 @@ recovered-clock PHY3 source), `cds_horizontal_start`. Some are scoped to one con
 into `segments()`): what-if register overrides, a forced column count, and
 `imported_config_sections`, whose port config is built from that section's overrides
 alone rather than over the snoop. A config CSV imported into one region of a multi-region
-capture is those three together (`Session.apply_config_csv_at`); the global config CSV
-would frame every region at its width.
+capture is those three together (`Session.apply_config_csv_at`). Each section has one
+configuration source, which `segments()` reports as `config_source`: the wire, the global
+config CSV (in a section framed at its NumColumns) or a region CSV, which outranks the global
+one (`ConfigSource` in `Decoder.h`). It alone decides whether a section's ports are a CSV's,
+in the decode and in the Session's grid, exported config, Register Map and manual SSP. A
+global CSV is the register state the capture starts from, and the capture's writes and commits
+apply on top of it, in the decode and in the Session alike. The
+frame geometry is the capture's under every source: a bring-up's Safe-Lock count, a committed
+NumColumns and a committed CDS_HorizontalStart frame the rows after them, and the column
+detector frames a capture with no bring-up; the CSV's NumColumns frames only a leading window
+that holds no CRC-valid command at any count, and a leading window the detector frames at
+another count is recorded as a `csv-geometry` guess (`test_config_source.py`).
 
 The native config-CSV loader reads cells as Python's csv reader with newline='' does: a line
 ends at LF, CR LF or a lone CR outside a quoted cell, a quoted cell is
 unquoted, a doubled quote reads as one, and a ',' or line break inside it is part of the cell.
-RowRate is decimal only, with a '.' decimal point whatever the process locale. A path that is
-a directory, or a read that fails, reports 'Cannot open config CSV' and loads nothing. A row the
+RowRate is decimal only, with a '.' decimal point whatever the process locale. The core reads no file:
+every binding takes a config CSV's text, which Studio reads from the file once
+(`model.config_csv.read_config_file`), and loads it (`SwI3sConfig::LoadCsvText`)
+(`test_native_config_text.py`). A row the
 decode reads that the file does not carry takes its default and is reported by name (one
 warning). A CDS per-source row given by its legacy scalar spelling counts as present. A
 per-source CDS row under its older spelling (without `_REG_`) is read as the row of its current
@@ -293,25 +316,28 @@ The design principle: **no view cost scales with capture size.**
    > windowed re-decode (items 6–7 below, fully realized); audio min/max pyramids for
    > the timeline; and, for a decode whose audio columns exceed
    > `Session.LARGE_CAPTURE_AUDIO_BYTES` (1 GiB, the memory watchdog's minimum floor),
-   > results on disk: `Session.audio_store()` builds each store on the `np.memmap`
-   > backend in its own subdirectory of the Session's `ResultsStore` temp directory, and
-   > each decode writes its commands there as a Parquet command table
-   > (`Session.commands_path`, `Session.commands_table()`; nothing reads the table back, the
-   > Commands table and the CSV export read `Session.commands`). The directory is removed by
-   > `Session.close()`, which the window calls on a Session no Link holds any more (another
-   > capture opened, a Link removed; while a decode or a search runs, it is left to the
-   > next two), when the Session is garbage-collected, or at exit. Below the
-   > threshold everything stays in RAM. The decoder still hands its results to `Session`
-   > as in-memory Python/NumPy structures, which the Session keeps in either case; the
-   > command table is a display/export cache, not fed back into replay. Register state at
+   > audio on disk: `Session.audio_store()` builds the decode's store on its first call and
+   > keeps it until the next decode; its per-sample arrays (samples, positions, gaps, render
+   > pyramid, Filter & Gain results) are files of a scratch folder of its own
+   > (`fsutil.Scratch`), mapped read-only, each removed when its last view is dropped. A
+   > normal exit removes the folder (a file a live map holds on Windows stays for the next
+   > sweep); a folder a killed run left is swept when the application starts and when a run
+   > first makes its own. A temporary folder that refuses a
+   > file moves the audio to RAM and says so once in `AudioStore.notes`: an import warning
+   > when it happens while the store is built. `Session.close()`, which the window
+   > calls on a Session no Link holds any more, closes the store; arrays taken from it still
+   > read. Below the threshold everything stays in RAM; the decoded columns and the command
+   > list stay in RAM in either case. The decoder still hands its results to `Session`
+   > as in-memory Python/NumPy structures, which the Session keeps in either case. Register
+   > state at
    > the cursor continues from the latest register checkpoint (`Session._reg_checkpoint`:
    > a snapshot every `REG_CHECKPOINT_EVERY` replay entries, per replay start), so a cursor
    > move replays at most that many commands.
 
    | Stream | Volume | Storage |
    |---|---|---|
-   | Commands (phases) | sparse (thousands–millions) | in-memory arrays; an **Arrow/Parquet** table, a persisted cache nothing reads back, written to the results directory for a large capture |
-   | Audio samples | large | per-`(dp,channel)` arrays in RAM, or **`np.memmap`** files in the results directory for a large capture, + **min/max pyramid** |
+   | Commands (phases) | sparse (thousands–millions) | in-memory arrays |
+   | Audio samples | large | per-`(dp,channel)` arrays in RAM, or read-only mapped scratch files for a large capture, + **min/max pyramid** |
    | Register events (writes/commits) | sparse | the in-memory command list, with a **register checkpoint** every `REG_CHECKPOINT_EVERY` entries; state at a sample continues from the latest one |
    | CDS symbols | enormous | **not persisted** — re-decoded per visible window on demand, cached |
    | Data-bit sample points | enormous | **not persisted** — re-decoded per visible window from **transport-phase checkpoints** (item 7 below) |
@@ -508,21 +534,21 @@ one bus). Links are independent buses, so nothing is decoded across them. Each i
   machine** tracks PHY selection + timings on top.
 - **Mid-stream**: column auto-detect + per-DP config from an imported visualizer
   CSV (already supported by the core).
-- **The decode can overrule the bring-up detector.** `analysis/link_control` reads only
-  the raw edges, and a capture with no bring-up can satisfy it (a mid-stream recording reads
-  as a Warm Start). A real bring-up precedes audio mode, so the Session drops any detection
-  with CRC-valid commands decoded inside it (`Session._decode_checking_bringup`), and
-  decodes again when the dropped one had steered the decode (a PHY3 path, a Safe-Lock seed).
-  A Warm Start restarts a Link that went inactive, so a first Warm Start is also dropped
-  when the Link was in audio mode up to its start pulse with no clock stop longer than 1 ms
-  between: a CRC-valid command there, or more clock edges than the link-control pulses
-  before a start pulse make (`Session._audio_mode_before`). Traffic before a Cold Start's
-  Bus Reset is a running bus that was reset, and does not count.
-- **A Link can be brought up more than once.** After a clock stop longer than 1 ms past the
-  previous bring-up's audio start (or anywhere, in a capture that starts in audio mode),
-  `link_control.decode_link_controls` decodes the next start sequence from the stop on. A
-  detection counts only if it reaches audio mode, its start pulse rises within a few clock
-  edges of the clock moving again, and the clock then runs as audio mode does. The Session
+- **Every bring-up is found from its start pulse.** `analysis/link_control` reads a start
+  pulse from the levels: a still stretch with DP high and DN low that DP enters from a
+  both-low still stretch, DP being the line high in it, so audio mode, a stop or a pause at
+  any level pair is no pulse. A pulse is a bring-up when the capture's start, a stretch of at
+  least 1 ms in which neither line moves, or its own length anchors it; the first is the one
+  the capture's start anchors. The walk from a pulse reads the link-control edges only, and a
+  result holds only what the capture shows (`LinkControlResult`). The decode can still
+  overrule a detection: the Session drops one with CRC-valid commands decoded inside it
+  (`Session._decode_checking_bringup`), and decodes again when the dropped one had steered
+  the decode (a PHY3 path, a Safe-Lock seed). Traffic before a Cold Start's Bus Reset is a
+  running bus that was reset, and does not count.
+- **A Link can be brought up more than once.** `link_control.decode_link_controls` lists
+  every later bring-up after the previous one's audio start. One counts only if it reaches
+  audio mode and the clock then runs as audio mode does; a later sequence the capture ends
+  inside is listed last, cut, and restarts nothing. The Session
   hands each later one of the decode's PHY family to the core as a restart point
   (`DecoderSettings.restart_points`: restart sample, Safe-Lock columns, cold, inactive
   from). The restart sample is the first clock edge after PhyStart (on DLV, the DP wire's:
@@ -530,7 +556,7 @@ one bus). Links are independent buses, so nothing is decoded across them. Each i
   decoded and every port stops. There the decode re-aligns, frames at the Safe-Lock count,
   reconfigures the payload engine on the new Column-0 phase and opens a segment flagged
   `restart`; only a Cold Start also flags it `cold_start` and resets the register model. A
-  config CSV keeps its ports through both, and on FBCSE its column count. Every window read
+  config CSV keeps its ports through both, in the rows framed at its NumColumns. Every window read
   and edge hunt stops at the next restart point (the leading window is 262144 UIs, which a
   short first session fits inside), and the register and grid replays start from the Bus
   Reset of the last Cold Start before the cursor.
@@ -556,7 +582,7 @@ one bus). Links are independent buses, so nothing is decoded across them. Each i
   the first bring-up, seeded with the Safe-Lock row period over that count (a bring-up does
   not change the row rate) and starting at the UI it locks to from that Row Sync. Column 0 is the row it locked on (no phase search), the CDS is
   at CDS_HorizontalStart (Column 2, its reset value, after a Cold Start; a Warm Start keeps
-  the registers and their column), and a config CSV does not set the count, as at the first
+  the registers and reads the CDS at their committed CDS_HorizontalStart), and a config CSV sets neither, as at the first
   bring-up. A row the
   stop cut short keeps its bus row, so the restart opens the next: DLV rows are numbered by
   their Row Sync Points (`Session.bus_row_for_sample`). The stretch has no UIs, so a sample
@@ -590,10 +616,13 @@ one bus). Links are independent buses, so nothing is decoded across them. Each i
   UI carried back (`DlvSampleSource::acquire`). The row log holds only the rows the decode
   then runs through, so the Row Sync Points are the full capture's from the cut. With no lock
   before the capture ends or its rows stop, the clock starts at the first rising edge.
-- **A mid-stream DLV pair is detected before a later PHY3 bring-up.** A capture that starts
-  in audio mode is checked for a differential pair over the samples before the Link first
-  stops ahead of a later bring-up naming PHY3 (`Session._first_phy3_restart_stop`), since
-  that bring-up's link control is single-ended. The SSP a partial capture takes from its
+- **A capture's family is decided on its first audio stretch of at least 64 edges**
+  (`dlv_detect.capture_family`, shared by the Session and Locate): by its opening bring-up's
+  PHY when named, else by a pair test of edges matched in time over that stretch, which
+  single-ended link control does not reach. The column count of a measured DLV capture is
+  native's scoring rule over single counts (`dlv_detect.ColumnPick`); DP's channel is the start
+  pulses' when the capture holds one, else the pick's, and the capture is exchanged once
+  (`dlv_clock.oriented`). The SSP a partial capture takes from its
   SSPA, and whether the wire supplies one, are read from the commands before the Link first
   goes inactive: a later bring-up restarts every port, so its commit phases its own.
 - **The PHY3 CDS column is CDS_HorizontalStart[4:0]** (reset value 2; Column 0 is Sync1,
@@ -606,7 +635,10 @@ one bus). Links are independent buses, so nothing is decoded across them. Each i
 - **A write that changes a running port's single-ranked control register is flagged** as a
   programming error, not a protocol error (`running_port_write_error`): SampleSizeGrouping,
   PortControl, SkippingNumerator and FlowControl take effect at once, so they are set while
-  the port's channels are disabled. The decode follows the write.
+  the port's channels are disabled. The decode follows the write. This check and
+  `enablech_curr_error` read the register state the command's section builds its ports from
+  (`Decoder::sectionRegisters`): a whole CSV's layered state in a WholeCsv section, the snoop
+  otherwise.
 - **A sync-point command whose Row_Delay is outside 14..15 has no effect and is flagged**
   (`row_delay_error`, Section 9.1.13): a CRC-valid SSPA, or confirmed SSCR or DSCR, with
   such a Row_Delay names no SSP row, so the decode schedules no SSP for it, and the register
@@ -676,8 +708,11 @@ engine (Visualization mode, and the cross-check oracle in tests); see the introd
 - `native/CMakeLists.txt` builds `swi3score` as a pybind11 module via
   **scikit-build-core**, producing a wheel, with no SDK dependency for the core.
   It is the only target this repository builds.
-- The app is packaged with PyInstaller (see [`PACKAGING.md`](PACKAGING.md));
-  macOS-first, cross-platform CI builds the native module per OS.
+- The app is packaged with PyInstaller (see [`PACKAGING.md`](PACKAGING.md)):
+  `tools/bundle_notices.py` gives every shipped file an owner and ships each reviewed owner's
+  notices from `tools/bundle_review.toml`; `tools/bundle_review.py` and
+  `tools/bundle_inventory.py` print what a review reads. Cross-platform CI builds the native
+  module per OS.
 
 ---
 
@@ -755,11 +790,9 @@ CDS/S0/S1/guard/tail/handover system bits with device (including the handover ar
 overlays clash X-markers (bus red / device yellow / read blue) from the model's clash
 lists. Analysis-mode decode keeps the C++ core for throughput.
 
-A wide data bit (BitWidth > 0) occupies the bus on every one of its UIs, whichever side
-drives it, and is sampled on its last UI. The analyzer's grid (native `layoutGrid`) draws a
-sink port's wide bit on every UI, with the sample marker on the last. The vendored swviz model
-draws a sink port's wide bit only on its last UI. That difference between the two engines is
-declared, not a defect.
+A wide data bit (BitWidth > 0) is driven on every one of its UIs and sampled on its last.
+Both grids draw a source port's wide bit on every UI and a sink port's on its sample UI
+alone, as swviz places them (native `layoutGrid`, `test_sink_wide_bit_follows_swviz`).
 
 One label does NOT come through the bit model. The CDS cell reads **`CDS` over a flags line**
 carrying the two per-source settings the grid can show — `SP`/`SPx` for a drive type of Special
@@ -782,7 +815,7 @@ The CDS crosses in **both** directions:
 
 | direction | path | what carries |
 |---|---|---|
-| config → registers | `SwI3sConfig::LoadCsv` → `registersFromConfig` | `0x1186` drive type, `0x1187` bit width / end-drive-early / guard enable+polarity / tail, per device |
+| config → registers | `SwI3sConfig::LoadCsvText` → `registersFromConfig` | `0x1186` drive type, `0x1187` bit width / end-drive-early / guard enable+polarity / tail, per device |
 | registers → config | `CRegisterModel::BuildConfig` → `configToDict` → `BusConfig.from_decoder_config` | the same fields back into the per-source lists, so a decoded capture exports an authoring CSV with its CDS intact |
 
 Each source drives the time-multiplexed CDS under **its own** copy of the registers, so

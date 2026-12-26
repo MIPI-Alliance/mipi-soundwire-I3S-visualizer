@@ -225,10 +225,10 @@ def test_importing_a_legacy_config_csv_reaches_its_upgrade(monkeypatch, tmp_path
     _drive(monkeypatch, OpenVisualizerConfigDialog, user)
     upgraded = []
 
-    def normalized_path(path):
+    def config_csv_text(path):
         upgraded.append(path)
         raise ValueError("stop here")
-    monkeypatch.setattr(visualizer_csv, "normalized_path", normalized_path)
+    monkeypatch.setattr(visualizer_csv, "config_csv_text", config_csv_text)
     warned = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
     win.open_visualizer_config()
@@ -326,6 +326,37 @@ def test_cancelling_set_offset_changes_nothing(monkeypatch):
     _drive(monkeypatch, QDialog, lambda dlg: QDialog.Rejected)
     win.set_link_offset_dialog()
     assert [e.offset_ps for e in win.links] == before
+
+
+@pytest.mark.parametrize("ps", [1_500 * 10 ** 12, -(2 ** 62), 123_456_789_123_457])
+@pytest.mark.parametrize("unit_name", ["µs", "s"])
+def test_ok_on_set_offset_with_nothing_typed_keeps_the_offset(monkeypatch, ps, unit_name):
+    """OK with no value typed keeps the offset exactly, past the box's ±1000 s too and with
+    the unit changed; a number typed, even the one shown, is the offset set."""
+    win = _two_links()
+    idx = win.links.active_index
+    win.set_link_offset(idx, ps)
+
+    def look(dlg):
+        unit = dlg.findChild(QComboBox)
+        unit.setCurrentIndex(unit.findText(unit_name))
+        return QDialog.Accepted
+    _drive(monkeypatch, QDialog, look)
+    win.set_link_offset_dialog()
+    assert win.links[idx].offset_ps == ps
+
+    def retype(dlg):
+        value = dlg.findChild(QDoubleSpinBox)
+        text = value.lineEdit().text()
+        value.lineEdit().clear()
+        value.lineEdit().textEdited.emit("")
+        value.lineEdit().setText(text)
+        value.lineEdit().textEdited.emit(text)           # as typing does
+        return QDialog.Accepted
+    _drive(monkeypatch, QDialog, retype)
+    win.set_link_offset_dialog()
+    if abs(ps) > 10 ** 15:
+        assert win.links[idx].offset_ps == (10 ** 15 if ps > 0 else -10 ** 15)
 
 
 def test_set_offset_with_one_link_opens_nothing():

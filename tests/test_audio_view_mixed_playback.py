@@ -15,12 +15,16 @@ Pinned here:
 Run: QT_QPA_PLATFORM=offscreen PYTHONPATH=. python3 -m pytest tests/test_audio_view_mixed_playback.py
 """
 import os
+import subprocess
+import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
 import swi3score
+from audio_streams import columns_of
+from conftest import require_qt_multimedia
 from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication, QMenu
 
@@ -39,10 +43,10 @@ _GAP_FRAMES = 2400           # _GAP at the play rate
 
 
 def _store(n=300):
-    s = swi3score.DecoderSettings()
+    s = swi3score.DecoderSettings(starts_at_cold_start=True)
     d = swi3score.Decoder(transitions.demo_capture(n).sample_source(), s)
     d.run()
-    return AudioStore.from_audio(d.audio(), d.audio_sample_rates())
+    return AudioStore.from_audio_columns(columns_of(d.audio()), d.audio_sample_rates())
 
 
 _made: list = []
@@ -71,8 +75,18 @@ def _view(store, cursor=0):
 
 
 def _mono(av, dp):
-    pcm, *_ = av._mix_selected([(0, dp, 0)], [(0, dp)])
+    pcm = av._mix_selected([(0, dp, 0)], [(0, dp)]).whole().tobytes()
     return np.frombuffer(pcm, dtype="<i2").astype(np.int32)
+
+
+@pytest.mark.parametrize("block", [7, 1000])
+def test_a_mix_read_in_blocks_is_the_whole_mix(block):
+    """The mix, its second port starting later, read a block at a time equals it read whole."""
+    shifted = _store()
+    shifted._sample_at[(0, 3, 0)] = shifted._sample_at[(0, 3, 0)] + _GAP
+    mix = _view(shifted)._mix_selected([(0, 2, 0), (0, 3, 0)], [(0, 2), (0, 3)])
+    got = np.concatenate([mix.read(f, block) for f in range(0, mix.frames, block)])
+    assert mix.frames > _GAP_FRAMES and np.array_equal(got, mix.whole())
 
 
 def test_a_port_that_starts_after_the_cursor_is_mixed_in_at_its_start():
@@ -82,7 +96,8 @@ def test_a_port_that_starts_after_the_cursor_is_mixed_in_at_its_start():
     shifted = _store()
     shifted._sample_at[(0, 3, 0)] = shifted._sample_at[(0, 3, 0)] + _GAP
     av = _view(shifted)
-    pcm, rate, nch, _q = av._mix_selected([(0, 2, 0), (0, 3, 0)], [(0, 2), (0, 3)])
+    st = av._mix_selected([(0, 2, 0), (0, 3, 0)], [(0, 2), (0, 3)])
+    pcm, rate, nch = st.whole().tobytes(), st.rate, st.channels
     mix = np.frombuffer(pcm, dtype="<i2").astype(np.int32)
     expect = np.zeros(max(early_alone.size, _GAP_FRAMES + late_alone.size))
     expect[:early_alone.size] += early_alone
@@ -148,8 +163,7 @@ def test_play_sweeps_against_the_later_port_from_its_own_first_sample(monkeypatc
     """The sweep reference is the port reaching furthest, here the delayed one, and its
     lead is the gap to its first sample, at the play rate."""
     from swi3s_studio.ui import audio_view
-    if not audio_view._HAVE_AUDIO:
-        pytest.skip("no QtMultimedia")
+    require_qt_multimedia()
     av, store = _delayed_mix()
     monkeypatch.setattr(audio_view, "QAudioSink", _Sink)
     monkeypatch.setattr(av, "_selected_device", lambda: type("D", (), {"isNull": lambda s: False})())
@@ -165,8 +179,7 @@ def test_play_sweeps_against_the_later_port_from_its_own_first_sample(monkeypatc
 
 def test_the_cursor_waits_for_the_swept_streams_first_sample(monkeypatch):
     from swi3s_studio.ui import audio_view
-    if not audio_view._HAVE_AUDIO:
-        pytest.skip("no QtMultimedia")
+    require_qt_multimedia()
     av, store = _delayed_mix()
     monkeypatch.setattr(audio_view, "QAudioSink", _Sink)
     monkeypatch.setattr(av, "_selected_device", lambda: type("D", (), {"isNull": lambda s: False})())
@@ -221,8 +234,7 @@ def _playing(monkeypatch, offset=2000):
     """(a view playing data port 2 into a sink that reads back its frames, the cursor
     sample it started from, `offset` capture samples into the audio)."""
     from swi3s_studio.ui import audio_view
-    if not audio_view._HAVE_AUDIO:
-        pytest.skip("no QtMultimedia")
+    require_qt_multimedia()
     av = _view(_store())
     monkeypatch.setattr(av, "_selected", lambda: [(0, 2, 0)])
     av._cursor_sample = av._audio_start_sample() + offset
@@ -280,8 +292,7 @@ def test_a_resumed_pause_keeps_the_origin_and_a_moved_playhead_starts_a_new_one(
 
 def test_play_names_the_streams_of_unknown_rate_it_plays_at_the_assumed_rate(monkeypatch):
     from swi3s_studio.ui import audio_view
-    if not audio_view._HAVE_AUDIO:
-        pytest.skip("no QtMultimedia")
+    require_qt_multimedia()
     av, store = _delayed_mix()
     store._rates[(0, 3)] = 0.0
     monkeypatch.setattr(audio_view, "QAudioSink", _Sink)
@@ -297,3 +308,40 @@ def test_play_names_the_streams_of_unknown_rate_it_plays_at_the_assumed_rate(mon
         assert av.assumed_rate_streams == []
     finally:
         av.hard_stop()
+
+
+_NO_MULTIMEDIA_PLUGIN = """
+import importlib.abc
+import sys
+
+
+class _Unloadable(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == "PySide6.QtMultimedia":
+            raise ImportError("libpulse.so.0: cannot open shared object file")
+
+
+sys.meta_path.insert(0, _Unloadable())
+
+
+def pytest_configure(config):
+    conftest = sys.modules["conftest"]
+    conftest.PLAYBACK_REQUIRED_ON_CI = (*getattr(conftest, "PLAYBACK_REQUIRED_ON_CI", ()),
+                                        sys.platform)
+"""
+
+
+@pytest.mark.platform
+def test_playback_fails_rather_than_skips_on_ci(tmp_path):
+    """Under GITHUB_ACTIONS=true, a playback test whose QtMultimedia cannot load fails and names
+    the import error. The child counts this host's platform among those that must play."""
+    (tmp_path / "no_multimedia.py").write_text(_NO_MULTIMEDIA_PLUGIN, encoding="utf-8")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {**os.environ, "GITHUB_ACTIONS": "true", "PYTHONPATH": str(tmp_path)}
+    node = ("tests/test_audio_view_mixed_playback.py::"
+            "test_play_sweeps_against_the_later_port_from_its_own_first_sample")
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no_multimedia",
+                          "-p", "no:cacheprovider", node], cwd=root, env=env,
+                         capture_output=True, text=True, timeout=300)
+    assert run.returncode == 1 and "1 failed" in run.stdout, run.stdout + run.stderr
+    assert "libpulse.so.0" in run.stdout, run.stdout

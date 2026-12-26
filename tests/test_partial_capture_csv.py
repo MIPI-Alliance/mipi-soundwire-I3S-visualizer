@@ -9,6 +9,7 @@ the wire. These tests build the join-late case with `Capture.subcapture`, starti
 the 16-column audio region, and assert the capture is genuinely configless first.
 """
 import os
+import re
 import tempfile
 
 import numpy as np
@@ -208,9 +209,11 @@ def test_a_cut_part_way_into_a_row_decodes_the_audio_of_the_cut_at_its_start(
         full, config_csv, row_start, into_row):
     """A capture cut `into_row` UIs into a row and opened with the config CSV decodes all
     four streams as the capture cut at the row's start does, at every position both hold:
-    the payload is sampled at the CDS's Column-0 phase. Both are the full capture's audio."""
-    _a, aligned, _n = _cut(full, config_csv, row_start)
-    _m, mid_cut, _n = _cut(full, config_csv, row_start + into_row)
+    the payload is sampled at the CDS's Column-0 phase. Both are the full capture's audio,
+    each stream's settling samples aside."""
+    a, aligned, _n = _cut(full, config_csv, row_start)
+    m, mid_cut, _n = _cut(full, config_csv, row_start + into_row)
+    aligned, mid_cut = _trim(aligned, _settling(a)), _trim(mid_cut, _settling(m))
     assert len(mid_cut) == 4 and mid_cut.keys() == aligned.keys()
     for key, samples in mid_cut.items():
         both = samples.keys() & aligned[key].keys()
@@ -239,12 +242,13 @@ def test_a_cut_is_the_full_captures_audio_from_its_first_sample(full, config_csv
     cut, audio, notes = _cut(full, config_csv, edge)
     assert cut.ssp_locked_from_sspa
     assert len(audio) == 4
-    _assert_the_full_captures_audio(audio, _audio_at(full))
-    withheld = {(r["dp"], r["channel"]): r["samples"] for r in cut.decoder.withheld_samples()}
-    assert withheld == {(1, 0): 1, (3, 0): 9}
-    assert ("the first samples of device 0 DP1 channel 0 (1 sample), device 0 DP3 channel 0 "
-            "(9 samples) are not shown: the capture starts with the port running, and its "
-            "descrambler recovers them from a state set before the capture.") in notes
+    settling = _settling(cut)
+    assert {k: n for k, (n, _at) in settling.items()} == {(0, 1, 0): 1, (0, 3, 0): 9}
+    _assert_the_full_captures_audio(_trim(audio, settling), _audio_at(full))
+    for (dev, dp, ch), (n, at) in settling.items():
+        assert (f"The samples of device {dev} DP{dp} channel {ch} from sample {at} may be "
+                f"wrong ({n} of them): the capture joined the port running, and its "
+                "descrambler settles on the wire's bits.") in notes
 
 
 @pytest.fixture(scope="module")
@@ -284,40 +288,63 @@ def _assert_matches(part, whole, slack):
                 if samples[int(t)] != whole[key][int(w)]] == [], key
 
 
-def _assert_only_the_unknowable_is_withheld(cut, audio, whole, first_row, notes, slack=0):
-    """Every sample of the full capture that starts at or after the cut's first Row Sync and
-    before a stream's first decoded sample is one its descrambler had not settled for: as
-    many as the decoder withholds for the stream, a scrambled one (DP1, DP3), named in the
-    import note. A sample in flight at the cut is the only other one not decoded."""
-    withheld = {(r["device"], r["dp"], r["channel"]): r["samples"]
-                for r in cut.decoder.withheld_samples()}
+def _settling(cut):
+    """{(device, dp, channel): (samples, first sample)} of the cut's `settling` guesses."""
+    out = {}
+    for g in cut.decoder.guesses():
+        if g["site"] == "settling":
+            dev, dp, ch = re.fullmatch(r"device (\d+) DP(\d+) channel (\d+)", g["what"]).groups()
+            out[(int(dev), int(dp), int(ch))] = (int(g["basis"]), int(g["sample"]))
+    return out
+
+
+def _trim(audio, settling):
+    """`audio` without each stream's settling samples: its first ones, as many as counted."""
+    out = {}
+    for key, samples in audio.items():
+        n = settling.get(key, (0, 0))[0]
+        out[key] = {t: samples[t] for t in sorted(samples)[n:]}
+    return out
+
+
+def _assert_only_the_unknowable_is_settling(cut, audio, whole, first_row, notes, slack=0):
+    """`audio` is the cut's, its settling samples left out (_trim). Every sample of the full
+    capture that starts at or after the cut's first Row Sync and before a stream's first
+    sample in `audio` is one its descrambler had not settled for: as many as the decoder
+    counts as settling for the stream, a scrambled one (DP1, DP3), each named in an import
+    note. A sample in flight at the cut is the only one not decoded."""
+    settling = _settling(cut)
     for key, samples in audio.items():
         positions = np.array(sorted(whole[key]), dtype=np.int64)
         missing = int(np.searchsorted(positions, min(samples) - slack)
                       - np.searchsorted(positions, first_row))
-        assert missing == withheld.get(key, 0), (key, missing, withheld)
-    assert set(withheld) <= {(0, 1, 0), (0, 3, 0)} and withheld[(0, 3, 0)] == 9
-    note = next(n for n in notes if n.startswith("the first samples of "))
-    for (dev, dp, ch), n in withheld.items():
-        assert f"device {dev} DP{dp} channel {ch} ({n} sample{'s' if n != 1 else ''})" in note
-    assert note.count(" DP") == len(withheld)
+        assert missing == settling.get(key, (0, 0))[0], (key, missing, settling)
+    assert set(settling) <= {(0, 1, 0), (0, 3, 0)} and settling[(0, 3, 0)][0] == 9
+    for (dev, dp, ch), (n, at) in settling.items():
+        assert any(f"The samples of device {dev} DP{dp} channel {ch} from sample {at} may "
+                   f"be wrong ({n} of them)" in note for note in notes)
 
 
 def _assert_the_full_decode_from_the_cut(full, cut, origin, notes, whole=None, slack=0,
                                          held_from=None):
     """The cut's Row Sync Points are the full decode's from the first sample whose edge the
     cut holds (`held_from`, the sample after `origin` by default) on, and its audio the full
-    decode's, from each stream's first sample, with only the unknowable withheld."""
+    decode's, from each stream's first sample, with only the unknowable withheld. A row
+    whose Row Sync lies within half a UI before the cut opens at the cut's first sample."""
     mine = _rows_from(cut, origin)
-    theirs = _rows_from(full)
-    theirs = theirs[theirs >= (origin + 1 if held_from is None else held_from)]
+    every = _rows_from(full)
+    theirs = every[every >= (origin + 1 if held_from is None else held_from)]
+    half_ui = float(np.median(np.diff(every[-64:]))) / 32
+    if ((every >= origin - half_ui) & (every < origin)).any() and held_from is None:
+        theirs = np.concatenate([[origin], theirs])
     assert np.array_equal(mine, theirs[:mine.size])
     assert mine.size >= theirs.size - 1
     audio = _audio_at(cut, origin)
     whole = whole if whole is not None else _audio_at(full)
     assert cut.ssp_locked_from_sspa and len(audio) == 4
+    audio = _trim(audio, _settling(cut))
     _assert_matches(audio, whole, slack)
-    _assert_only_the_unknowable_is_withheld(cut, audio, whole, int(mine[0]), notes, slack)
+    _assert_only_the_unknowable_is_settling(cut, audio, whole, int(mine[0]), notes, slack)
 
 
 @pytest.fixture(scope="module")
@@ -402,7 +429,8 @@ def test_a_phy3_cut_then_a_restart_decodes_both_link_sessions(full_phy3_off,
     Start, recorded 3% off nominal and opened with the config CSV: the stretch before the
     stop is detected as a DLV pair and decodes as the full capture does from the cut, phased
     by its own SSPA (the restarted Link's commit phases only its own ports), and the
-    restarted Link decodes as the same demo alone does."""
+    restarted Link decodes as the same demo alone does, its 16-column commit opening a
+    region as it does there."""
     from swi3s_studio import import_notes
     from swi3s_studio.ingest import transitions
     full = full_phy3_off
@@ -417,7 +445,7 @@ def test_a_phy3_cut_then_a_restart_decodes_both_link_sessions(full_phy3_off,
     with import_notes.collect() as notes:
         s = Session(cap, source={"type": "test"}, config_csv=config_csv_phy3)
         alone = Session(again, source={"type": "test"}, config_csv=config_csv_phy3)
-    assert s.is_dlv and [g["restart"] for g in s.segments] == [False, True]
+    assert s.is_dlv and [g["restart"] for g in s.segments] == [False, True, False]
     rows = _rows_from(s)
     before, after = rows[rows < shift] + t0, rows[rows >= shift] - shift
     theirs = _rows_from(full)
@@ -428,7 +456,8 @@ def test_a_phy3_cut_then_a_restart_decodes_both_link_sessions(full_phy3_off,
     tail = {k: {t - shift: v for t, v in a.items() if t >= shift} for k, a in audio.items()}
     whole = _audio_at(full)
     assert s.ssp_locked_from_sspa
+    head = _trim(head, _settling(s))
     _assert_matches(head, whole, 2)
-    _assert_only_the_unknowable_is_withheld(s, head, whole, int(before[0]),
+    _assert_only_the_unknowable_is_settling(s, head, whole, int(before[0]),
                                             [n.message for n in notes], 2)
     assert tail == _audio_at(alone)

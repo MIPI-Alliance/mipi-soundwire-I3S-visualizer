@@ -234,9 +234,8 @@ DpEmit CDataPort::clock_tick()
             e.slot = kind;
             // Bit IDENTITY (channel / sample / bit) is reported on EVERY UI of the
             // (possibly wide) bit — mChannelIndex/mBitInChannel don't change until the
-            // wide bit completes — so both columns of a wide bit carry the same bit and
-            // the grid merges the pair *within its row* into `C{ch}B{bit} xN`. This is
-            // independent of where the sample point falls (the last UI).
+            // wide bit completes — so every UI a source drives carries the same bit and
+            // the grid merges them *within its row* into `C{ch}B{bit} xN`.
             e.channel = mChannelOfIndex[mChannelIndex];
             e.sampleInGroup = mSampleInGroup;
             e.bitInChannel = (kind == SwI3sSlot::TxPresent) ? 0 : mBitInChannel;

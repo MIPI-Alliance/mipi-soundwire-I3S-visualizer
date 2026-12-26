@@ -2,11 +2,10 @@
 
     demo levels -> Capture (transition arrays) -> write Saleae binary files
     -> read them back -> TransitionSampleSource -> Decoder
-    -> commands + audio, plus the Arrow command store round-trip.
+    -> commands + audio.
 
-Verifies the capture-backed source decodes identically to the in-memory source,
-that the Saleae binary reader/writer round-trips, and that the command store
-preserves the decode. Run: python3 -m pytest tests/test_capture_pipeline.py
+Verifies the capture-backed source decodes identically to the in-memory source
+and that the Saleae binary reader/writer round-trips. Run: python3 -m pytest tests/test_capture_pipeline.py
 """
 import os
 import tempfile
@@ -16,7 +15,6 @@ from demo_samples import sine_sample
 
 from swi3s_studio import decode, decode_capture
 from swi3s_studio.ingest import saleae_binary, transitions
-from swi3s_studio.store import command_store
 
 
 def _assert_decode_good(res, label):
@@ -49,7 +47,7 @@ def _assert_decode_good(res, label):
 
 def test_transition_source_matches_memory_source():
     levels = swi3score.make_demo_levels(32)
-    mem = decode(swi3score.MemorySampleSource(levels, 98_304_000, 4))
+    mem = decode(swi3score.MemorySampleSource(levels, 98_304_000, 4), starts_at_cold_start=False)
     cap = decode_capture(transitions.build_capture_from_levels(levels))
     assert [c["command"] for c in mem.commands] == [c["command"] for c in cap.commands]
     assert [a["value"] for a in mem.audio] == [a["value"] for a in cap.audio]
@@ -109,7 +107,7 @@ def test_column_detect_phase_offset():
         ic = bool(cap.initial_clock) ^ (int(np.searchsorted(cap.clock_edges, t0)) & 1)
         idd = bool(cap.initial_data) ^ (int(np.searchsorted(cap.data_edges, t0)) & 1)
         src = swi3score.TransitionSampleSource(ce, de, ic, idd, cap.sample_rate_hz)
-        dec = swi3score.Decoder(src, swi3score.DecoderSettings())
+        dec = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
         dec.run()
         c = dec.commands()
         assert dec.column_count == 16, f"drop={drop}: cols={dec.column_count}"
@@ -138,13 +136,12 @@ def test_saleae_binary_clock_autodetect():
             ci, di = pr.busiest_pair()
             assert pr.channels[ci].value == clk and pr.channels[di].value == dat, order
         assert saleae_binary.transition_count(os.path.join(d, "nope.bin")) == -1
-        # The .bin has no rate field; infer it from the timestamp granularity.
-        # (Real captures have sub-UI edge spacing -> exact rate; this synthetic
-        # capture is fully UI-aligned, so inference yields a clean submultiple --
-        # still collision-free, and order-independent.)
-        r = saleae_binary.infer_sample_rate([clk, dat])
-        assert r > 0 and cap.sample_rate_hz % r == 0
-        assert saleae_binary.infer_sample_rate([dat, clk]) == r
+        # The .bin has no rate field: the probe reads it from every time (this synthetic
+        # capture is fully UI-aligned, so it reads a whole divisor of the capture's rate),
+        # whatever the file order.
+        r = probe.probe([clk, dat]).sample_rate_hz
+        assert r and cap.sample_rate_hz % r == 0
+        assert probe.probe([dat, clk]).sample_rate_hz == r
         # With real-style sub-UI edge spacing (clock & data edges 1 sample apart),
         # inference recovers the exact rate.
         import numpy as np
@@ -152,7 +149,7 @@ def test_saleae_binary_clock_autodetect():
         a = os.path.join(d, "ca.bin"); b = os.path.join(d, "cb.bin")
         saleae_binary.write_channel(a, False, np.arange(0, 50) / rate)        # edges 1 sample apart
         saleae_binary.write_channel(b, False, (np.arange(0, 50) + 0.0) / rate)
-        assert saleae_binary.infer_sample_rate([a, b]) == rate
+        assert probe.probe([a, b]).sample_rate_hz == rate
 
 
 def test_scrambler_override():
@@ -175,31 +172,6 @@ def test_scrambler_override():
     assert stream(on, (0, 1, 0)) == stream(ref, (0, 1, 0))
 
 
-def test_command_store_roundtrip(tmp_path):
-    # tmp_path, not a TemporaryDirectory: on Windows a scanner can hold a just-written
-    # file for a moment, and TemporaryDirectory's cleanup then raises PermissionError.
-    res = decode_capture(transitions.demo_capture(32))
-    table = command_store.commands_to_table(res.commands)
-    assert table.num_rows == len(res.commands)
-    path = str(tmp_path / "commands.parquet")
-    command_store.save_commands(table, path)
-    back = command_store.load_commands(path)
-    assert back.equals(table)
-    for name in back.column_names:
-        assert back.column(name).to_pylist() == [c.get(name) for c in res.commands], name
-    writes = list(command_store.register_writes(res.commands))
-    assert len(writes) == 31       # see _assert_decode_good for the breakdown
-    assert writes[0][1] == 0x1081   # first write programs NumColumns_NEXT
-
-
-def test_the_command_table_schema_and_the_omitted_fields_cover_every_command_field():
-    res = decode_capture(transitions.demo_capture(32))
-    seen = {key for c in res.commands for key in c}
-    stored = set(command_store.SCHEMA.names)
-    assert stored <= seen
-    assert seen - stored == set(command_store.OMITTED_FIELDS)
-
-
 def test_zero_copy_lifetime():
     """TransitionSampleSource references the NumPy buffers zero-copy; keep_alive
     must hold them after all Python refs are dropped, and decode stays correct."""
@@ -213,7 +185,7 @@ def test_zero_copy_lifetime():
                                       bool(cap.initial_data), cap.sample_rate_hz)
     del cap, ce, de
     gc.collect()                                   # arrays survive via keep_alive
-    dec = core.Decoder(src, core.DecoderSettings())
+    dec = core.Decoder(src, core.DecoderSettings(starts_at_cold_start=True))
     dec.run()
     assert [c["command"] for c in dec.commands()] == [c["command"] for c in ref.commands]
     assert [a["value"] for a in dec.audio()] == [a["value"] for a in ref.audio]

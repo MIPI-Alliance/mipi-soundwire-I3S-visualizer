@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 import pytest
+from audio_streams import columns_of, one_row_each
 
 from swi3s_studio.dsp import pdm_to_pcm
 from swi3s_studio.store.audio_store import AudioStore, decode_pdm, sign_extend
@@ -76,7 +77,7 @@ def test_store_decodes_pdm_channel_as_pcm():
         value=bits.astype(np.uint32), index=np.arange(n, dtype=np.uint64),
         start_sample=np.arange(n, dtype=np.uint64),
     )
-    store = AudioStore.from_audio_columns(cols, {(0, 1): fs})
+    store = AudioStore.from_audio_columns(one_row_each(cols), {(0, 1): fs})
     assert store.sample_bits(0, 1, 0) == 16                 # decoded to PCM
     rate = store.rate(0, 1)
     assert 40000 < rate < 50000, rate                       # rate replaced by decimated
@@ -142,9 +143,9 @@ def test_store_pdm_dc_block_flag_threads_through():
         s = store.samples(0, 1, 0)
         return int(np.median(s[s.size // 4: 3 * s.size // 4]))
 
-    off = AudioStore.from_audio_columns(cols, {(0, 1): fs})                  # default: no block
+    off = AudioStore.from_audio_columns(one_row_each(cols), {(0, 1): fs})                  # default: no block
     assert median_mid(off) == 32767
-    on = AudioStore.from_audio_columns(cols, {(0, 1): fs}, pdm_dc_block=True)
+    on = AudioStore.from_audio_columns(one_row_each(cols), {(0, 1): fs}, pdm_dc_block=True)
     assert abs(median_mid(on)) < 0.02 * 32767
 
 
@@ -169,7 +170,7 @@ def test_wav_export_clips_rather_than_wraps(tmp_path):
     cols = {"device": np.zeros(4, dtype=np.int64), "dp": np.ones(4, dtype=np.int64),
             "channel": np.zeros(4, dtype=np.int64), "sample_size": np.full(4, 16),
             "value": vals & 0xFFFF, "index": np.arange(4), "start_sample": np.arange(4) * 10}
-    store = AudioStore.from_audio_columns(cols, {(0, 1): 48000.0})
+    store = AudioStore.from_audio_columns(one_row_each(cols), {(0, 1): 48000.0})
     store._channels[(0, 1, 0)] = vals            # past 16 bits, as a full-scale PDM can be
     path = str(tmp_path / "a.wav")
     store.export_wav(0, 1, path)
@@ -189,7 +190,7 @@ def test_sample_size_change_sign_extends_each_run_by_its_own_size():
     width, and the 16-bit run is MSB-aligned to the channel's 24-bit full scale."""
     rows = _audio_rows([16, 16, 24, 24], [0x8000, 0x7FFF, 0x7FFFFF, 0x008000],
                        [0, 100, 200, 300])
-    st = AudioStore.from_audio(rows, {(0, 1): 48000.0})
+    st = AudioStore.from_audio_columns(columns_of(rows), {(0, 1): 48000.0})
     assert st.samples(0, 1, 0).tolist() == [-0x800000, 0x7FFF00, 0x7FFFFF, 0x008000]
     assert st.sample_bits(0, 1, 0) == 24
     assert st.native_sample_bits(0, 1, 0) == 24
@@ -208,7 +209,7 @@ def test_pdm_run_then_pcm_run_decodes_each_by_its_own_size():
     pdm_end = bits.size * step
     starts = list(range(0, pdm_end, step)) + [pdm_end + 256 * k for k in range(16)]
     rows = _audio_rows([1] * bits.size + [24] * 16, list(bits) + pcm, starts)
-    st = AudioStore.from_audio(rows, {}, capture_rate_hz=cap)
+    st = AudioStore.from_audio_columns(columns_of(rows), {}, capture_rate_hz=cap)
     out = st.samples(0, 1, 0)
     assert st.sample_bits(0, 1, 0) == 24
     assert out[-16:].tolist() == [-0x400000] * 16
@@ -262,6 +263,6 @@ def test_a_pcm_channel_with_a_pdm_run_plays_at_the_decimated_rate():
     starts = list(range(0, pdm_end, step)) + [pdm_end + 256 * k for k in range(16)]
     rows = _audio_rows([1] * bits.size + [24] * 16, list(bits) + [0xC00000] * 16, starts)
     for known in ({(0, 1): 3_072_000.0}, {}):
-        st = AudioStore.from_audio(rows, known, capture_rate_hz=cap)
+        st = AudioStore.from_audio_columns(columns_of(rows), known, capture_rate_hz=cap)
         assert st.rate(0, 1) == pytest.approx(48000.0)
         assert st.native_rate(0, 1) == pytest.approx(3_072_000.0, rel=0.01)

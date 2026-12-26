@@ -21,16 +21,17 @@ import contextlib
 import functools
 import heapq
 import inspect
+import logging
 import os
 import pathlib
-import re
 import sys
 import threading
+import weakref
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import swi3score
-from PySide6.QtCore import QEvent, QEventLoop, QObject, QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -70,7 +71,7 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
-from .. import import_notes
+from .. import import_notes, untrusted
 from ..analysis import (
     capture_measurements,
     count_errors,
@@ -84,7 +85,8 @@ from ..ingest import saleae_binary, transitions
 from ..links import LinkSet
 from ..model import RegisterMap
 from ..model.bookmarks import BookmarkSet
-from ..model.bus_config import BusConfig
+from ..model.bus_config import BusConfig, Target
+from ..paths import data_file
 from ..session import Session, announcing_decoders
 from ..store.audio_store import ASSUMED_RATE_HZ
 from ..swviz.config.constants import InterfaceRanges
@@ -92,7 +94,7 @@ from ..workspace import (
     DEMO_WORKSPACES,
     demo_workspace,
 )
-from . import timers, view_state
+from . import link_intent, plain, timers, view_state
 from .audio_view import AudioView
 from .authoring import AuthoringPanel
 from .authoring.dialogs import plain_validator
@@ -104,12 +106,15 @@ from .command_table import (
     CommandFilterProxy,
     CommandTableModel,
     CommandTableView,
+    FilterError,
 )
 from .cursor import TimeCursor
 from .decoded_sample_view import DecodedSampleView
+from .empty_hint import EmptyHint
 from .eye_view import EyeView
 from .grid_view import GridView, _dev_tag
 from .latest_job import LatestJob
+from .link_intent import LoadRequest, when_idle
 from .link_lanes import LinkLanes
 from .link_state import LinkPanelState
 from .locate_controller import CAPTURE_FILTER as _CAPTURE_FILTER
@@ -121,7 +126,13 @@ from .pair_measure_view import PairMeasureView
 from .port_names import menu_text, port_label, with_name
 from .raw_view import RawCaptureView
 from .register_view import RegisterView
-from .save_path import suffixed_save_path
+from .save_path import (
+    MERGED_STEM,
+    export_stems,
+    last_folder,
+    remember_folder,
+    suffixed_save_path,
+)
 from .symbol_view import SymbolView
 from .theme import (
     VizTheme,
@@ -134,6 +145,8 @@ from .timeline import TimelineRibbon
 from .timing_view import TimingView
 from .workspace_controller import WorkspaceController
 from .workspace_controller import widths_by_name as _widths_by_name
+
+logger = logging.getLogger(__name__)
 
 # The pane groups that each follow their OWN Link: the Commands table, the right-hand group
 # (Registers, Statistics), the Bus Grid, and the bottom group (Capture, CDS, Audio, Samples,
@@ -288,10 +301,7 @@ class _LoadWorker(QObject):
                 else:
                     session = self._factory()
             # Phase labels so a big capture shows WHAT it's doing, not a blank spinner.
-            try:
-                n = int(getattr(session, "audio_count", 0) or 0)
-            except Exception:  # noqa: BLE001
-                n = 0
+            n = int(getattr(session, "audio_count", 0) or 0)
             self.progress.emit(f"Reconstructing audio — {n:,} samples…" if n
                                else "Reconstructing audio…")
             if self._cancel.is_set():
@@ -472,7 +482,7 @@ class _DockTitleBar(QWidget):
         lay.addWidget(self._close)         # left, matching the native macOS dock button
         self._lay = lay
         lay.addStretch(1)
-        self._label = QLabel(title, self)
+        self._label = plain.label(title, self)
         self._label.setAlignment(Qt.AlignCenter)
         lay.addWidget(self._label)
         self._tabs = QTabBar(self)
@@ -569,17 +579,17 @@ def _join_main_window_threads_at_exit() -> None:
     Registered at import so it covers every entry point; closing a window normally
     makes this a no-op.
     """
-    try:
-        from PySide6.QtWidgets import QApplication
-        app = QApplication.instance()
-        if app is None:
-            return
-        for w in app.topLevelWidgets():
-            join = getattr(w, "join_worker_threads", None)
-            if callable(join):
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance()
+    if app is None:
+        return
+    for w in app.topLevelWidgets():
+        join = getattr(w, "join_worker_threads", None)
+        if callable(join):
+            try:
                 join()
-    except Exception:  # noqa: BLE001 - interpreter teardown must never raise
-        pass
+            except Exception:  # noqa: BLE001 - teardown reports and joins the next window
+                logger.exception("A window's worker threads did not join at exit")
 
 
 def _on_grid_link(method):
@@ -592,6 +602,25 @@ def _on_grid_link(method):
         with self._as_link(self._pane_link["grid"]):
             return method(self, *args, **kwargs)
     return run
+
+
+def _bind_stream(win, device: int, dp: int, link: Optional[int] = None):
+    """Filter & Gain's binding (`link_intent.when_idle`): the Session of Link `link`, default
+    the bottom group's, at the request."""
+    i = win._pane_link.get("bottom", -1) if link is None else int(link)
+    target = win._links[i].session if 0 <= i < len(win._links) else None
+    return target, {"target": target}
+
+
+def _bind_audio_window(win):
+    """Export Audio's binding: the Audio view's window and playback rates at the request."""
+    lane = win._audio_lane()
+    return None, {"shown": (lane.visible_sample_range(), lane.play_rate_targets)}
+
+
+def _bind_commands_scope(win):
+    """Export Commands' binding: whether Commands shows every Link at the request."""
+    return None, {"merged": bool(win._cmd_all and len(win._links) > 1)}
 
 
 class _BusyDialog(QProgressDialog):
@@ -634,30 +663,6 @@ class _FilterExpressionDialog(QDialog):
 
     def retheme(self) -> None:
         self.setStyleSheet(analyzer_stylesheet())
-
-
-class _EmptyHint(QLabel):
-    """A note centred over a pane while no capture is open, so the empty Analyzer says
-    what to do rather than showing blank tables and axes. It lets the mouse through and
-    follows its pane's size."""
-
-    def __init__(self, target: QWidget, text: str) -> None:
-        super().__init__(text, target)
-        self.setAlignment(Qt.AlignCenter)
-        self.setWordWrap(True)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.retheme()
-        target.installEventFilter(self)
-        self.setGeometry(target.rect())
-
-    def retheme(self) -> None:
-        self.setStyleSheet(f"color:{VizTheme.TEXT_DIM}; background:transparent; "
-                           "font-size:13px;")
-
-    def eventFilter(self, obj, event):  # noqa: N802 - Qt override
-        if event.type() == QEvent.Resize:
-            self.setGeometry(obj.rect())
-        return False
 
 
 # The focus reasons that are not a pane being worked in: the focus a window gives back to its
@@ -728,9 +733,10 @@ class _PaneTouchFilter(QObject):
 
 
 class _LinkBandLabel(QLabel):
-    """The name beside a Link's timeline band: click to show that Link, double-click to
-    rename it. The Link on screen is drawn bold. Its width is set from the longest Link
-    name (MainWindow._sync_timeline_rows), so short names give the bands the room."""
+    """The name beside a Link's timeline band, as typed (plain text): click to show that
+    Link, double-click to rename it. The Link on screen is drawn in a bold font. Its width is
+    set from the longest Link name (MainWindow._sync_timeline_rows), so short names give the
+    bands the room."""
     clicked = Signal()
     doubleClicked = Signal()
     menuRequested = Signal(object)      # QPoint, global: the Link's own actions
@@ -742,6 +748,7 @@ class _LinkBandLabel(QLabel):
         self.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.setContentsMargins(0, 0, 6, 0)
         self.setCursor(Qt.PointingHandCursor)
+        self.setTextFormat(Qt.PlainText)
         self.retheme()
 
     def retheme(self) -> None:
@@ -749,10 +756,14 @@ class _LinkBandLabel(QLabel):
         self.setStyleSheet(f"color: {VizTheme.TEXT};")
 
     def set_link(self, name: str, active: bool) -> None:
-        import html
-        shown = html.escape(self.fontMetrics().elidedText(name, Qt.ElideRight, self.width() - 10))
-        self.setText(f"<b>{shown}</b>" if active else shown)
-        self.setToolTip(f"{name}: click to show this Link, double-click to rename")
+        """Show `name`, elided to the width in the regular font, bold when `active`."""
+        font = self.font()
+        font.setBold(False)
+        shown = QFontMetrics(font).elidedText(name, Qt.ElideRight, self.width() - 10)
+        font.setBold(active)
+        self.setFont(font)
+        self.setText(shown)
+        self.setToolTip(plain.literal(f"{name}: click to show this Link, double-click to rename"))
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt signature
         if event.button() == Qt.LeftButton:
@@ -804,6 +815,13 @@ class _Forward:
         setattr(getattr(win, self._ctl), self._name, value)
 
 
+def _relay_note(window_ref, source: str, note: str) -> None:
+    """Emit `note` of `source` on the window `window_ref` names, if it still exists."""
+    win = window_ref()
+    if win is not None and isValid(win):
+        win._store_noted.emit(source, note)
+
+
 class MainWindow(QMainWindow):
     # True once the Qt event loop is running (set by app.main via a singleShot). Demo loads
     # go through the async worker+progress path only when it's live; before that (the __init__
@@ -813,6 +831,8 @@ class MainWindow(QMainWindow):
     # Emitted once the window has closed (its close accepted): app.main quits on it, so a
     # window still open elsewhere cannot keep the app running.
     closed = Signal()
+    # (source, note): a note a bound audio store adds after its build, from any thread.
+    _store_noted = Signal(str, str)
 
     # Per-Link state (see ui/link_state.py); `_session` is the property below.
     _audio_store = _PerLink()
@@ -876,12 +896,10 @@ class MainWindow(QMainWindow):
     _ws_source = _Forward("_workspace_ctl", "source")
     _link_spec = _Forward("_workspace_ctl", "link_spec")
     _link_view_prefs = _Forward("_workspace_ctl")
-    _apply_link_view_prefs = _Forward("_workspace_ctl")
     _ask_missing_capture = _Forward("_workspace_ctl")
     _keep_shown_views = _Forward("_workspace_ctl", "keep_shown_views")
     _window_view_state = _Forward("_workspace_ctl")
-    _apply_window_view_state = _Forward("_workspace_ctl")
-    _restore_window = _Forward("_workspace_ctl")
+    _put_window = _Forward("_workspace_ctl")
 
     def __init__(self, register_map: Optional[RegisterMap] = None) -> None:
         super().__init__()
@@ -900,7 +918,7 @@ class MainWindow(QMainWindow):
         self.resize(max(_w, 800), max(_h, 500))
         self.setDockNestingEnabled(True)
 
-        self._rmap = register_map or RegisterMap.load()
+        self._rmap = register_map or RegisterMap.default()
         self._theme_ctl = ThemeController(self)
         # The analysis's Links; the per-Link attributes read the active one's state, and
         # this idle state while there is none.
@@ -925,8 +943,13 @@ class MainWindow(QMainWindow):
         self._load_on_fail: Any = None
         self._load_kind = "open"
         self._load_redecode: Any = None        # (live Session, its fork) of a running re-decode
-        self._load_request: Any = None         # (session key, supersede key) of the running load
-        self._ssp_wanted: dict = {}            # {Session: the SSP row its latest request sets}
+        self._load_request: Optional[LoadRequest] = None    # the running load
+        self._waiting: list = []               # link_intent.Waiting actions, in the order asked
+        self._draining = False
+        self._output_dialogs = 0               # decode-reading actions running (_output_dialog)
+        self._landing_line: Optional[str] = None   # the status line the last landing wrote
+        self._landing_base: Optional[str] = None   # the user's line that landing appended to
+        self._line_at_landing = ""             # the status line as a landing began
         self._load_decode_started = False
         self._load_decode_done = False
         self._locate_ctl = LocateController(self)   # Locate Sub-Capture and its search
@@ -1010,6 +1033,7 @@ class MainWindow(QMainWindow):
         # title doubles as the live "N of M (active filters)" indicator.
         self._expr_dialog: Optional[_FilterExpressionDialog] = None
         self._expr_edit: Optional[QLineEdit] = None
+        self._expr_note: Optional[QLabel] = None    # why the expression is not applied
         self._expr_timer: Optional[QTimer] = None   # the filter debounce; built with the dialog
         # Sorted list of filter-accepted SOURCE rows, so _select_command_for_sample can
         # bisect to the nearest visible command instead of walking mapFromSource per row
@@ -1058,7 +1082,7 @@ class MainWindow(QMainWindow):
         self._central_stack = _CurrentPageStack()
         self._authoring = AuthoringPanel()
         self._authoring_ctl = AuthoringController(self)     # the panel's other requests
-        self._authoring.saveSvgRequested.connect(self.export_grid)
+        self._authoring.saveSvgRequested.connect(self.export_authored_grid)
         self._authoring.maximizeRequested.connect(self._toggle_viz_maximize)
         # Visualization page: the parameter panels on top, the placed bus grid as the
         # large canvas below. The grid
@@ -1213,8 +1237,9 @@ class MainWindow(QMainWindow):
 
         # A slim status bar: the one place the window says what it just did (opened a
         # file as a Link, set an offset, found no commit, re-decoded).
-        self._status = QLabel("")
+        self._status = plain.label("")          # names typed by the user, shown as typed
         self._status.setObjectName("statusText")
+        self._store_noted.connect(self._show_store_note)
         self._status.setTextInteractionFlags(Qt.TextSelectableByMouse)   # copyable
         bar = self.statusBar()
         bar.setSizeGripEnabled(False)
@@ -1249,13 +1274,19 @@ class MainWindow(QMainWindow):
         self._theme_ctl.follow_os_scheme()
 
         # No demo is decoded on entering the Bus Analyzer: it opens empty, with a pointer to
-        # Open Capture and the demos (_EmptyHint, _sync_empty_hints).
+        # Open Capture and the demos (EmptyHint, _sync_empty_hints).
 
         # The colour-caching views (notably the bus grid, whose palette constants are
         # captured at import — before app startup applies the saved palette) must be
         # rethemed once now, or they render with stale/default colours until the first
         # manual theme switch. ThemeController.apply rethemes + re-renders every view.
         self._theme_ctl.apply(self._theme_ctl.pref)
+
+        # What resolving the start-up register map found ($SWI3S_REGISTERS), shown once.
+        from ..import_notes import ImportNote
+        if register_map is None:
+            self.show_import_warnings(
+                [ImportNote("", n) for n in RegisterMap.default_notes()], "$SWI3S_REGISTERS")
 
     def _set_central_index(self, index: int) -> None:
         self._central_stack.setCurrentIndex(index)
@@ -1442,28 +1473,28 @@ class MainWindow(QMainWindow):
             return
         try:
             from AppKit import NSApp, NSUserDefaults
-            # Stop AppKit from re-inserting "Enter Full Screen" every time a menu opens;
-            # then drop any it has already added. The green title-bar button still toggles
-            # full screen.
-            NSUserDefaults.standardUserDefaults().setBool_forKey_(
-                False, "NSFullScreenMenuItemEverywhere")
-            main_menu = NSApp().mainMenu()
-            if main_menu is None:
-                return
-            for i in range(main_menu.numberOfItems()):
-                sub = main_menu.itemAtIndex_(i).submenu()
-                if sub is None:
-                    continue
-                for j in range(sub.numberOfItems() - 1, -1, -1):
-                    it = sub.itemAtIndex_(j)
-                    title = (it.title() or "")
-                    # "Enter/Exit Full Screen"; the localised action selector is
-                    # toggleFullScreen: — match either so we catch it regardless of title.
-                    if "Full Screen" in title or (
-                            it.action() is not None and "toggleFullScreen" in str(it.action())):
-                        sub.removeItemAtIndex_(j)
-        except Exception:  # noqa: BLE001 - PyObjC absent / AppKit shape differs
-            pass
+        except ImportError:                    # PyObjC absent
+            return
+        # Stop AppKit from re-inserting "Enter Full Screen" every time a menu opens;
+        # then drop any it has already added. The green title-bar button still toggles
+        # full screen.
+        NSUserDefaults.standardUserDefaults().setBool_forKey_(
+            False, "NSFullScreenMenuItemEverywhere")
+        main_menu = NSApp().mainMenu()
+        if main_menu is None:
+            return
+        for i in range(main_menu.numberOfItems()):
+            sub = main_menu.itemAtIndex_(i).submenu()
+            if sub is None:
+                continue
+            for j in range(sub.numberOfItems() - 1, -1, -1):
+                it = sub.itemAtIndex_(j)
+                title = (it.title() or "")
+                # "Enter/Exit Full Screen"; the localised action selector is
+                # toggleFullScreen: — match either so we catch it regardless of title.
+                if "Full Screen" in title or (
+                        it.action() is not None and "toggleFullScreen" in str(it.action())):
+                    sub.removeItemAtIndex_(j)
 
     # ---- visualization-mode authoring ----
 
@@ -1482,11 +1513,12 @@ class MainWindow(QMainWindow):
         self._remember_capture_dir(path, "timing")
         try:
             import json
+            self._timing_page.commit_pending()
             settings = self._timing_page.to_dict()
             write_whole(path, lambda f: json.dump(settings, f, indent=2), mode="w",
                         encoding="utf-8")
         except (OSError, TypeError, ValueError) as exc:
-            QMessageBox.critical(self, "Save timing settings", str(exc))
+            plain.critical(self, "Save timing settings", str(exc))
             return
         self._status.setText(f"Timing settings saved: {path}")
 
@@ -1498,29 +1530,23 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self._remember_capture_dir(path, "timing")
+        name = import_notes.source_name(path)
         try:
-            import json
-
             from .timing_view import _MAX_EXAMPLE_BYTES as cap
-            with open(path, "rb") as f:
-                raw = f.read(cap + 1)
-            if len(raw) > cap:
-                raise ValueError(f"the file is larger than {cap >> 10} KiB")
-            data = json.loads(raw.decode("utf-8-sig"))     # a byte-order mark is read
+            text, read_notes = untrusted.read_text_file(path, cap, source=name,
+                                                        what="timing settings")
+            data, _ = untrusted.loads(text, source=name, max_chars=cap)
             if not isinstance(data, dict):
                 raise ValueError("not a timing-settings object")
-        except (OSError, ValueError, RecursionError) as exc:
-            QMessageBox.warning(self, "Open timing settings", f"Couldn't read that file: {exc}")
+        except (OSError, ValueError) as exc:
+            plain.warning(self, "Open timing settings", f"Couldn't read that file: {exc}")
             return
         if self._mode_mgr.current() != TIMING:
             self._mode_mgr.switch_to(TIMING)
-        name = import_notes.source_name(path)
         with self.reporting_import(name):
-            try:
-                self._timing_page.set_from_dict(data, source=name)
-            except (TypeError, ValueError, OverflowError) as exc:
-                import_notes.warn(name, f"the timing settings could not be applied: {exc}")
-                return
+            for msg in read_notes:
+                import_notes.warn(name, msg)
+            self._timing_page.set_from_dict(data, source=name)
             self._status.setText(f"Timing settings loaded: {path}")
 
     def _build_grid_pane(self) -> QWidget:
@@ -1703,7 +1729,7 @@ class MainWindow(QMainWindow):
         export_csv = analyzer.addAction("&Export Visualizer CSV…",
                                         self._for_group("grid", self.export_grid_csv))
         grid_image = analyzer.addAction("Export Bus Grid &Image…",
-                                        self._for_group("grid", lambda: self.export_grid(self._grid_view)))
+                                        self._for_group("grid", self.export_bus_grid))
         to_viz = analyzer.addAction("View Bus Grid in Visuali&zer",
                                     self._for_group("grid", self.open_grid_in_visualizer))
         self._file_analyzer_menu = analyzer
@@ -1715,7 +1741,7 @@ class MainWindow(QMainWindow):
         open_viz = visualizer.addAction("&Open Visualizer CSV…", self._authoring_ctl.open_csv)
         save_viz = visualizer.addAction("&Save Visualizer CSV…", self._authoring_ctl.save_csv)
         visualizer.addSeparator()
-        visualizer.addAction("Export Grid &Image…", lambda: self.export_grid(self._viz_grid))
+        visualizer.addAction("Export Grid &Image…", self.export_authored_grid)
         visualizer.addAction("Export Bus &Model (JSON)…",
                              self._authoring_ctl.export_bus_model_json)
 
@@ -1976,11 +2002,11 @@ class MainWindow(QMainWindow):
                     "No capture open.\n\nFile ▸ Open Capture… (Ctrl+O) opens one; "
                     "File ▸ Open Demo Capture has a synthetic bus to explore.")
             short = "No capture open"
-            self._empty_hints = [_EmptyHint(self._cmd_view.viewport(), what)] + [
-                _EmptyHint(target, short) for target in (
+            self._empty_hints = [EmptyHint(self._cmd_view.viewport(), what)] + [
+                EmptyHint(target, short) for target in (
                     self._grid_view, self._raw_view, self._audio_view,
                     self._symbol_view.viewport(), self._sample_view.table_viewport(),
-                    self._eye_view)]
+                    self._eye_view, self._pair_view.viewport())]
         for hint in self._empty_hints:
             hint.setVisible(not loaded)
             if not loaded:
@@ -1995,15 +2021,12 @@ class MainWindow(QMainWindow):
     def show_user_guide(self) -> None:
         """Help ▸ User Guide: the shipped docs/USER_GUIDE.md, rendered in a window that
         can stay open beside the app."""
-        here = pathlib.Path(getattr(sys, "_MEIPASS", pathlib.Path(__file__).resolve().parents[2]))
-        path = here / "docs" / "USER_GUIDE.md"
-        if not path.is_file():                  # an installed copy: <prefix>/share/swi3s-studio/docs
-            installed = pathlib.Path(sys.prefix, "share", "swi3s-studio", "docs", "USER_GUIDE.md")
-            if installed.is_file():
-                path = installed
-        if not path.is_file():
-            QMessageBox.information(self, "User Guide", f"The User Guide was not found at {path}.")
+        found = data_file("docs/USER_GUIDE.md")
+        if found is None:
+            QMessageBox.information(self, "User Guide", "The User Guide, docs/USER_GUIDE.md, is "
+                                    "not where the app was installed.")
             return
+        path = pathlib.Path(found)
         if self._guide is None:
             from PySide6.QtWidgets import QTextBrowser
             # A window of the main window's, closed with it (closeEvent), so it cannot keep
@@ -2161,7 +2184,8 @@ class MainWindow(QMainWindow):
             dlg = _FilterExpressionDialog(self)
             lay = QVBoxLayout(dlg)
             lay.addWidget(QLabel("Filter commands (substring; and / or / parentheses):"))
-            self._expr_edit = QLineEdit()
+            self._expr_edit = QLineEdit(self._cmd_proxy.filter_text()
+                                        or self._cmd_proxy.refused_text)
             self._expr_edit.setMinimumWidth(360)
             # DEBOUNCED, not applied per character. Every set_text invalidates the proxy
             # filter, which re-tests EVERY source row; the first sweep after a model reset
@@ -2175,6 +2199,9 @@ class MainWindow(QMainWindow):
             # Enter applies immediately, without waiting for the debounce.
             self._expr_edit.returnPressed.connect(self._apply_expr_filter)
             lay.addWidget(self._expr_edit)
+            self._expr_note = plain.label(self._cmd_proxy.refusal)
+            self._expr_note.setWordWrap(True)
+            lay.addWidget(self._expr_note)
             row = QHBoxLayout()
             row.addStretch(1)
             clr = QPushButton("Clear")
@@ -2198,7 +2225,14 @@ class MainWindow(QMainWindow):
         timer = self._expr_timer
         if timer is not None:
             timer.stop()
-        self._cmd_proxy.set_text(self._expr_edit.text())
+        try:
+            self._cmd_proxy.set_text(self._expr_edit.text())
+        except FilterError as e:
+            if self._expr_note is not None:
+                self._expr_note.setText(f"{e} The filter in use is unchanged.")
+            return
+        if self._expr_note is not None:
+            self._expr_note.setText("")
         self._on_command_filter_changed()
 
     def _clear_all_filters(self) -> None:
@@ -2517,7 +2551,7 @@ class MainWindow(QMainWindow):
             groups = [g for g in groups if not g[0].startswith("Timing Calculator (")]
         html = []
         for title, rows in groups:
-            html.append(f"<p style='margin-bottom:2px;'><b>{title}</b></p>"
+            html.append(f"<p style='margin-bottom:2px;'><b>{escape(title)}</b></p>"
                         "<table cellpadding='2' style='margin-left:8px;'>")
             for keys, desc in rows:
                 html.append(f"<tr><td><code>&nbsp;{escape(keys)}&nbsp;</code></td>"
@@ -2541,10 +2575,12 @@ class MainWindow(QMainWindow):
 
     def show_timeline_legend(self) -> None:
         """Explain the timeline ribbon's colours/shapes (also surfaced on hover)."""
+        from html import escape
+
         from .timeline import _LC_SECTION_PALETTE_IDX, MARK_LEGEND, _lc_section_color
         rows = "".join(
             f"<tr><td><span style='color:{c.name()}; font-size:18px;'>&#9632;</span>"
-            f"</td><td><b>&nbsp;{name}</b></td><td>&nbsp;— {meaning}</td></tr>"
+            f"</td><td><b>&nbsp;{escape(name)}</b></td><td>&nbsp;— {escape(meaning)}</td></tr>"
             for name, c, meaning in MARK_LEGEND)
         # Link-control sub-phase colours (drawn as bands within the §5.1.2 bring-up).
         lc_meaning = {
@@ -2558,7 +2594,8 @@ class MainWindow(QMainWindow):
         }
         lc_rows = "".join(
             f"<tr><td><span style='color:{_lc_section_color(name).name()}; font-size:18px;'>"
-            f"&#9632;</span></td><td><b>&nbsp;{name}</b></td><td>&nbsp;— {meaning}</td></tr>"
+            f"&#9632;</span></td><td><b>&nbsp;{escape(name)}</b></td>"
+            f"<td>&nbsp;— {escape(meaning)}</td></tr>"
             for name, meaning in lc_meaning.items() if name in _LC_SECTION_PALETTE_IDX)
         self._info_box(
             "Timeline Marks",
@@ -2815,11 +2852,12 @@ class MainWindow(QMainWindow):
         is destroyed while still running (Qt aborts the process on that) and no scan
         outlives the window. Once the close is accepted, close every Link's Session and
         every dropped one still waiting (Session.close), removing their on-disk results."""
-        try:
-            for v in self._audio_lanes.views:
+        for v in self._audio_lanes.views:
+            try:
                 v.hard_stop()
-        except Exception:  # noqa: BLE001 - never block window close on teardown
-            pass
+            except Exception:  # noqa: BLE001 - a view that cannot stop does not keep the window
+                logger.exception("Audio playback did not stop at close")
+        link_intent.drop_waiting(self, "the window closed")
         self.join_worker_threads()
         _PaneTouchFilter.need(self, False)     # a closed window touches no panes
         guide = self._guide
@@ -2929,7 +2967,7 @@ class MainWindow(QMainWindow):
             with import_notes.collect() as ws_notes:
                 ws = demo_workspace(key, _demo_samples())
         except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, "Open Demo Capture failed", str(exc))
+            plain.critical(self, "Open Demo Capture failed", str(exc))
             return
         name = DEMO_WORKSPACES[key]
         if MainWindow._event_loop_live:
@@ -2951,28 +2989,11 @@ class MainWindow(QMainWindow):
     # "capture/last_dir_<mode>"; the legacy unscoped "capture/last_dir" seeds the
     # analyzer's while its own key is unset.
     def _last_capture_dir(self, mode: str = "analyzer") -> str:
-        """The directory of the last-opened file for `mode` ("analyzer" |
-        "visualizer" | "timing"), persisted across launches. Visualizer defaults to
-        ./visualizer_examples (relative to the cwd) when nothing is stored yet;
-        Analyzer and Timing default to empty (Analyzer falls back to the legacy shared
-        key, then empty)."""
-        settings = QSettings()
-        key = f"capture/last_dir_{mode}"
-        stored = settings.value(key, "", type=str)
-        if stored:
-            return stored
-        if mode == "analyzer":
-            return settings.value("capture/last_dir", "", type=str)   # legacy shared key
-        if mode == "visualizer":
-            return os.path.join(os.getcwd(), "visualizer_examples")
-        return ""
+        """The folder of the last file for `mode` (`save_path.last_folder`)."""
+        return last_folder(mode)
 
     def _remember_capture_dir(self, path: str, mode: str = "analyzer") -> None:
-        if path:
-            # A directory picker (audio export) hands back the dir itself; a file
-            # picker hands back a file whose parent is the dir to remember.
-            d = path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
-            QSettings().setValue(f"capture/last_dir_{mode}", d)
+        remember_folder(mode, path)
 
     def open_visualizer_config(self) -> None:
         """Decode ▸ Import Visualizer CSV: pick a config (a CSV file or the current
@@ -3001,15 +3022,14 @@ class MainWindow(QMainWindow):
         # File source: normalise (upgrade legacy/v2.0), then update and/or compare.
         from ..ingest import visualizer_csv
         # A digital capture CSV (Time, ch0, ch1) also ends in .csv but is NOT a Visualizer
-        # config: imposing it would seed an empty config. visualizer_csv.looks_like_config
+        # config: imposing it would seed an empty config. visualizer_csv.is_config_file
         # is the test ingest.probe uses to refuse a config as a capture.
         try:
-            with open(dlg.path, encoding="utf-8-sig", errors="replace") as f:
-                head = [next(f, "") for _ in range(40)]
-        except OSError as exc:
-            QMessageBox.warning(self, "Import Visualizer CSV", f"Couldn't read that file: {exc}")
+            is_config = visualizer_csv.is_config_file(dlg.path)
+        except (OSError, ValueError) as exc:
+            plain.warning(self, "Import Visualizer CSV", f"Couldn't read that file: {exc}")
             return
-        if not visualizer_csv.looks_like_config(head):
+        if not is_config:
             QMessageBox.warning(
                 self, "Import Visualizer CSV",
                 "That CSV isn't a Visualizer config (no AppVersion / *_REG / NumColumns "
@@ -3020,31 +3040,21 @@ class MainWindow(QMainWindow):
         # re-reads the CSV on the worker, which reports them, so they are shown once.
         try:
             with import_notes.collect() as found:
-                cfg_path = visualizer_csv.normalized_path(dlg.path)
-                if not dlg.do_update:
-                    visualizer_csv.report_csv_warnings(cfg_path, dlg.path)
+                text = visualizer_csv.config_csv_text(dlg.path)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Import Visualizer CSV", f"Couldn't read that CSV: {exc}")
+            plain.warning(self, "Import Visualizer CSV", f"Couldn't read that CSV: {exc}")
             return
         self._remember_capture_dir(dlg.path)
-        # `cfg_path` is only for the (synchronous) compare read; the update path re-reads
-        # the ORIGINAL dlg.path (Session.apply_config_csv re-normalizes and owns its own
-        # temp, for persistence). So if normalized_path upgraded a legacy/v2.0 CSV into a
-        # temp here, remove it afterwards rather than leaking one per open.
-        try:
-            if dlg.do_compare:
-                self._run_compare(cfg_path)
-            if dlg.do_update:
-                self._apply_config_csv_path(dlg.path)
-            else:
-                self.show_import_warnings(found)
-        finally:
-            if cfg_path != dlg.path:
-                try:
-                    os.remove(cfg_path)
-                except OSError:
-                    pass
+        # The compare reads the text read here; an update reads the file again on the
+        # worker (Session.apply_config_csv), which reports its notes there.
+        if dlg.do_compare:
+            self._run_compare(text)
+        if dlg.do_update:
+            self._apply_config_csv_path(dlg.path)
+        else:
+            self.show_import_warnings(found)
 
+    @when_idle("Import Visualizer CSV")
     def _apply_config_csv_path(self, csv: str) -> None:
         """Impose a Visualizer config CSV on the ALREADY-OPEN capture (no reopen): re-decode
         with it AND seed the bus grid + register map from it (Provenance.CSV — "CSV Import"),
@@ -3069,11 +3079,13 @@ class MainWindow(QMainWindow):
         concerns = []
         cap_cols = int((s.column_count_at(int(cursor)) if scoped
                         else getattr(s, "column_count", 0)) or 0)
+        # A CSV that does not read (OSError, ValueError) raises no prompt: the Session's
+        # import refuses it and the re-decode reports why.
         try:
             with import_notes.collect():      # the re-decode reports this CSV's warnings
                 cfg = self._authoring_ctl.config_from_csv(csv)
-        except Exception:                     # noqa: BLE001 — unreadable CSV is
-            cfg = None                        # reported by the caller, not here
+        except (OSError, ValueError):
+            cfg = None
         where = (f"region {sect + 1} of {regions} ({s.region_label(sect)})" if scoped
                  else "the capture")
         if cfg is not None and cap_cols > 0:
@@ -3098,25 +3110,18 @@ class MainWindow(QMainWindow):
                     f"{whose}'s decoded width of {cap_cols}: {names}. They will not "
                     "be placed, and the grid will come back without them.")
         if concerns:
-            resp = QMessageBox.warning(
+            resp = plain.warning(
                 self, "Import Visualizer CSV",
                 "\n\n".join(concerns) + f"\n\nImpose it on {where} anyway?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if resp != QMessageBox.Yes:
                 return
 
-        def apply(s, p=csv, at=cursor):
-            if scoped:
-                s.apply_config_csv_at(int(at), p)
-            else:
-                s.apply_config_csv(p)
-            return s
-
         rest = " The other regions decode as the wire says." if scoped else ""
-        self._redecode_preserving(
-            apply, f"Imposed {os.path.basename(csv)} on {where} "
-                   f"(grid + register map from CSV; re-decoded).{rest}",
-            session=s, supersede=("csv", sect) if scoped else None)
+        self._request_redecode(
+            s, {("config_csv", sect if scoped else None): csv},
+            f"Imposed {os.path.basename(csv)} on {where} "
+            f"(grid + register map from CSV; re-decoded).{rest}")
 
     @_on_grid_link
     def _on_dp_key_clicked(self, device: int, dp: int) -> None:
@@ -3175,6 +3180,7 @@ class MainWindow(QMainWindow):
         act.setText(f"&Remove {menu_text(os.path.basename(path))} from This Region" if path
                     else "&Remove Region's Visualizer CSV")
 
+    @when_idle("Remove Region's Visualizer CSV")
     def remove_region_csv(self) -> None:
         """Decode ▸ Remove … from This Region: drop the config CSV imported into the region
         under the cursor (Session.apply_config_csv_at with no path) and re-decode, so the
@@ -3188,16 +3194,12 @@ class MainWindow(QMainWindow):
             self._status.setText("The region under the playhead has no imported CSV.")
             return
         sect = s.segment_index_for_sample(int(sample))
+        self._request_redecode(
+            s, {("config_csv", sect): None},
+            f"Removed {os.path.basename(path)} from region {sect + 1} "
+            f"({s.region_label(sect)}; re-decoded as the wire says).")
 
-        def apply(_s, smp=sample):
-            _s.apply_config_csv_at(int(smp), None)
-            return _s
-
-        self._redecode_preserving(
-            apply, f"Removed {os.path.basename(path)} from region {sect + 1} "
-                   f"({s.region_label(sect)}; re-decoded as the wire says).",
-            supersede=("csv", sect))
-
+    @when_idle("Force Column Count")
     def force_column_count(self) -> None:
         """Decode ▸ Force Column Count: pin the bus column count for the config
         region under the cursor, and re-decode.
@@ -3215,13 +3217,9 @@ class MainWindow(QMainWindow):
         current = int(s.forced_column_sections.get(sect, 0))
         wire = int(s.column_count_at(int(sample)))
         n_regions = max(1, len(s.segments))
-        # Offer the imported config CSV's width as the default when there is one.
-        csv_cols = 0
-        try:
-            if s.config_csv:
-                csv_cols = int(s.config_dataports_at(None).get("num_columns", 0)) + 1
-        except Exception:  # noqa: BLE001 - a bad/partial CSV must not block the dialog
-            csv_cols = 0
+        # Offer the column count the imported config CSV is decoded at as the default; a CSV
+        # that no longer reads, or states no count, offers none.
+        csv_cols = s.config_csv_column_count()
         default = current or csv_cols or wire
         val, ok = QInputDialog.getInt(
             self, "Force Column Count",
@@ -3234,20 +3232,16 @@ class MainWindow(QMainWindow):
         if not ok:
             return
         if val and not _MIN_COLUMNS <= val <= _MAX_COLUMNS:
-            QMessageBox.warning(self, "Force Column Count",
+            plain.warning(self, "Force Column Count",
                                 f"{val} is not a legal column count "
                                 f"({_MIN_COLUMNS}–{_MAX_COLUMNS}).")
             return
 
-        def apply(_s, smp=sample, v=val):
-            _s.force_column_count_at(int(smp), int(v))
-            return _s
-
         label = s.region_label(sect)
-        self._redecode_preserving(
-            apply, f"Region {sect + 1} ({label}) pinned to {val} columns (re-decoded)." if val
-            else f"Region {sect + 1} ({label}) pin removed (re-decoded).",
-            session=s, supersede=("columns", sect))
+        self._request_redecode(
+            s, {("forced_columns", sect): int(val)},
+            f"Region {sect + 1} ({label}) pinned to {val} columns (re-decoded)." if val
+            else f"Region {sect + 1} ({label}) pin removed (re-decoded).")
 
     def open_capture(self, config_csv: str = "", caption: str = "",
                      prefer_add: bool = False) -> None:
@@ -3272,21 +3266,18 @@ class MainWindow(QMainWindow):
         try:
             pr = self._probe_files(paths)
         except saleae_binary.UnsupportedSaleaeVersion as exc:
-            QMessageBox.warning(self, "Unsupported format", str(exc))
+            plain.warning(self, "Unsupported format", str(exc))
             return
         except Exception as exc:  # noqa: BLE001 - surface a file that is not a capture
-            QMessageBox.warning(self, "Open Capture", str(exc))
+            plain.warning(self, "Open Capture", str(exc))
             return
         if pr is None:
             return                          # the window began closing while it was read
         if len(pr.channels) < 2:
-            QMessageBox.warning(self, "Open Capture",
+            plain.warning(self, "Open Capture",
                                 f"{pr.name}: fewer than two channels to use as clock and data.")
             return
-        try:
-            budget = saleae_sal.memory_budget()
-        except Exception:  # noqa: BLE001 - no budget: the dialog shows no fit verdict
-            budget = 0
+        budget = saleae_sal.memory_budget()
         dlg = OpenCaptureDialog(pr, [link.name for link in self._links], self,
                                 prefer_add=prefer_add and len(self._links) > 0,
                                 budget_bytes=budget,
@@ -3342,9 +3333,7 @@ class MainWindow(QMainWindow):
         on one timeline; the first with the dialog's kind (replace, or add), the rest added
         once it has LOADED, so a failure does not leave half of this file's Links on top of
         the analysis that was open. Each Link gets its name, and when adding, the offset."""
-        rate = req.sample_rate_hz or int(pr.sample_rate_hz or 0)
-        # The window goes to the loader in seconds: only the loaded capture knows its rate
-        # (a complementary CSV pair loads at its DLV rate, not the probe's).
+        # The window goes to the loader in seconds: only the loaded capture knows its rate.
         window = req.window_s
         kind = "add" if req.add else "open"
         # The offset places the FILE's time zero; a window is rebased to its own start, so
@@ -3357,19 +3346,21 @@ class MainWindow(QMainWindow):
             k = pr.kind
             if k == "sal":
                 return lambda **kw: Session.from_sal(
-                    pr.paths[0], link.clock, link.data, auto_clock=link.auto_clock,
+                    pr.paths[0], link.clock, link.data, req.sample_rate_hz or 0,
+                    auto_clock=link.auto_clock,
                     window_s=window, register_map=rmap, config_csv=config_csv, **kw)
             if k == "digital_csv":
                 return lambda **kw: Session.from_digital_csv(
-                    pr.paths[0], link.clock, link.data, window_s=window, register_map=rmap,
-                    config_csv=config_csv, **kw)
+                    pr.paths[0], link.clock, link.data, req.sample_rate_hz or 0,
+                    window_s=window, register_map=rmap, config_csv=config_csv, **kw)
             if k == "vcd":
                 return lambda **kw: Session.from_vcd(
                     pr.paths[0], link.clock, link.data, auto_clock=link.auto_clock,
                     window_s=window, register_map=rmap, config_csv=config_csv, **kw)
             if k == "saleae_binary":
                 return lambda **kw: Session.from_saleae_binary(
-                    link.clock, link.data, rate, window_s=window, register_map=rmap,
+                    link.clock, link.data, req.sample_rate_hz or None, window_s=window,
+                    register_map=rmap,
                     config_csv=config_csv, **kw)
             if k == "wfm":
                 return lambda **kw: Session.from_wfm(
@@ -3427,6 +3418,7 @@ class MainWindow(QMainWindow):
 
 
 
+    @when_idle("Export Capture")
     def export_capture(self) -> None:
         """File ▸ Export Capture… (Analyzer): one dialog to pick the format (.sal /
         .bin / .csv), which signals + their names, the range (whole capture, or a
@@ -3442,7 +3434,7 @@ class MainWindow(QMainWindow):
         clk_name, dat_name = ("DP", "DN") if sess.is_dlv else ("SW_CLK", "SW_DATA")
         dlg = CaptureExportDialog(sess, default_dir=self._last_capture_dir("analyzer"),
                                   clock_name=clk_name, data_name=dat_name,
-                                  default_name=f"capture{self._link_stem()}", parent=self)
+                                  default_name=f"capture{self._stem()}", parent=self)
         dlg.setWindowTitle(self._titled(dlg.windowTitle()))
         link = self._link_title()
         if dlg.exec() != QDialog.Accepted:
@@ -3470,7 +3462,7 @@ class MainWindow(QMainWindow):
                                 include_clock=clk_on, include_data=dat_on, sample_range=rng)
                 wrote = path
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "Export failed", str(exc))
+            plain.critical(self, "Export failed", str(exc))
             return
         finally:
             QApplication.restoreOverrideCursor()
@@ -3510,7 +3502,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _load_async(self, factory, after=None, kind=None, session=None,
-                    on_fail=None, supersede=None, _queued: bool = False) -> None:
+                    on_fail=None, *, sets=None, holds_audio_view: bool = False,
+                    status: str = "", before=None, _queued: bool = False) -> None:
         """Build a Session via `factory()` (the heavy decode + audio store) on a
         worker thread, showing an indeterminate busy dialog so the UI stays
         responsive. On success runs load_session + optional `after(session)` on the
@@ -3521,46 +3514,50 @@ class MainWindow(QMainWindow):
         Link's session. A re-decode's `factory(fork)` takes the `Session.fork()` made when
         the decode starts, changes and returns it; the GUI keeps reading the live session
         meanwhile, and `Session.adopt` takes the fork back on the GUI thread before
-        load_session. If a decode is already running the request is queued, and
-        a queued request is superseded only by one that makes it pointless: any open
-        supersedes everything, a re-decode with a `supersede` key supersedes earlier
-        re-decodes of the SAME session with an equal key (they set the same thing, so the
-        latest wins), a re-decode without one supersedes nothing, and an added Link is
-        never dropped by anything but an open. An open also cancels the
-        running decode unless that is a re-decode, and the open starts once the cancel
-        lands. A superseded or cancelled request settles with neither `after` nor
-        `on_fail`. A re-decode is of the active Link's session unless `session` names
-        another Link's. `on_fail()` runs if the decode fails, so a caller sequencing several
-        loads can carry on or stop."""
+        load_session. `sets` is what a re-decode sets (`link_intent.LoadRequest`). While a
+        decode runs, or a decode-reading action runs (`_output_dialog`), the request is
+        queued, and a queued request is superseded only by one that makes it pointless:
+        any open supersedes everything, a re-decode supersedes a queued re-decode of the
+        same session whose inputs it all sets (`LoadRequest.supersedes`), and an added Link
+        is never dropped by anything but an open. An open also cancels the running decode
+        unless that is a re-decode, and the open starts once the cancel lands. A
+        superseded or cancelled request settles with neither `after` nor `on_fail`. A
+        re-decode is of the active Link's session unless `session` names another Link's.
+        `on_fail()` runs if the decode fails, so a caller sequencing several loads can
+        carry on or stop; `before()` runs as it lands, before the window changes."""
         kind = kind or "open"
         if kind == "open" and not _queued:
-            # Counted when an open is ASKED FOR, once: a queued one comes back through here
-            # to start (_run_pending_load), and counting it again would make its own
-            # follow-on Links look superseded (_after_open).
+            # Counted when an open is ASKED FOR, once: a queued one starts through
+            # _start_load, so its own follow-on Links are not taken as superseded.
             self._open_gen += 1
         key = (session if session is not None else self._session) if kind == "redecode" else None
         if kind == "redecode" and key is None:
             raise ValueError("a re-decode needs a session to re-decode")
-        if self._load_thread is not None:
+        req = LoadRequest(factory, after, kind, key, on_fail, dict(sets or {}),
+                          holds_audio_view, status, self._status.text(), before)
+        if self._load_thread is not None or self._output_dialogs:
             pending = list(self._load_pending or [])
             if kind == "open":
                 pending = []
-                if self._load_kind != "redecode" and self._load_worker is not None:
+                if (self._load_thread is not None and self._load_kind != "redecode"
+                        and self._load_worker is not None):
                     # An open replaces the analysis, so the decode of a capture or a Link
                     # that would be replaced is cancelled. A running re-decode is left to
                     # finish, and the open starts after it.
                     self._load_worker.cancel()
                     self._load_dlg.setLabelText("Cancelling the decode…")
-            elif kind == "redecode" and supersede is not None:
-                pending = [r for r in pending
-                           if not (r[2] == "redecode" and r[3] is key
-                                   and len(r) > 5 and r[5] == supersede)]
-            self._load_pending = pending + [(factory, after, kind, key, on_fail, supersede)]
+            pending = [r for r in pending if not req.supersedes(r)]
+            self._load_pending = pending + [req]
             return
-        self._load_after = after
+        self._start_load(req)
+
+    def _start_load(self, req: LoadRequest) -> None:
+        """Start `req` on a worker thread (see _load_async)."""
+        factory, kind, key = req.factory, req.kind, req.session
+        self._load_after = req.after
         self._load_kind = kind
-        self._load_on_fail = on_fail
-        self._load_request = (key, supersede)
+        self._load_on_fail = req.on_fail
+        self._load_request = req
         self._load_redecode = None
         if kind == "redecode":
             # Forked here, on the GUI thread, when the decode starts: a queued re-decode
@@ -3632,20 +3629,17 @@ class MainWindow(QMainWindow):
         decoder = getattr(worker, "decoder", None)
         if decoder is None:
             return                                    # not yet past decoder_ready
-        try:  # never let a progress poll break the load
-            total = int(getattr(decoder, "total_uis", 0) or 0)
-            done = int(getattr(decoder, "progress_uis", 0) or 0)
-            if total > 0:
-                # total_uis/progress_uis are 64-bit and QProgressDialog takes 32-bit ints,
-                # so the bar runs on a fixed 0..1000 permille scale. The bar alone shows
-                # progress; the label keeps its phase string.
-                if dlg.maximum() != 1000:
-                    dlg.setRange(0, 1000)
-                dlg.setValue(min(1000, int(1000 * done / total)))
-            elif dlg.maximum() != 0:
-                dlg.setRange(0, 0)                      # unknown total => indeterminate
-        except Exception:  # noqa: BLE001 - never let a progress poll break the load
-            return
+        total = int(getattr(decoder, "total_uis", 0) or 0)
+        done = int(getattr(decoder, "progress_uis", 0) or 0)
+        if total > 0:
+            # total_uis/progress_uis are 64-bit and QProgressDialog takes 32-bit ints,
+            # so the bar runs on a fixed 0..1000 permille scale. The bar alone shows
+            # progress; the label keeps its phase string.
+            if dlg.maximum() != 1000:
+                dlg.setRange(0, 1000)
+            dlg.setValue(min(1000, int(1000 * done / total)))
+        elif dlg.maximum() != 0:
+            dlg.setRange(0, 0)                      # unknown total => indeterminate
 
     def _finish_load(self) -> None:
         # Idempotent: a queued done/failed signal can be delivered after
@@ -3694,11 +3688,29 @@ class MainWindow(QMainWindow):
             self._load_pending = None     # window is going away; don't spawn a thread
             return
         pending = list(self._load_pending or [])
-        if pending:
-            factory, after, kind, key, on_fail, *rest = pending.pop(0)
+        if pending and self._load_thread is None and not self._output_dialogs:
+            req = pending.pop(0)
             self._load_pending = pending
-            self._load_async(factory, after, kind, session=key, on_fail=on_fail,
-                             supersede=rest[0] if rest else None, _queued=True)
+            self._start_load(req)
+        timers.after(0, self, self._drain_waiting)
+
+    def _drain_waiting(self) -> None:
+        """Run the actions waiting for the decode to settle (link_intent.drain); posted
+        after a load settles, so a dialog it opens never nests inside the landing."""
+        if not self._closing:
+            link_intent.drain(self)
+
+    @contextlib.contextmanager
+    def _output_dialog(self):
+        """While a decode-reading action runs, no load starts: a request it makes is queued
+        and starts when it ends."""
+        self._output_dialogs += 1
+        try:
+            yield
+        finally:
+            self._output_dialogs -= 1
+            if not self._output_dialogs and self._load_thread is None and self._load_pending:
+                self._run_pending_load()
 
     def _on_load_done(self, session, store, extras) -> None:
         if self._closing:
@@ -3736,6 +3748,12 @@ class MainWindow(QMainWindow):
         # decode-failure path does.
         kind = self._load_kind
         views_built = False
+        held = self._hold_view(self._load_request)
+        if self._load_request is not None and self._load_request.before is not None:
+            self._load_request.before()
+        self._line_at_landing = self._status.text()    # before the landing's own writes
+        if kind == "open":
+            link_intent.drop_waiting(self, "a capture was opened")
         try:
             if kind == "redecode":
                 session = self._adopt_redecode(session)
@@ -3751,7 +3769,8 @@ class MainWindow(QMainWindow):
                     # A re-decode lands in whatever mode the user is in; an open or an
                     # added Link brings them to Analysis.
                     self.load_session(session, store, extras=extras, add_link=kind == "add",
-                                      switch_mode=kind != "redecode")
+                                      switch_mode=kind == "open" or (
+                                          kind == "add" and not self._workspace_ctl.opening()))
                 except Exception:
                     # The request must still settle, or a workspace waiting on it never
                     # applies its saved state to the Links that did load. If the session
@@ -3765,6 +3784,8 @@ class MainWindow(QMainWindow):
                 views_built = True
                 if kind == "redecode":
                     session.release_replaced()   # the panes show the adopted decode now
+                    if held is not None and session is self._session:
+                        held()
                 try:
                     if after is not None:
                         after(session)
@@ -3778,7 +3799,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
             what = (f"The capture loaded, but a step after it failed: {exc}" if views_built
                     else f"The capture decoded but the views failed to load: {exc}")
-            QMessageBox.critical(self, "Load failed", what)
+            plain.critical(self, "Load failed", what)
         finally:
             self._finish_load()
         self._run_pending_load()
@@ -3814,7 +3835,7 @@ class MainWindow(QMainWindow):
         title = "Re-decode failed" if self._load_kind == "redecode" \
             else "Open failed"
         self._finish_load()
-        QMessageBox.critical(self, title, message)
+        plain.critical(self, title, message)
         if on_fail is not None:
             on_fail()
         self._run_pending_load()
@@ -3837,6 +3858,10 @@ class MainWindow(QMainWindow):
         prev = self._status.text().strip()
         self._status.setText(f"{prev}  {line}" if prev else line)
         return dlg
+
+    def _show_store_note(self, source: str, note: str) -> None:
+        """Show a note an audio store added after its build as an import warning of `source`."""
+        self.show_import_warnings([import_notes.ImportNote(source, note)])
 
     def import_warning_dialogs(self) -> list:
         """The Import warnings windows now open, oldest first."""
@@ -3950,10 +3975,12 @@ class MainWindow(QMainWindow):
         self._status.setText(f"{name}: {proc.describe()}" if proc and not proc.is_identity()
                              else f"{name}: Filter & Gain reverted")
 
-    def edit_stream_processing(self, device: int, dp: int, link: Optional[int] = None) -> None:
-        """Audio ▸ a stream's right-click ▸ Filter & Gain…"""
+    @when_idle("Filter & Gain", bind=_bind_stream)
+    def edit_stream_processing(self, device: int, dp: int, target=None) -> None:
+        """Audio ▸ a stream's right-click ▸ Filter & Gain… on the stream of `target`, the
+        Session of the Link it was asked on (`_bind_stream`; callers pass `link`)."""
         from .audio_process_dialog import StreamProcessingDialog
-        i = self._pane_link.get("bottom", -1) if link is None else int(link)
+        i = self._links.index_of(target) if target is not None else -1
         st = self._bottom_link_state(i)
         if st is None or st.audio_store is None:
             return
@@ -4319,7 +4346,8 @@ class MainWindow(QMainWindow):
 
     def set_link_offset_dialog(self) -> None:
         """Set Time Offset… (a Link's timeline label): the active Link's offset, in a unit of
-        the user's choice."""
+        the user's choice. OK sets the value typed; with no value typed it keeps the offset
+        exactly, past the box's ±1000 s too."""
         if len(self._links) < 2:
             return
         idx = self._links.active_index
@@ -4327,8 +4355,8 @@ class MainWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("Set Link Time Offset")
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel(f"Where {link.name}'s capture starts, in the time all Links "
-                             f"share (positive = later):"))
+        lay.addWidget(plain.label(f"Where {link.name}'s capture starts, in the time all "
+                                  f"Links share (positive = later):"))
         row = QHBoxLayout()
         value = QDoubleSpinBox()
         value.setDecimals(6)                             # µs, the first unit: 1 ps
@@ -4339,16 +4367,24 @@ class MainWindow(QMainWindow):
         value.setValue(link.offset_ps / self._OFFSET_UNITS[0][1])
         # Changing the unit re-expresses the SAME offset in it (5 µs -> 5000 ns), so the
         # unit is a way of reading the number, not a silent 1000x change to it.
-        shown = {"unit": 0}
+        shown = {"unit": 0, "typed": False, "converting": False}
 
         def on_unit(i: int) -> None:
             ps = value.value() * self._OFFSET_UNITS[shown["unit"]][1]
             shown["unit"] = i
+            shown["converting"] = True
             # Exactly enough decimals for 1 ps in this unit (10**k ps per unit -> k).
             value.setDecimals(len(str(self._OFFSET_UNITS[i][1])) - 1)
             span = _MAX_OFFSET_PS / self._OFFSET_UNITS[i][1]   # the same ±1000 s in any unit
             value.setRange(-span, span)
             value.setValue(ps / self._OFFSET_UNITS[i][1])
+            shown["converting"] = False
+
+        def on_value(*_a) -> None:
+            if not shown["converting"]:
+                shown["typed"] = True
+        value.valueChanged.connect(on_value)              # a step or a typed number
+        value.lineEdit().textEdited.connect(on_value)     # typing, to the same number too
         unit.currentIndexChanged.connect(on_unit)
         row.addWidget(value, 1)
         row.addWidget(unit)
@@ -4358,6 +4394,9 @@ class MainWindow(QMainWindow):
         buttons.rejected.connect(dlg.reject)
         lay.addWidget(buttons)
         if not dlg.exec():
+            return
+        if not shown["typed"]:
+            self.set_link_offset(idx, link.offset_ps)
             return
         factor = self._OFFSET_UNITS[unit.currentIndex()][1]
         self.set_link_offset(idx, round(value.value() * factor))
@@ -4401,15 +4440,12 @@ class MainWindow(QMainWindow):
         self._status.setText(f"Aligned {moved.name} on pair {g}: time offset "
                              f"{_fmt_duration(moved.offset_ps / 1e12)}")
 
-    def _link_stem(self, index: Optional[int] = None) -> str:
-        """A filename suffix naming Link `index` (the active one by default) ("_Amp_bus"), so
-        exports of two Links into one folder do not overwrite each other. Empty with one
-        Link."""
+    def _stem(self, index: Optional[int] = None) -> str:
+        """Link `index`'s (the active one's by default) entry of `export_stems` over every
+        Link's name."""
         i = self._links.active_index if index is None else int(index)
-        if len(self._links) < 2 or not 0 <= i < len(self._links):
-            return ""
-        slug = re.sub(r"[^A-Za-z0-9]+", "_", self._links[i].name).strip("_")
-        return f"_{slug}" if slug else f"_link{i + 1}"
+        stems = export_stems([link.name for link in self._links])
+        return stems[i] if 0 <= i < len(stems) else ""
 
     def _drop_queued_redecodes(self, sessions) -> None:
         """Drop the queued re-decodes of `sessions`, Links being removed or replaced: one
@@ -4417,14 +4453,14 @@ class MainWindow(QMainWindow):
         discarded when it lands — see _on_load_done.) Dropped is not loaded, so each
         settles as failed."""
         gone = [r for r in (self._load_pending or [])
-                if r[2] == "redecode" and any(r[3] is s for s in sessions)]
+                if r.kind == "redecode" and any(r.session is s for s in sessions)]
         if not gone:
             return
         self._load_pending = [r for r in (self._load_pending or [])
                               if not any(r is g for g in gone)]
         for r in gone:
-            if r[4] is not None:
-                r[4]()
+            if r.on_fail is not None:
+                r.on_fail()
 
     def remove_link(self, index: Optional[int] = None, confirm: bool = True) -> None:
         """Remove Link… (a Link's timeline label): drop a Link (default the active one) and
@@ -4441,7 +4477,7 @@ class MainWindow(QMainWindow):
         on_it = sum(1 for b in self._bookmarks_ctl.bookmarks if b.link == idx)
         if confirm:
             gone = f"\n\nIts {on_it} cursor(s) are removed with it." if on_it else ""
-            if QMessageBox.question(self, "Remove Link", f"Remove {link.name}?{gone}",
+            if plain.question(self, "Remove Link", f"Remove {link.name}?{gone}",
                                     QMessageBox.Yes | QMessageBox.No,
                                     QMessageBox.No) != QMessageBox.Yes:
                 return
@@ -4503,7 +4539,7 @@ class MainWindow(QMainWindow):
         try:
             self._links.rename(idx, name)
         except ValueError as exc:
-            QMessageBox.warning(self, "Rename Link", str(exc))
+            plain.warning(self, "Rename Link", str(exc))
             return
         # Everywhere the name is shown: the pickers and bands, the title, the All Links
         # table (its Link column and text-filter index), and the bookmark labels.
@@ -4594,10 +4630,7 @@ class MainWindow(QMainWindow):
         numbers = session.region_numbers()
         for i, seg in enumerate(session.segments):
             s2 = dict(seg)
-            try:
-                s2["start_sample"] = session.sample_at_bus_row(int(seg["row_base"]))
-            except Exception:  # noqa: BLE001 - fall back to the raw start_sample
-                pass
+            s2["start_sample"] = session.sample_at_bus_row(int(seg["row_base"]))
             # Mark regions whose width the user pinned, so the band reads "16col
             # (forced)" and is outlined rather than looking snooped.
             if i in getattr(session, "forced_column_sections", {}):
@@ -4926,8 +4959,7 @@ class MainWindow(QMainWindow):
         with self._as_link(self._pane_link["commands"]):   # the Link Commands shows
             st = self._link_state()
             if on:
-                st.filters = self._filter_snapshot()
-                st.col_widths = self._command_column_widths()
+                self._save_commands_view(self._pane_link["commands"])
                 # The proxy's sort, not the header's: -1 is capture order (see CommandTable).
                 self._table_sort = (self._cmd_proxy.sortColumn(), self._cmd_proxy.sortOrder())
                 self._cmd_all = True
@@ -5073,11 +5105,16 @@ class MainWindow(QMainWindow):
         if moved:
             self._on_cursor(self.cursor.sample)
 
+    def _commands_view_state(self) -> dict:
+        """What the Commands pane shows that a Link's state keeps: its filter and column
+        widths, by the state's attribute names."""
+        return {"filters": self._filter_snapshot(), "col_widths": self._command_column_widths()}
+
     def _save_commands_view(self, index: int) -> None:
         """Keep Link `index`'s Commands filter and column widths while it is not shown."""
         if 0 <= index < len(self._links):
-            self._links[index].view.filters = self._filter_snapshot()
-            self._links[index].view.col_widths = self._command_column_widths()
+            for key, value in self._commands_view_state().items():
+                setattr(self._links[index].view, key, value)
 
     def _activate_link(self, index: int, resync: bool = True) -> bool:
         """Make Link `index` the active one (what menus act on, what the cursor counts
@@ -5134,23 +5171,31 @@ class MainWindow(QMainWindow):
         return out
 
     def _filter_snapshot(self) -> dict:
-        """The Commands filter as it stands, to be restored when this Link is shown again."""
+        """The Commands filter as it stands, to be restored when this Link is shown again:
+        the expression the proxy applies, after a pending debounce is applied, or the one it
+        holds as refused."""
         def checked(menu):
             return {a.data() for a in menu._actions if a.isChecked()}
+        if self._expr_timer is not None and self._expr_timer.isActive():
+            self._apply_expr_filter()
         return {"kinds": checked(self._kind_menu), "kinds_none": self._kind_menu._none,
                 "devices": checked(self._dev_menu),
                 "groups": checked(self._group_menu),
                 "errors_only": self._errors_only_act.isChecked(),
-                "text": (self._expr_edit.text() if self._expr_edit is not None
-                         else self._cmd_proxy.filter_text())}
+                "text": self._cmd_proxy.filter_text() or self._cmd_proxy.refused_text}
 
-    def _restore_filters(self, snap: dict, kinds=None) -> None:
+    def _restore_filters(self, snap: dict, kinds=None, report=None) -> None:
         """Re-impose a `_filter_snapshot` on the menus and the proxy, for the active Link's
-        command kinds (or `kinds`). A kind that is not offered is simply dropped."""
+        command kinds (or `kinds`). A kind that is not offered is simply dropped. An
+        expression past the Filter Expression's limits is shown, not applied, and kept
+        (`refuse_text`); the reason goes to `report`, else the status line."""
         with self._filter_batch():
-            self._restore_filters_batched(snap, kinds)
+            reason = self._restore_filters_batched(snap, kinds)
+        if reason:
+            (report or self._status.setText)(f"The saved Filter Expression is not applied: "
+                                             f"{reason}")
 
-    def _restore_filters_batched(self, snap: dict, kinds=None) -> None:
+    def _restore_filters_batched(self, snap: dict, kinds=None) -> str:
         self._kind_menu._fill([(k, k) for k in (kinds if kinds is not None
                                                   else self._link_state().kinds)])
         for menu, key in ((self._kind_menu, "kinds"), (self._dev_menu, "devices"),
@@ -5172,8 +5217,14 @@ class MainWindow(QMainWindow):
             self._expr_edit.blockSignals(True)
             self._expr_edit.setText(snap["text"])
             self._expr_edit.blockSignals(False)
-        self._cmd_proxy.set_text(snap["text"])
+        try:
+            self._cmd_proxy.set_text(snap["text"])
+        except FilterError as e:
+            self._cmd_proxy.refuse_text(snap["text"], str(e))
+        if self._expr_note is not None:
+            self._expr_note.setText(self._cmd_proxy.refusal)
         self._on_command_filter_changed()
+        return self._cmd_proxy.refusal
 
     def load_session(self, session: Session, audio_store=None, extras=None,
                      switch_mode: bool = True, add_link: bool = False) -> None:
@@ -5271,6 +5322,7 @@ class MainWindow(QMainWindow):
         st.kinds = sorted({c.get("command", "") for c in table_cmds} - {""})
         st.audio_store = (audio_store if audio_store is not None
                           else session.audio_store())
+        st.audio_store.on_note(functools.partial(_relay_note, weakref.ref(self), session.source_label()))
         self._apply_stream_processing(st)         # a re-decode's new store keeps the setting
         st.sections = extras.get("sections")      # None → measured on first bind
         # capture_measurements iterates the whole audio store; Statistics is hidden at
@@ -5415,11 +5467,18 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _keep_lane_view(raw, audio) -> None:
         """Leave a Capture and an Audio view's current state with the Link they show."""
-        for view, key, read in ((audio, "audio_view", view_state.audio_state),
-                                (raw, "capture_view", view_state.capture_state)):
-            prev = view.shown_state
-            if prev is not None and (view is not audio or audio.store is not None):
-                setattr(prev, key, read(view))
+        for state, key, value in MainWindow._lane_view_states(raw, audio):
+            setattr(state, key, value)
+
+    @staticmethod
+    def _lane_view_states(raw, audio) -> list:
+        """(the Link state shown, its key, the view's current state) for a Capture and an
+        Audio view: what _keep_lane_view leaves with the Link."""
+        return [(view.shown_state, key, read(view))
+                for view, key, read in ((audio, "audio_view", view_state.audio_state),
+                                        (raw, "capture_view", view_state.capture_state))
+                if view.shown_state is not None and (view is not audio
+                                                     or audio.store is not None)]
 
     def _bind_audio(self, view) -> None:
         session = self._session
@@ -5538,7 +5597,10 @@ class MainWindow(QMainWindow):
             f"{phy}"
         )
 
-    def export_audio(self) -> None:
+    @when_idle("Export Audio", bind=_bind_audio_window)
+    def export_audio(self, shown=(None, None)) -> None:
+        """Export the active Link's audio as WAV; the dialog offers `shown`, the Audio view's
+        window and playback rates at the request (`_bind_audio_window`)."""
         if self._session is None or self._audio_store is None or self._audio_store.is_empty():
             return
         from .audio_export_dialog import AudioExportDialog
@@ -5547,9 +5609,7 @@ class MainWindow(QMainWindow):
         # store, and closing a dialog returns focus to a pane, which can make another Link
         # active.
         store, link = self._audio_store, self._links.active_index
-        dlg = AudioExportDialog(store,
-                                visible_sample_range=self._audio_lane().visible_sample_range(),
-                                default_rates=self._audio_lane().play_rate_targets,
+        dlg = AudioExportDialog(store, visible_sample_range=shown[0], default_rates=shown[1],
                                 parent=self, names=self._session.dp_names,
                                 title=self._titled("Export audio as WAV", link))
         title = self._titled("Export audio", link)
@@ -5566,10 +5626,10 @@ class MainWindow(QMainWindow):
             return
         self._remember_capture_dir(directory, "analyzer")
         targets = {(dev, dp): os.path.join(directory,
-                                           f"swi3s{self._link_stem(link)}_dev{dev}_dp{dp}.wav")
+                                           f"swi3s{self._stem(link)}_dev{dev}_dp{dp}.wav")
                    for dev, dp in dps}
         existing = [os.path.basename(p) for p in targets.values() if os.path.exists(p)]
-        if existing and QMessageBox.question(
+        if existing and plain.question(
                 self, title,
                 "These files exist and will be replaced:\n" + "\n".join(existing)
                 + "\n\nReplace them?",
@@ -5596,22 +5656,23 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()   # on every exit, an interrupt included
         if failure is not None:
-            QMessageBox.critical(self, "Export failed", failure)
+            plain.critical(self, "Export failed", failure)
             return
         note = ("\n\nResampled: " + ", ".join(notes)) if notes else ""
         if assumed:
             note += (f"\n\nSample rate unknown, read as {ASSUMED_RATE_HZ / 1000:g} kHz: "
                      + ", ".join(assumed))
-        QMessageBox.information(self, self._titled("Audio exported", link),
+        plain.information(self, self._titled("Audio exported", link),
                                 "Wrote:\n" + "\n".join(paths) + note)
 
-    def export_commands(self) -> None:
+    @when_idle("Export Commands", bind=_bind_commands_scope)
+    def export_commands(self, merged: bool = False) -> None:
+        """Export the Commands table as CSV: with `merged` (All Links shown at the request,
+        `_bind_commands_scope`), every Link in global time. The Link named in the file name
+        is the one written, whichever is active after the dialog."""
         if self._session is None:
             return
-        # With All Links on screen, export what it shows: every Link, in global time. The
-        # Link named in the file name is the one written, whichever is active after the dialog.
-        merged = self._cmd_all and len(self._links) > 1
-        stem = "_all_links" if merged else self._link_stem()
+        stem = MERGED_STEM if merged else self._stem()
         sess = self._session
         path, _ = QFileDialog.getSaveFileName(
             self, "Export commands CSV",
@@ -5632,7 +5693,10 @@ class MainWindow(QMainWindow):
             else:
                 write_commands_csv(sess.commands, path, self._rmap, sess.peripheral_maps)
         except OSError as exc:
-            QMessageBox.critical(self, "Export failed", str(exc))
+            plain.critical(self, "Export failed", str(exc))
+            return
+        except ValueError as exc:               # a name the file's encoding cannot hold
+            plain.critical(self, "Export failed", f"{path} could not be written: {exc}")
             return
         self._status.setText(f"Commands exported: {path}")
 
@@ -5707,17 +5771,33 @@ class MainWindow(QMainWindow):
                 return True
         return super().eventFilter(obj, event)
 
-    def _active_grid(self):
-        """The grid for the current mode: the embedded authoring grid in
-        Visualization, the shared decoded grid otherwise."""
-        return self._viz_grid if self._mode_mgr.current() == VISUALIZATION else self._grid_view
+    @when_idle("Export Bus Grid")
+    def export_bus_grid(self) -> None:
+        """Analyzer File ▸ Export Grid Image: the decoded Bus Grid of the Link it was asked
+        on, once the decode is stable. If the grid group shows another Link by then, the
+        grid is drawn for this one for the export and given back after."""
+        k, shown = self._links.active_index, self._pane_link["grid"]
+        if shown == k:
+            self.export_grid(self._grid_view)
+            return
+        self._pane_link["grid"] = k
+        try:
+            self._bind_grid()
+            self._cursor_grid(self.cursor.sample)
+            self.export_grid(self._grid_view)
+        finally:
+            self._pane_link["grid"] = shown
+            with self._as_link(shown):
+                self._bind_grid()
+                self._cursor_grid(self.cursor.sample)
 
-    def export_grid(self, grid=None) -> None:
-        # Works for the decoded grid (Analysis) and the authored grid (Visualization).
-        # `grid` picks one explicitly (the File submenus target their mode's grid
-        # regardless of the current mode); None = whichever grid is active.
-        if grid is None or isinstance(grid, bool):        # bool = QAction 'triggered' arg
-            grid = self._active_grid()
+    def export_authored_grid(self) -> None:
+        """Visualizer File ▸ Export Grid Image: the authored grid (reads no decode)."""
+        self.export_grid(self._viz_grid)
+
+    def export_grid(self, grid) -> None:
+        """Export `grid`, the decoded grid (Analysis) or the authored grid (Visualization),
+        as SVG or PNG; each File submenu names its mode's grid."""
         if grid.item_count == 0:
             QMessageBox.information(self, "Export grid",
                                     "Nothing to export — load a capture or author a config.")
@@ -5726,7 +5806,7 @@ class MainWindow(QMainWindow):
         path, chosen = QFileDialog.getSaveFileName(
             self, "Export bus grid",
             os.path.join(self._last_capture_dir(grid_mode),
-                         f"bus_grid{self._link_stem() if grid is self._grid_view else ''}.svg"),
+                         f"bus_grid{self._stem() if grid is self._grid_view else ''}.svg"),
             "SVG (*.svg);;PNG (*.png)")
         if not path:
             return
@@ -5746,7 +5826,7 @@ class MainWindow(QMainWindow):
         try:
             grid.export_image(path)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "Export failed", str(exc))
+            plain.critical(self, "Export failed", str(exc))
             return
         finally:
             if restore is not None:
@@ -5754,6 +5834,7 @@ class MainWindow(QMainWindow):
                 self._authoring_ctl.refresh_grid()
         self._status.setText(f"Bus grid exported: {path}")
 
+    @when_idle("Export Bus Grid Settings")
     def export_grid_csv(self) -> None:
         """Export the analyzer's decoded bus grid as a Visualizer settings CSV, so a
         captured configuration can be re-opened/edited in Visualization mode (or the
@@ -5776,7 +5857,7 @@ class MainWindow(QMainWindow):
         cfg.description = f"Exported from analyzer bus grid ({os.path.basename(str(src))})"
         path, _ = QFileDialog.getSaveFileName(
             self, "Export bus grid as Visualizer settings",
-            os.path.join(self._last_capture_dir("visualizer"), f"bus_grid_settings{self._link_stem()}.csv"),
+            os.path.join(self._last_capture_dir("visualizer"), f"bus_grid_settings{self._stem()}.csv"),
             "CSV (*.csv)")
         if not path:
             return
@@ -5785,15 +5866,21 @@ class MainWindow(QMainWindow):
             return
         self._remember_capture_dir(path, "visualizer")
         try:
-            cfg.to_csv_file(path)
+            cfg.to_csv_file(path, Target.VISUALIZER)
         except OSError as exc:
-            QMessageBox.critical(self, "Export failed", str(exc))
+            plain.critical(self, "Export failed", str(exc))
+            return
+        except ValueError as exc:               # a name the file's encoding cannot hold
+            plain.critical(self, "Export failed", f"{path} could not be written: {exc}")
             return
         note = f"Exported {min(n_enabled, 12)} data port(s) to {path}"
         if n_enabled > 12:
             note += f" (capped at 12 of {n_enabled} visualizer columns)"
+        for replaced in cfg.visualizer_notes():
+            note += f". {replaced}"
         self._status.setText(note)
 
+    @when_idle("Open in Visualizer")
     def open_grid_in_visualizer(self) -> None:
         """Open the analyzer's decoded bus grid (config as-of the cursor) DIRECTLY in the
         Visualizer — no Save-CSV / Open-CSV round trip. Loads the config into the
@@ -5829,6 +5916,7 @@ class MainWindow(QMainWindow):
         self._status.setText(note)
 
     # ---- synchronized navigation ----
+    @when_idle("The register edit")
     def _on_register_edited(self, device: int, address: int, value: int) -> None:
         """Debug what-if: force a register value for the config section under the
         cursor, then re-decode so the Bus Grid, Register Map AND audio all reflect
@@ -5848,44 +5936,69 @@ class MainWindow(QMainWindow):
             self._status.setText(f"Dev{d} 0x{a:04X} already 0x{v:02X} — no change.")
             return
 
-        def apply(s):
-            s.set_register_override(sect, d, a, v)
-            return s
-
-        self._redecode_preserving(
-            apply,
+        s = self._session
+        self._request_redecode(
+            s, {"register_overrides": {**s.register_overrides, (sect, d, a): v}},
             f"Manual edit: section {sect} · Dev{d} 0x{a:04X} = 0x{v:02X} "
-            f"(what-if — grid/registers/audio; re-decoded)",
-            supersede=("override", sect, d, a))
+            f"(what-if — grid/registers/audio; re-decoded)")
 
-    def _redecode_preserving(self, build_fn, status: str = "", *, after=None,
-                             session=None, supersede=None) -> None:
-        """Re-decode off the GUI thread, preserving the cursor + bookmarks across the
-        rebuild (a re-decode isn't a new capture — it shouldn't drop them), then set an
-        optional status message. `build_fn(s)` runs on the worker with `s` a fork of
-        `session` (`_load_async`), changes it and returns it. `session` is the active one by
-        default; a caller that asked in a dialog passes the Session it asked about, as the
-        active Link can change while the dialog is open. `after()` runs extra per-caller
-        restoration (e.g. the audio selection and zoom) before the status. `supersede`
-        names what `build_fn` sets, so a later request setting the same thing replaces it
-        while both are queued; without one the request is never dropped (`_load_async`).
-        Playback is stopped first. Every re-decode of the loaded capture goes through it: the
-        register-edit/clear, scrambler, hub-depth, PDM, SSP, Force Column Count and config
-        CSV import/removal re-decodes."""
+    def _request_redecode(self, session, sets, status: str = "", *,
+                          holds_audio_view: bool = False, after=None) -> None:
+        """Re-decode `session` off the GUI thread with the inputs `sets` names, keeping the
+        bookmarks, and the view as it is when the re-decode lands (`_hold_view`). A request
+        records the whole value of every input it sets (`link_intent.INPUTS`), and the
+        worker's change is made from that record (`link_intent.build_fn`); a later request
+        whose inputs include all of its inputs supersedes it while both are queued. `after()`
+        runs once it lands, before the status (`_landing`). Playback is stopped first."""
         self._stop_audio()
-        keep_cursor = self.cursor.sample
 
-        def done(_s, cur=keep_cursor):
+        def done(_s):
             if _s is not self._session:
-                return                  # another Link was shown meanwhile; nothing to restore
-            self._restore_cursor(cur)
+                return                  # another Link is shown; nothing to restore
             if after is not None:
                 after()
             if status:
-                self._status.setText(status)
+                self._landing(status, request)
 
-        self._load_async(build_fn, after=done, kind="redecode", session=session,
-                         supersede=supersede)
+        request_sets = dict(sets)
+        self._load_async(link_intent.build_fn(request_sets), after=done, kind="redecode",
+                         session=session, sets=request_sets,
+                         holds_audio_view=holds_audio_view, status=status)
+        request = (self._load_pending or [self._load_request])[-1]
+
+    def _hold_view(self, request):
+        """For a re-decode of the shown Link: a function that puts back the cursor, and for
+        a request that holds the Audio view its selection and window, as they are now, when
+        the re-decode lands; None for any other load."""
+        if request is None or request.kind != "redecode" or request.session is not self._session:
+            return None
+        cursor = self.cursor.sample
+        audio = self._audio_lane() if request.holds_audio_view else None
+        sel = audio.channel_selection() if audio is not None else None
+        window = audio.x_range_seconds() if audio is not None else None
+
+        def put_back():
+            self._restore_cursor(cursor)
+            if audio is not None and isValid(audio) and audio is self._audio_lane():
+                audio.set_channel_selection(sel)
+                if window is not None:
+                    audio.set_x_range_seconds(*window)
+        return put_back
+
+    def _landing(self, message: str, request) -> None:
+        """Write a landing's `message`: it replaces the last landing's message, or the line
+        as it was asked if nothing was written since; after a line the user's actions wrote
+        since, it is appended once. The line holds at most one landing message."""
+        line = self._line_at_landing
+        if self._landing_line is not None and line == self._landing_line:
+            base = self._landing_base
+        elif request is not None and line == request.said:
+            base = None
+        else:
+            base = line or None
+        self._landing_base = base
+        self._landing_line = f"{base} · {message}" if base else message
+        self._status.setText(self._landing_line)
 
     def show_register_history(self, device: int, address: int, label: str = ""):
         """Registers ▸ right-click a register ▸ History…: every write and read of it on the
@@ -5979,15 +6092,14 @@ class MainWindow(QMainWindow):
         self._show_dock(self._raw_dock)
         self._capture_lane().center_on_sample(int(sample), 2)
 
+    @when_idle("Clear Manual Register Edits", reads_decode=False)
     def _on_register_overrides_cleared(self) -> None:
-        if self._session is None or not self._session.register_overrides:
+        s = self._session
+        if s is None or not link_intent.effective(self, s, "register_overrides"):
             self._status.setText("No manual register edits.")
             return
-        def clear(s):
-            s.clear_register_overrides()
-            return s
-
-        self._redecode_preserving(clear, "Manual register edits cleared; re-decoded.")
+        self._request_redecode(s, {"register_overrides": {}},
+                               "Manual register edits cleared; re-decoded.")
 
     def _on_command_selected(self, *_args) -> None:
         if self._syncing or self._session is None:
@@ -6470,80 +6582,70 @@ class MainWindow(QMainWindow):
             self._apply_grid_for_sample(self.cursor.sample)
 
     # ---- manual Stream Sync Point (SSP) ----
+    @when_idle("Set SSP at Cursor")
     def set_ssp_at_cursor(self) -> None:
         """Set the manual SSP to the bus row under the time cursor, then re-decode."""
         if self._session is None:
             QMessageBox.information(self, "No capture", "Load a capture first.")
             return
-        self.set_ssp_row_async(self._session.bus_row_for_sample(self.cursor.sample))
-
-    def _ssp_requested(self, session) -> "int | None":
-        """The SSP row the latest SSP re-decode of `session` sets while one is running or
-        queued, else None."""
-        running = (self._load_thread is not None and self._load_kind == "redecode"
-                   and self._load_request is not None
-                   and self._load_request[0] is session and self._load_request[1] == "ssp")
-        queued = any(r[2] == "redecode" and r[3] is session and len(r) > 5 and r[5] == "ssp"
-                     for r in (self._load_pending or []))
-        return self._ssp_wanted.get(session) if running or queued else None
+        self._set_ssp_row(self._session.bus_row_for_sample(self.cursor.sample))
 
     def step_ssp_row(self, delta: int) -> None:
         """Nudge the manual SSP row by `delta` (cycle phases by ear), from the row the
-        latest SSP request sets while one is running or queued, else from the Session's.
-        If none is set yet, start from the cursor's bus row."""
+        Session has when the step runs, after the actions asked before it. From Auto the
+        step starts at the cursor's bus row, which reads the decode, so it waits for a
+        running or queued re-decode to land."""
         if self._session is None:
             return
-        base = self._ssp_requested(self._session)
-        if base is None:
-            base = self._session.ssp_row
-        if base < 0:
-            base = self._session.bus_row_for_sample(self.cursor.sample)
-        self.set_ssp_row_async(max(0, base + int(delta)))
+        self._step_ssp_from_row(delta)
 
+    @when_idle("The SSP step", reads_decode=False)
+    def _step_ssp_from_row(self, delta: int) -> None:
+        """Step from the row the Session will have once the re-decodes asked before this
+        step land, read when the step runs. When that row is Auto it steps from the cursor's
+        bus row once the re-decodes land, ahead of the actions asked after it."""
+        base = link_intent.effective(self, self._session, "ssp_row")
+        if base < 0:
+            link_intent.run_after_pending(
+                self, functools.partial(self._ssp_step_at_cursor, delta),
+                reads_decode=True, what="The SSP step", first=True)
+            return
+        self._set_ssp_row(max(0, base + int(delta)))
+
+    def _ssp_step_at_cursor(self, delta: int) -> None:
+        if self._session is not None:
+            base = self._session.bus_row_for_sample(self.cursor.sample)
+            self._set_ssp_row(max(0, base + int(delta)))
+
+    @when_idle("Set SSP", reads_decode=False)
     def set_ssp_row_async(self, row: int) -> None:
+        """Set the manual SSP to bus `row` (-1 = auto) as `_set_ssp_row` does; asked while
+        actions wait, it runs after them, so the SSP steps and sets land in request order."""
+        self._set_ssp_row(row)
+
+    def _set_ssp_row(self, row: int) -> None:
         """Re-decode with the manual SSP at bus `row` (-1 = auto) on the worker thread,
-        keeping the cursor + bookmarks — same path as the Scrambler override, plus it
-        holds the audio view's selection + zoom (the streams are unchanged, just
-        re-phased) so you can compare sync as the phase steps."""
+        keeping the cursor, the bookmarks and the Audio view's selection and window as they
+        are when it lands (the streams are unchanged, just re-phased), so you can compare
+        sync as the phase steps."""
         if self._session is None:
             return
-        # Captured before the re-decode; set_store would otherwise re-show every
-        # dataport and refit to full-scale.
-        audio = self._audio_lane()
-        keep_sel = audio.channel_selection()
-        keep_zoom = audio.visible_index_range()
         r = int(row)
         name = self._link_title()
         lead = f"{name}: " if name else ""
-        self._ssp_wanted = {k: v for k, v in self._ssp_wanted.items()
-                            if self._links.index_of(k) >= 0}
-        self._ssp_wanted[self._session] = r
-
-        def apply(s, r=r):
-            s.set_ssp_row(r)
-            return s
-
-        def after(sel=keep_sel, zoom=keep_zoom, r=r, audio=audio):
-            if isValid(audio) and audio is self._audio_lane():
-                audio.set_channel_selection(sel)   # keep hidden tracks hidden
-                audio.set_visible_index_range(zoom)  # then hold the zoom
-            # Honest status: the decoder only arms the manual SSP when the payload
-            # engine is enabled at decode start (a config CSV supplied the geometry and
-            # audio decoded). On a snoop/no-audio capture it's a no-op — say so rather
-            # than claiming a clean re-decode. Row shown 0-based (decoder keeps internal).
-            sess = self._session
-            if r < 0:
-                msg = "Manual SSP cleared (auto anchor); re-decoded."
-            elif sess is not None and not sess.ssp_effective:
-                msg = (f"SSP set to row {sess.display_row(r)}, but it only re-phases audio "
-                       f"when a config CSV is applied (Decode ▸ Import Visualizer CSV) — "
-                       f"no change to this capture.")
-            else:
-                disp = sess.display_row(r) if sess is not None else r
-                msg = f"SSP anchored at bus row {disp}; re-decoded — listen for a clean decode."
-            self._status.setText(lead + msg)
-
-        self._redecode_preserving(apply, after=after, supersede="ssp")
+        sess = self._session
+        # The decoder arms the manual SSP only when a config CSV supplied the ports at the
+        # decode start; elsewhere the step changes nothing, and the status says so.
+        if r < 0:
+            msg = "Manual SSP cleared (auto anchor); re-decoded."
+        elif not sess.ssp_effective:
+            msg = (f"SSP set to row {sess.display_row(r)}, but it only re-phases audio when a "
+                   f"config CSV is applied (Decode ▸ Import Visualizer CSV) — no change to "
+                   f"this capture.")
+        else:
+            msg = (f"SSP anchored at bus row {sess.display_row(r)}; re-decoded — listen for a "
+                   f"clean decode.")
+        self._request_redecode(sess, {"ssp_row": r}, lead + msg, holds_audio_view=True)
 
     def _refresh_symbols_around(self, sample: int) -> None:
         """Window the CDS symbol table around the cursor and highlight the nearest
@@ -6757,6 +6859,7 @@ class MainWindow(QMainWindow):
                         self._session.segment_index_for_sample(self.cursor.sample))
 
     # ---- per-dataport scrambler override ----
+    @when_idle("Dataport Scramblers")
     def scrambler_overrides_dialog(self) -> None:
         if self._session is None:
             QMessageBox.information(self, "No session", "Load a capture first.")
@@ -6777,7 +6880,7 @@ class MainWindow(QMainWindow):
         combos = {}
         for dev, dp in streams:
             row = QHBoxLayout()
-            row.addWidget(QLabel(f"Device {dev}  ·  DP {dp}"))
+            row.addWidget(plain.label(f"Device {dev}  ·  DP {dp}"))
             cb = QComboBox()
             cb.addItems(["Auto", "On (descramble)", "Off (raw)"])
             if (dev, dp) in cur:
@@ -6803,19 +6906,13 @@ class MainWindow(QMainWindow):
         # Re-decode + rebuild the audio store on the worker thread (same path as
         # opening a capture). Keeps the cursor + bookmarks; a re-decode isn't a new
         # capture and shouldn't drop them.
-        n = len(overrides)
-
-        def rescramble(s, ov=overrides):
-            s.set_scrambler_overrides(ov)
-            return s
-
-        self._redecode_preserving(
-            rescramble, f"Scrambler override applied to {n} dataport(s); re-decoded.",
-            session=sess, supersede="scramblers")
+        self._request_redecode(
+            sess, {"scramblers": overrides},
+            f"Scrambler override applied to {len(overrides)} dataport(s); re-decoded.")
 
     # ---- config-vs-decoded comparison ----
-    def _run_compare(self, cfg_path: str) -> None:
-        """Compare an expected config (CSV path) against the decoded capture as a
+    def _run_compare(self, cfg_text: str) -> None:
+        """Compare an expected config (config-CSV text, `visualizer_csv.config_csv_text`) against the decoded capture as a
         REGISTER-MAP diff: show each register the CSV names with its expected value, in
         blue, in place of its staged value in the Register Map, and report which
         registers differ. The row's tooltip says what the register held without the
@@ -6829,19 +6926,19 @@ class MainWindow(QMainWindow):
         removed when the Registers pane binds another Session: another capture opened,
         or another Link shown there. A re-decode of the same Link keeps it."""
         with self._as_link(self._pane_link["right"]):
-            present = self._compare_with_active_link(cfg_path)
+            present = self._compare_with_active_link(cfg_text)
         # The Link and the cursor are back before any box runs its own event loop.
         if present is not None:
             present()
 
-    def _compare_with_active_link(self, cfg_path: str) -> Optional[Callable[[], None]]:
+    def _compare_with_active_link(self, cfg_text: str) -> Optional[Callable[[], None]]:
         """Show the expected config over the active Link's registers and diff them. Returns
         the step that tells the user the result (a box, which runs its own event loop), or
         None when there is nothing to tell. Runs no event loop itself, so the active Link
         stays what the caller set."""
         if self._session is None:
             return None
-        expected = swi3score.registers_from_csv(cfg_path)
+        expected = swi3score.registers_from_config(cfg_text)
         if not expected:
             return lambda: QMessageBox.warning(self, "Compare",
                                                "No registers found in that config.")
@@ -6862,7 +6959,7 @@ class MainWindow(QMainWindow):
             box = QMessageBox(self)
             box.setWindowTitle("Compare with expected config")
             box.setIcon(QMessageBox.Information)
-            box.setText(summary)
+            box.setText(plain.literal(summary))
             box.setInformativeText(
                 "The decoded values are those at the playhead, as the Registers pane shows "
                 "them; moving the playhead re-counts the differences in the status bar. "
@@ -6934,6 +7031,7 @@ class MainWindow(QMainWindow):
         name = self._link_title(index)
         return f" on {name}" if name else ""
 
+    @when_idle("Devices")
     def _open_devices(self, sections=("names", "maps", "depths")) -> None:
         """Open the Devices dialog focused on `sections` (a subset of names/maps/depths)
         for the active Link (the right group's, see _for_group), titled by it, and apply
@@ -6989,12 +7087,9 @@ class MainWindow(QMainWindow):
         """Re-decode with new per-device hub depths on the worker thread (busy
         dialog, responsive UI), then restore the cursor + bookmarks that load_session
         clears. Mirrors scrambler_overrides_dialog."""
-        def rehub(s, d=dict(new_depths)):
-            s.set_hub_depths(d)
-            return s
-
-        self._redecode_preserving(rehub, "Hub depths applied; re-decoded.", session=session,
-                                  supersede="hubs")
+        self._request_redecode(session if session is not None else self._session,
+                               {"hub_depths": dict(new_depths)},
+                               "Hub depths applied; re-decoded.")
 
     def _accepted_src_rows(self) -> list:
         """Sorted SOURCE rows currently accepted by the command filter, cached (dropped

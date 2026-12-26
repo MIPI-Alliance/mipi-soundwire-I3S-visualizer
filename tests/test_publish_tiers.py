@@ -14,10 +14,12 @@ Two rules, both DEFAULT-DENY:
     of defaulting to published.
 """
 import functools
+import gzip
 import os
 import re
 import subprocess
 
+import escape_forms
 import pytest
 from conftest import symlink_or_skip
 
@@ -57,7 +59,8 @@ _UPSTREAM_OWNED = _upstream_owned()
 # Files that must NAME the tier boundary to do their job, excluded from the reference check:
 # this test, the tool that prunes the tier, and the leak scanner (which exempts the internal
 # tier from published-only patterns).
-_SELF = {"tests/test_publish_tiers.py", "tools/publish_tree.py", "tools/leak_scan.py"}
+_SELF = {"tests/test_publish_tiers.py", "tools/publish_tree.py", "tools/leak_scan.py",
+         "tests/escape_forms.py"}
 
 # The three patterns .gitignore uses for the compiled core, so the walk in _files() agrees
 # with the git listing about what is a build product rather than a tracked path.
@@ -108,33 +111,35 @@ def _load(name: str, rel: str):
 
 
 def _decoded(rel: str) -> str:
-    """A file's text as tools/leak_scan.py reads it: UTF-8, UTF-16, or a binary's printable
-    runs."""
+    """A file's text in every reading tools/leak_scan.py makes of it (text_views), one after
+    another."""
     with open(os.path.join(_ROOT, rel), "rb") as f:
-        return _load("_tiers_leak_scan", "tools/leak_scan.py").decode_bytes(f.read())[0]
+        views = _load("_tiers_leak_scan", "tools/leak_scan.py").text_views(f.read())
+    return "\n".join(v.text for v in views)
 
 
 def test_nothing_published_references_something_internal():
-    """No public file cites docs/internal/... or a maintainers'-tier file, by path or by a
-    link relative to the citing file (publish_tree.cites_internal): the link would be dead
-    once the tree is published. Every file is read, whatever its extension; a symlink is
-    checked by its target."""
+    """No public file references the internal tier (publish_tree.references_internal, the
+    function check 2 runs, over every reading of the file): the reference would be dead once
+    the tree is published. Every file is read, whatever its extension; a symlink is checked by
+    its target."""
     pt = _load("_tiers_publish_tree", "tools/publish_tree.py")
+    files = _files()
+    tier = pt.internal_tier(files)
+    assert not [t for t in tier if any(c.isspace() for c in t)], "a pruned name holds a blank"
     offenders = []
-    for rel in _files():
+    for rel in files:
         if rel.startswith(_INTERNAL) or rel in _SELF or rel in _INTERNAL_FILES:
             continue
         full = os.path.join(_ROOT, rel)
         if os.path.islink(full):
             target = os.readlink(full)
-            if pt.cites_internal(rel, target) or pt._into_internal(rel, target):
-                offenders.append(f"{rel} -> {target}")
+            offenders += [f"{rel} -> {target}"] if pt.references_internal(rel, target, tier) \
+                else []
             continue
         if not os.path.isfile(full):
             continue
-        for i, line in enumerate(_decoded(rel).splitlines(), 1):
-            if pt.cites_internal(rel, line) or "internal/" + "TECH_DEBT" in line:
-                offenders.append(f"{rel}:{i}: {line.strip()[:90]}")
+        offenders += [f"{rel}: {ref}" for ref in pt.references_internal(rel, _decoded(rel), tier)]
     assert not offenders, (
         "published files reference docs/internal/, which will not exist in the published "
         "tree:\n  " + "\n  ".join(offenders)
@@ -340,7 +345,9 @@ def test_the_publish_reference_check_reads_every_file_type(tmp_path):
             path.write_bytes(text.encode("utf-16"))
         else:
             path.write_text(text, encoding="utf-8")
-    assert pt.check_dangling(str(tmp_path)) == sorted(citing)
+    tier = pt.internal_tier(["docs/internal/notes.md", "docs/internal/t.md",
+                             "docs/internal/fig.md", "docs/internal/u.md", "CLAUDE.md"])
+    assert pt.check_dangling(str(tmp_path), tier) == sorted(citing)
 
 
 def test_a_relative_link_into_the_internal_tier_is_dangling(tmp_path):
@@ -355,14 +362,16 @@ def test_a_relative_link_into_the_internal_tier_is_dangling(tmp_path):
               "tools/notes.md": "[d](../docs/internal/)\n"}
     clean = {"README.md": "[guide](docs/USER_GUIDE.md) "
                           "[web](https://example.invalid/internal/x)\n",
-             "docs/TESTING.md": "[a](#internal) [b](../tools/internal/x.md) internal/ prose\n"}
+             "docs/TESTING.md": "[a](#internal) [b](../tools/internal/x.md) internal prose\n"}
     for rel, text in {**citing, **clean}.items():
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     symlink_or_skip("internal/TECH_DEBT.md", tmp_path / "docs" / "debt.md")
     symlink_or_skip("../docs/USER_GUIDE.md", tmp_path / "tools" / "guide.md")
-    assert pt.check_dangling(str(tmp_path)) == sorted([*citing, "docs/debt.md"])
+    tier = pt.internal_tier([f"docs/internal/{n}" for n in (
+        "PERFORMANCE.md", "x.md", "y.md", "z.html", "TECH_DEBT.md")] + ["tools/internal/x.md"])
+    assert pt.check_dangling(str(tmp_path), tier) == sorted([*citing, "docs/debt.md"])
 
 
 def test_a_file_or_directory_the_dangling_check_cannot_read_is_reported(tmp_path):
@@ -380,12 +389,41 @@ def test_a_file_or_directory_the_dangling_check_cannot_read_is_reported(tmp_path
     (tmp_path / "sealed").chmod(0)
     unreadable = []
     try:
-        dangling = pt.check_dangling(str(tmp_path), unreadable)
+        dangling = pt.check_dangling(str(tmp_path), frozenset({"docs/internal"}), unreadable)
     finally:
         (tmp_path / "locked.md").chmod(0o600)
         (tmp_path / "sealed").chmod(0o700)
     assert dangling == [] and sorted(unreadable) == ["locked.md", "sealed/"]
 
+
+
+def test_check_2_refuses_a_file_over_its_size_limit(tmp_path, monkeypatch):
+    """A file over check 2's limit is not read but named, with its size and the limit; one at
+    the limit is read. The limit is at least four times the largest tracked file."""
+    pt = _load("_tiers_publish_tree", "tools/publish_tree.py")
+    largest = max(os.path.getsize(os.path.join(_ROOT, p)) for p in _files()
+                  if os.path.isfile(os.path.join(_ROOT, p)))
+    assert pt.CHECK_2_LIMIT >= 4 * largest, (pt.CHECK_2_LIMIT, largest)
+    monkeypatch.setattr(pt, "CHECK_2_LIMIT", 64)
+    line = (pt._INTERNAL + "x.md\n").encode()
+    (tmp_path / "at.md").write_bytes(line + b"a" * (64 - len(line)))
+    (tmp_path / "over.md").write_bytes(b"a" * 65)
+    unreadable: list[str] = []
+    dangling = pt.check_dangling(str(tmp_path), frozenset({pt._INTERNAL.rstrip("/")}), unreadable)
+    assert dangling == ["at.md"] and unreadable == ["over.md (65 bytes, over the 64-byte limit)"]
+
+
+def test_check_2_bounds_a_compressed_file_s_decoded_size_by_its_limit(tmp_path, monkeypatch):
+    """A gzip file whose content decodes to more than check 2's limit is not read but named,
+    with the reason; one that decodes to the limit is read."""
+    pt = _load("_tiers_publish_tree", "tools/publish_tree.py")
+    monkeypatch.setattr(pt, "CHECK_2_LIMIT", 64)
+    line = (pt._INTERNAL + "x.md\n").encode()
+    (tmp_path / "at.gz").write_bytes(gzip.compress(line + b"a" * (64 - len(line))))
+    (tmp_path / "over.gz").write_bytes(gzip.compress(line + b"a" * (65 - len(line))))
+    unreadable: list[str] = []
+    dangling = pt.check_dangling(str(tmp_path), frozenset({pt._INTERNAL.rstrip("/")}), unreadable)
+    assert dangling == ["at.gz"] and unreadable == ["over.gz (gzip: over the 64-byte limit)"]
 
 
 def test_the_listing_reads_a_non_ascii_tracked_name_as_written(tmp_path):
@@ -400,3 +438,146 @@ def test_the_listing_reads_a_non_ascii_tracked_name_as_written(tmp_path):
     (tmp_path / name).write_text("x\n", encoding="utf-8")
     git("add", "--", name)
     assert _files(str(tmp_path)) == [name]
+
+
+# --------------------------------------------- check 2 recognises a path, not a syntax
+_TIER = frozenset({"docs/internal", "docs/internal/vm_gate.md", "docs/internal/x.md",
+                   "docs/internal/TECH_DEBT.md", "CLAUDE.md"})
+
+
+def _check_2():
+    return _load("_tiers_publish_tree", "tools/publish_tree.py")
+
+
+def test_check_2_finds_every_reference_into_the_tier():
+    """Every syntax with every spelling of a target in the tier, from a document beside it and
+    from the root, is a reference; the controls are not (escape_forms.references)."""
+    pt = _check_2()
+    wrong = [(rel, name) for rel, name, text, expect in escape_forms.references()
+             if bool(pt.references_internal(rel, text, _TIER)) != (expect == "E")]
+    assert wrong == [], f"{len(wrong)} of {len(escape_forms.references())} wrong: {wrong[:30]}"
+
+
+def test_a_path_split_over_lines_in_prose_is_read_joined():
+    """Check 2 reads the whole file joined as well as each line: a tier path split over lines
+    in prose is a reference, a bare name in prose is not, and two lines whose join holds no
+    reference stay quiet."""
+    pt = _check_2()
+    assert pt.references_internal("docs/GUIDE.md", "see inter\nnal/vm_gate.md now", _TIER)
+    assert pt.references_internal("README.md", "the notes in docs/\n  internal/ are", _TIER)
+    assert pt.references_internal("docs/GUIDE.md", "the inter\nnal notes", _TIER) == []
+    quiet = ["[a](x)\ninternal", "[a]: x\ninternal notes", '<a href="x">\ninternal</a>',
+             "[a](\n)\ninternal", "[a](https://x.invalid/\ninternal)", "`a <x>`_\ninternal",
+             "[a]: x\n\ninternal", "- [a]: x\n  internal", "see [the notes]: internal is"]
+    assert [t for t in quiet if pt.references_internal("docs/GUIDE.md", t, _TIER)] == []
+
+
+def test_an_attribute_name_inside_a_longer_word_is_not_read():
+    """An attribute's name (href, src, action, data, poster) is read where it starts a word or
+    follows a tag's name, as a tag split from its attribute reads joined; inside a longer word
+    it is not an attribute."""
+    pt = _check_2()
+    quiet = ["transaction = internal", 'metadata = "internal"', "the subsrc=internal value"]
+    assert [t for t in quiet if pt.references_internal("docs/GUIDE.md", t, _TIER)] == []
+    found = ["action = internal", '<a\nhref="internal">a</a>', "<form\naction=internal>",
+             '<A\nHREF\n=\n"inter\nnal">a</A>', '<a class="x"\nhref="internal">a</a>']
+    assert [t for t in found if not pt.references_internal("docs/GUIDE.md", t, _TIER)] == []
+
+
+def test_a_definition_s_bare_target_ends_at_a_bracket():
+    """A definition's bare target ends at a `[`, where a definition or a link may start, so a
+    definition right after another's target, on its line or the next, is read."""
+    pt = _check_2()
+    found = ["[z]: x\n[a]:inter\nnal", "[z]: x[a]:internal", "[z]:x\n[a]:CLAUDE\n.md"]
+    assert [t for t in found if not pt.references_internal("docs/GUIDE.md", t, _TIER)] == []
+
+
+# A tag and attribute that end in a word character, on the line before an attribute's name;
+# each attribute's name, in each spelling; and the bare targets in the tier.
+_BEFORE_THE_NAME = {"an unquoted value": "<a class=x\n", "a boolean attribute": "<a download\n",
+                    "img loading=lazy": "<img loading=lazy\n", "a hyphenated tag": "<my-el\n",
+                    "a namespaced tag": "<svg:a\n", "a tag and a blank line": "<video controls\n\n"}
+_NAMED_BY = ('href="{t}">a</a>', "href={t}>a</a>", "src='{t}'>", 'action="{t}">', 'data="{t}">',
+             'poster="{t}">', 'data-href="{t}">', 'xlink:href="{t}">', 'HREF="{t}">',
+             'href\n=\n"{t}">')
+_BARE_TARGETS = ("internal", "Internal", "internal#top", "file:internal")
+
+
+def test_an_attribute_after_a_word_character_on_the_line_before_is_read():
+    """A bare target split over lines, in an attribute whose name opens a line after a tag or
+    attribute that ends in a word character, is read joined: each text of _BEFORE_THE_NAME ×
+    each attribute of _NAMED_BY × each of _BARE_TARGETS split at every position."""
+    pt = _check_2()
+    cases = [before + named.format(t=t[:at] + "\n" + t[at:])
+             for before in _BEFORE_THE_NAME.values() for named in _NAMED_BY
+             for t in _BARE_TARGETS for at in range(1, len(t))]
+    missed = [c for c in cases if not pt.references_internal("docs/GUIDE.md", c, _TIER)]
+    assert missed == [], f"{len(missed)} of {len(cases)} missed: {missed[:10]}"
+
+
+def test_check_2_joins_a_file_in_linear_time():
+    """The joined forms check 2 reads: each line break str.splitlines splits at, with the
+    blanks around it, removed; replaced by one space; and removed except before a line an
+    attribute's name opens, where it is one space."""
+    pt = _check_2()
+    text = "a \t\r\n  b\u2028c\x85\x0bd\n\n e  "
+    assert pt._joined(text) == ("abcde", "a b c  d  e", "abcde")
+    assert pt._joined("<a x\n HREF\n=\nsrc.md\ndata=y") == (
+        "<a xHREF=src.mddata=y", "<a x HREF = src.md data=y", "<a x HREF=src.md data=y")
+    assert pt._joined("") == ("", "", "")
+
+
+# Text a split target follows mid-file, none a reference: a definition, a definition split over
+# lines, and a paragraph; and the markups so read, a split definition with and without a title.
+_PRECEDING = {"a definition": "[z]: https://x.invalid/\n",
+              "a split definition": "[y]: https://x.inv\nalid/z\n",
+              "a paragraph": "Intro text.\n\n"}
+_MID_FILE_SYNTAXES = ("md inline", "md image", "html href dq", "html href split over lines",
+                      "rst :doc:", "myst {doc}", "md ref def")
+
+
+def test_a_split_target_after_a_definition_or_a_paragraph_is_read_joined():
+    """Every target in the tier of escape_forms.SPLITTABLE_TARGETS, `file:` URLs included, split
+    by a newline at every position, in each markup of _MID_FILE_SYNTAXES and a definition with
+    its title on the next line, is a reference after each text of _PRECEDING; that text alone
+    is not."""
+    pt = _check_2()
+    assert [k for k, before in _PRECEDING.items()
+            if pt.references_internal("docs/GUIDE.md", before, _TIER)] == []
+    markups = [escape_forms.SYNTAXES[sk] for sk in _MID_FILE_SYNTAXES]
+    markups.append(escape_forms.TITLE_ON_THE_NEXT_LINE["md ref def, title on the next line"])
+    missed = [(rel, before + markup.format(t=split, tn=split))
+              for rel, t, expect in escape_forms.SPLITTABLE_TARGETS if expect == "E"
+              for before in _PRECEDING.values() for markup in markups
+              for split in (t[:at] + "\n" + t[at:] for at in range(1, len(t)))
+              if not pt.references_internal(rel, before + markup.format(t=split, tn=split), _TIER)]
+    assert missed == [], f"{len(missed)} missed: {missed[:20]}"
+
+
+def test_the_tier_test_is_check_2():
+    """A reference split over lines is found through the tier test's reader, which is check 2's
+    function: this file imports references_internal and holds no reference pattern of its
+    own."""
+    pt = _check_2()
+    multi = [(rel, text) for rel, _n, text, e in escape_forms.references()
+             if e == "E" and "\n" in text]
+    assert multi
+    assert [t for rel, t in multi if not pt.references_internal(rel, t, _TIER)] == []
+    with open(__file__, encoding="utf-8") as f:
+        source = f.read()
+    assert "references_internal(" in source and "cites_" + "internal" not in source
+
+
+def test_a_link_target_split_over_lines_anywhere_is_read_joined():
+    """Every target form (a bare name, a path, a file: URL) split by any line break at any
+    position, in every markup whose target may hold one, and a target opening on the line
+    after its link, has the verdict of the target unsplit; the controls stay quiet
+    (escape_forms.split_references)."""
+    pt = _check_2()
+    rows = escape_forms.split_references()
+    unsplit = {(rel, whole, expect) for rel, _n, _t, whole, expect in rows}
+    assert [w for rel, w, e in unsplit
+            if bool(pt.references_internal(rel, w, _TIER)) != (e == "E")] == []
+    wrong = [name for rel, name, text, _w, expect in rows
+             if bool(pt.references_internal(rel, text, _TIER)) != (expect == "E")]
+    assert wrong == [], f"{len(wrong)} of {len(rows)} wrong: {wrong[:30]}"

@@ -24,8 +24,9 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from .. import import_notes
+from ..untrusted import quoted
 from . import analog
-from .timebase import MAX_LINE_CHARS, MAX_RATE_HZ, quoted, text_csv
+from .timebase import MAX_LINE_CHARS, MAX_RATE_HZ, text_csv
 
 
 def _trimmed(row: List[str]) -> List[str]:
@@ -377,12 +378,13 @@ def _mhz(rate_hz: float) -> str:
 @text_csv
 def read_analog_csv(path: str, max_bytes: Optional[int] = None) -> Dict[str, object]:
     """Parse a scope analog CSV export into ``{"time", "channels",
-    "sample_rate_hz"}``: `time` is the shared TIME column (seconds, may start
+    "sample_rate_hz", "sample_rate_how"}``: `time` is the shared TIME column (seconds, may start
     negative); `channels` maps each header name (e.g. "CH1") after TIME to its
     float64 volts array, a repeated name numbered and a blank one called ``Column N``
     so every column is kept; `sample_rate_hz` is derived from the TIME column's
     median spacing (preferred over the preamble's "Sample Interval"; see
-    `_infer_rate`).
+    `_infer_rate`), and `sample_rate_how` is "declared" when the preamble's interval gave it,
+    else "inferred".
 
     Data rows are parsed `_BATCH_ROWS` at a time. Before any is read the memory guard
     compares `predict_peak_bytes` with the shared `memory_budget()`: `max_bytes`
@@ -522,7 +524,8 @@ def read_analog_csv(path: str, max_bytes: Optional[int] = None) -> Dict[str, obj
                                   "so the preamble's is used" if from_preamble
                                   else "the TIME column's is used"))
 
-    return {"time": time, "channels": channels, "sample_rate_hz": sample_rate_hz}
+    return {"time": time, "channels": channels, "sample_rate_hz": sample_rate_hz,
+            "sample_rate_how": "declared" if from_preamble else "inferred"}
 
 
 def _whole_hz(rate_hz: float) -> float:

@@ -24,9 +24,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QInputDialog,
-    QLabel,
     QMenu,
-    QMessageBox,
     QPushButton,
     QSpinBox,
     QTreeWidget,
@@ -38,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from ..model import DeviceRegisterFile, Provenance, RegisterMap
 from ..model.registers import (
+    BLOCK_SIZE,
     CDS_BASE,
     CURR_RANK_OFFSET,
     DP_BASE,
@@ -47,9 +46,10 @@ from ..model.registers import (
     PHY3_BASE,
     SLC_BASE,
 )
+from . import plain
 from .click_label import KeyToggle
 from .theme import VizTheme, analyzer_stylesheet
-from .view_state import valid_width
+from .view_state import saved_width
 
 # The three selectable PHYs (the spec's "Properties Associated With PHY Number" table):
 # block name, region base, and the short kind. The active one is set from the §5.1.2
@@ -58,6 +58,17 @@ from .view_state import valid_width
 _PHYS = [("PHY1", PHY1_BASE, "FBCSE-slow"),
          ("PHY2", PHY2_BASE, "FBCSE-fast"),
          ("PHY3", PHY3_BASE, "DLV")]
+_BLOCKS = [("SLC", SLC_BASE), ("CDS", CDS_BASE), ("DP", DP_BASE),
+           *((name, base) for name, base, _kind in _PHYS)]
+
+
+def _resolved(rmap: RegisterMap, block: str, base: int) -> list:
+    """The registers of `block`, whose first address is `base`, that one of its addresses
+    resolves to, in the map's order: a block's rows are one register per address, at most
+    BLOCK_SIZE, however many registers the map lists at the same address."""
+    held = {id(r.register) for a in range(base, base + BLOCK_SIZE)
+            if (r := rmap.resolve(a)) is not None}
+    return [spec for spec in rmap.blocks.get(block, []) if id(spec) in held]
 
 # Provenance → value-column colour. Bus Read reuses the timeline's read colour so a
 # read-revealed value reads the same across the analyzer.
@@ -176,8 +187,11 @@ class RegisterView(QWidget):
         super().__init__()
         self.setStyleSheet(analyzer_stylesheet())
         self._rmap = rmap
+        # Each block's rows, read once per map.
+        self._shown = {name: _resolved(rmap, name, base) for name, base in _BLOCKS}
         self._files: Dict[int, DeviceRegisterFile] = {}
         self._peripheral_maps: Dict[int, Any] = {}   # device -> PeripheralRegisterMap
+        self._peripheral_shown: Dict[int, list] = {}  # device -> its block's registers
         self._device_names: Dict[int, str] = {}          # device -> display name
         self._csv_expected: Dict[tuple, int] = {}  # (device, address) -> CSV expected value
         self._active_phy: str | None = None      # 'PHY1'|'PHY2'|'PHY3' from §5.1.2 decode
@@ -250,7 +264,7 @@ class RegisterView(QWidget):
             self._legend_labels[prov] = key
             legend.addWidget(key)
         legend.addStretch(1)
-        self._empty_note = QLabel()
+        self._empty_note = plain.label()
         self._empty_note.setAlignment(Qt.AlignCenter)
         self._empty_note.setWordWrap(True)
         self._empty_note.hide()
@@ -281,9 +295,9 @@ class RegisterView(QWidget):
             key.set_colors(VizTheme.TEXT_DIM if hidden else _PROV_COLOR[prov].name(),
                            VizTheme.TEXT_DIM if hidden else VizTheme.TEXT)
             name = _PROV_LABEL[prov]
-            key.setToolTip(f"{name}: {'hidden' if hidden else 'shown'}. Click, or press Space, "
-                           f"to {'show' if hidden else 'hide'} the registers whose value is "
-                           f"from {name}.")
+            key.setToolTip(plain.literal(
+                f"{name}: {'hidden' if hidden else 'shown'}. Click, or press Space, "
+                f"to {'show' if hidden else 'hide'} the registers whose value is from {name}."))
         self._empty_note.setStyleSheet(f"color: {VizTheme.TEXT_DIM}; padding: 8px;")
 
     # ---- the provenance filter ----
@@ -458,8 +472,13 @@ class RegisterView(QWidget):
 
     def set_peripheral_maps(self, maps: Dict[int, Any]) -> None:
         """Bind per-device vendor register maps (device -> PeripheralRegisterMap),
-        rendered as a 'Peripheral Registers' block under their device."""
+        rendered as a 'Peripheral Registers' block under their device: one row per address,
+        the register `resolve` gives for it, in the map's order."""
         self._peripheral_maps = maps or {}
+        self._peripheral_shown = {
+            dev: [spec for spec in getattr(pmap, "registers", None) or []
+                  if pmap.resolve(spec.abs_address) is spec]
+            for dev, pmap in self._peripheral_maps.items()}
         self._rebuild()
 
     def set_device_names(self, names: Dict[int, str]) -> None:
@@ -665,7 +684,7 @@ class RegisterView(QWidget):
             val = _register_byte(text)
             if val is not None:
                 break
-            QMessageBox.warning(
+            plain.warning(
                 self, "Manual register edit",
                 f"“{text.strip()}” does not read as a byte: use decimal (255) or a "
                 f"0x (0xFF), 0o (0o377) or 0b (0b11111111) prefix; the register holds 0..255.")
@@ -802,12 +821,12 @@ class RegisterView(QWidget):
 
         slc = QTreeWidgetItem(self._tree, ["System & Link Control (SLC)", "", "", ""])
         slc.setData(0, _BLOCK_ROLE, "SLC")
-        for spec in self._rmap.blocks.get("SLC", []):
+        for spec in self._shown["SLC"]:
             self._add_register(slc, "SLC", spec, SLC_BASE + spec.offset, dev, dev_file)
         slc.setExpanded(True)
 
         # Control Data Stream Transport (CDS) registers (spec §15.2.1 region).
-        cds_specs = self._rmap.blocks.get("CDS", [])
+        cds_specs = self._shown["CDS"]
         if cds_specs:
             cds = QTreeWidgetItem(self._tree, ["Control Data Stream Transport (CDS)", "", "", ""])
             cds.setData(0, _BLOCK_ROLE, "CDS")
@@ -819,7 +838,7 @@ class RegisterView(QWidget):
             base = DP_BASE + dp * DP_STRIDE
             node = QTreeWidgetItem(self._tree, [f"Data Port Registers — DP{dp}", "", "", ""])
             node.setData(0, _BLOCK_ROLE, f"DP{dp}")
-            for spec in self._rmap.blocks.get("DP", []):
+            for spec in self._shown["DP"]:
                 self._add_register(node, f"DP{dp}", spec, base + spec.offset, dev, dev_file)
             node.setExpanded(dp == active[0])
 
@@ -829,7 +848,7 @@ class RegisterView(QWidget):
         # is live" visible even though it's reg-invisible. Whether a PHY block is open is
         # the user's: a rebuild keeps the blocks as they were left.
         for name, base, kind in _PHYS:
-            specs = self._rmap.blocks.get(name, [])
+            specs = self._shown[name]
             if not specs:
                 continue
             active_phy = (self._active_phy == name)
@@ -847,12 +866,12 @@ class RegisterView(QWidget):
 
         # Per-device peripheral (vendor) register map, in device-defined space.
         # Imported via the register-map assistant; decoded from the same writes.
-        pmap = self._peripheral_maps.get(dev)
-        if pmap is not None and getattr(pmap, "registers", None):
-            label = f"Peripheral Registers — {pmap.name} ({len(pmap.registers)})"
+        shown = self._peripheral_shown.get(dev)
+        if shown:
+            label = f"Peripheral Registers — {self._peripheral_maps[dev].name} ({len(shown)})"
             node = QTreeWidgetItem(self._tree, [label, "", "", ""])
             node.setData(0, _BLOCK_ROLE, "PERIPH")
-            for spec in pmap.registers:
+            for spec in shown:
                 self._add_register(node, "PERIPH", spec, spec.abs_address, dev, dev_file)
             node.setExpanded(False)            # large block — user expands
 
@@ -885,11 +904,11 @@ class RegisterView(QWidget):
     def set_column_widths(self, widths) -> None:
         """Give the columns `widths` names ({column title: px}) those widths, kept over the
         default widths from now on; {} goes back to the default widths. A
-        title that is not a column, or a width that is not a view_state.valid_width, is left
+        title that is not a column, or a width that is not a view_state.saved_width, is left
         out."""
         titles = set(self.column_titles())
-        self._kept_widths = {str(t): int(w) for t, w in dict(widths or {}).items()
-                             if str(t) in titles and valid_width(w)}
+        kept = {str(t): saved_width(w) for t, w in dict(widths or {}).items()}
+        self._kept_widths = {t: w for t, w in kept.items() if t in titles and w is not None}
         self._size_columns()
 
     @property

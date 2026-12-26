@@ -6,12 +6,14 @@ until a person approves exactly that list. Every tree here is synthetic.
 """
 import os
 
+import escape_forms
 import pytest
 from conftest import commit_files, git_in, load_tool, symlink_or_skip
 
 pytestmark = pytest.mark.platform
 
 name_review = load_tool("name_review")
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _write(root, files):
@@ -36,6 +38,27 @@ def repo(tmp_path, isolated_git):
 def _review(repo, tree):
     baseline = name_review.vocabulary_of_rev("HEAD", cwd=str(repo))
     return name_review.new_names(str(tree), baseline)
+
+
+def test_the_review_writes_nothing_into_the_tree_it_reviews(repo):
+    """Run twice with bytecode writing on, from a copy of the tools inside the tree it reviews,
+    the review leaves the tree holding the same files: its own imports write no bytecode."""
+    import shutil
+    import subprocess
+    import sys
+    (repo / "tools").mkdir()
+    for tool in ("name_review.py", "leak_scan.py", "outcome.py", "proctree.py"):
+        shutil.copy2(os.path.join(_ROOT, "tools", tool), repo / "tools")
+    commit_files(repo, {}, "tools")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+    before = sorted(p.relative_to(repo) for p in repo.rglob("*") if ".git" not in p.parts)
+    for _ in range(2):
+        r = subprocess.run([sys.executable, str(repo / "tools" / "name_review.py"),
+                            f"--tree={repo}", "--baseline=HEAD"],
+                           cwd=repo, capture_output=True, text=True, env=env)
+        assert r.returncode in (0, 1), r.stdout + r.stderr
+    assert sorted(p.relative_to(repo) for p in repo.rglob("*") if ".git" not in p.parts) == before
 
 
 def test_a_name_inside_an_identifier_is_seen(repo, tmp_path):
@@ -118,6 +141,18 @@ def test_utf16_and_binary_files_are_read(repo, tmp_path):
 ])
 def test_a_part_number_is_kept_whole(text, word):
     assert word in set(name_review.words_in(text))
+
+
+@pytest.mark.parametrize("text, word", [
+    ("7731QRT", "7731qrt"), ("1318RT", "1318rt"), ("88PM8606", "88pm8606"),
+    ("the 2468ZB amplifier", "2468zb"), ("x 35L41", "35l41"),
+])
+def test_a_part_number_written_digits_first_is_kept_whole(text, word):
+    assert word in set(name_review.words_in(text))
+
+
+def test_two_part_numbers_differing_in_their_leading_digits_are_two_words():
+    assert set(name_review.words_in("88PM8606")) != set(name_review.words_in("99PM8606"))
 
 
 def test_hex_shapes_are_still_not_words():
@@ -242,3 +277,41 @@ def test_a_baseline_symlinks_target_is_published(tmp_path, isolated_git):
     git_in(base, "init", "-q")
     commit_files(base, {}, "base")
     assert "zorblaxdir" in name_review.vocabulary_of_rev("HEAD", cwd=str(base))
+
+
+# ----------------------------------------- a name is one word in some form of the text
+_CASED, _CASELESS = "contoso" + "ware", "山田" + "太郎"
+
+
+def _with(word: str, piece: str) -> str:
+    return word[:len(word) // 2] + piece + word[len(word) // 2:]
+
+
+def test_a_name_holding_an_invisible_or_escaped_character_is_read_whole():
+    """Each default-ignorable character (escape_forms.IGNORABLES), in each of its escapes,
+    inside a cased and a caseless name, in a line and in a file name; and a visible letter of
+    the name escaped: the name is one word."""
+    missed = []
+    for ch in escape_forms.IGNORABLES:
+        for form, piece in escape_forms.escapes(ch).items():
+            for word in (_CASED, _CASELESS):
+                if word.lower() not in set(name_review.words_in(f"by {_with(word, piece)} here")):
+                    missed.append((hex(ord(ch)), form, word))
+    for form, piece in escape_forms.escapes("o").items():
+        text = _CASED.replace("o", piece, 1)
+        if _CASED not in set(name_review.words_in(text)):
+            missed.append(("o", form, _CASED))
+    assert missed == [], f"{len(missed)} missed: {missed[:20]}"
+
+
+def test_a_name_written_with_an_invisible_character_is_new_beside_its_halves(tmp_path):
+    for piece in ("\u200b", "&#8203;", "\\u200b", "%E2%80%8B", "\u00ad"):
+        tree = tmp_path / f"t{len(list(tmp_path.iterdir()))}"
+        tree.mkdir()
+        (tree / "a.md").write_text(f"by {_with(_CASED, piece)}\n", encoding="utf-8")
+        assert _CASED in name_review.new_names(str(tree), {"contoso", "ware", "by"}), piece
+
+
+@pytest.mark.parametrize("word", ["param", "timestamp", "reginald", "shyness"])
+def test_an_ampersand_word_stays_a_word(word):
+    assert word in set(name_review.words_in(f"x &{word} y"))

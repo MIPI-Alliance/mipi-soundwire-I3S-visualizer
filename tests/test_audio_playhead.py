@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 import swi3score
+from audio_streams import columns_of
 from PySide6.QtWidgets import QApplication
 
 from swi3s_studio.ingest import transitions
@@ -24,10 +25,10 @@ _app = QApplication.instance() or QApplication([])
 
 
 def _store(n=300):
-    s = swi3score.DecoderSettings()
+    s = swi3score.DecoderSettings(starts_at_cold_start=True)
     d = swi3score.Decoder(transitions.demo_capture(n).sample_source(), s)
     d.run()
-    return AudioStore.from_audio(d.audio(), d.audio_sample_rates())
+    return AudioStore.from_audio_columns(columns_of(d.audio()), d.audio_sample_rates())
 
 
 def _truncate(store, key, keep):
@@ -45,7 +46,8 @@ def test_mix_pads_to_longest_not_shortest():
     av._cursor_sample = 0
     sel = [(0, 0, 0), (0, 1, 0), (0, 2, 0), (0, 3, 0)]
     dps = [(0, 0), (0, 1), (0, 2), (0, 3)]
-    pcm, rate, nch, qfmt = av._mix_selected(sel, dps)
+    mix = av._mix_selected(sel, dps)
+    pcm, rate, nch = mix.whole().tobytes(), mix.rate, mix.channels
     frames = (len(pcm) // 2) // max(1, nch)
     assert nch == 1 and rate == 48000
     assert frames == full, f"mix truncated to {frames}, expected longest {full}"

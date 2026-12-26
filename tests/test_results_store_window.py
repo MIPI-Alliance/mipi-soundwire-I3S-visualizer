@@ -1,5 +1,5 @@
-"""The window closes a Session it drops (Session.close), so a large capture's on-disk
-results go as its Link does: when another capture or a workspace replaces the analysis, when
+"""The window closes a Session it drops (Session.close), so a large capture's audio files go
+as its Link does: when another capture or a workspace replaces the analysis, when
 its Link is removed, when a re-decode is adopted (the results it replaced) and when the
 window closes. No pane reads an audio store closed with them."""
 import gc
@@ -50,11 +50,16 @@ def no_gc():
 _HELD: list = []
 
 
+def _folder(session):
+    """The scratch folder of the Session's audio store."""
+    return session.audio_store()._arrays.folder
+
+
 def _roots(win):
-    """Each Link's results directory. Its Session is held here too, so the directory is
-    removed only by the window closing the Session, not by its last reference going."""
+    """Each Link's audio store's scratch folder. Its Session is held here too, so the folder
+    is removed only by the window closing the Session, not by its last reference going."""
     _HELD[:] = [link.session for link in win.links]
-    return [link.session.results_dir for link in win.links]
+    return [_folder(link.session) for link in win.links]
 
 
 def _assert_no_pane_reads_a_closed_store(win):
@@ -84,7 +89,7 @@ def test_a_capture_opened_over_the_analysis_removes_its_results(win, no_gc):
     win._load_async(lambda **kw: Session.from_demo(32, **kw), kind="open")
     pump_loads(win)
     assert not any(os.path.exists(r) for r in roots)
-    assert os.listdir(win._session.results_dir)
+    assert os.listdir(_folder(win._session))
     _assert_no_pane_reads_a_closed_store(win)
 
 
@@ -107,15 +112,15 @@ def test_a_workspace_load_removes_the_results_it_replaces(win, no_gc, tmp_path, 
 def test_an_adopted_re_decode_removes_the_results_it_replaced(win, no_gc):
     from conftest import pump_loads
     session = win._session
-    old = session.results_dir
+    old = _folder(session)
 
     def redecode(fork):
         fork._redecode()
         return fork
-    win._redecode_preserving(redecode)
+    win._load_async(redecode, kind="redecode")
     pump_loads(win)
     assert win._session is session
-    assert not os.path.exists(old) and os.listdir(session.results_dir)
+    assert not os.path.exists(old) and os.listdir(_folder(session))
     _assert_no_pane_reads_a_closed_store(win)
 
 
@@ -138,14 +143,14 @@ def test_a_link_removed_while_another_re_decodes_removes_its_results_at_once(win
         assert gate.wait(60)
         fork._redecode()
         return fork
-    win._redecode_preserving(redecode)                 # of the active Link, the first
+    win._load_async(redecode, kind="redecode")                 # of the active Link, the first
     try:
         win.remove_link(1, confirm=False)
         assert not os.path.exists(second)
     finally:
         gate.set()
     pump_loads(win)
-    assert not os.path.exists(first) and os.listdir(win._session.results_dir)
+    assert not os.path.exists(first) and os.listdir(_folder(win._session))
     _assert_no_pane_reads_a_closed_store(win)
 
 
@@ -157,7 +162,7 @@ def test_closing_the_window_removes_every_links_results(win, no_gc):
 
 def test_a_capture_opened_asynchronously_removes_the_replaced_results_at_once(win):
     from conftest import pump_loads
-    roots = [link.session.results_dir for link in win.links]
+    roots = [_folder(link.session) for link in win.links]
     assert all(os.listdir(r) for r in roots)
     gc.disable()
     try:
@@ -170,7 +175,7 @@ def test_a_capture_opened_asynchronously_removes_the_replaced_results_at_once(wi
 
 
 def test_a_link_removed_while_a_search_runs_is_closed_when_it_ends(win):
-    first, second = (link.session.results_dir for link in win.links)
+    first, second = (_folder(link.session) for link in win.links)
     gc.disable()
     try:
         win._locate_ctl.search_thread = object()          # a sub-capture search in flight

@@ -19,7 +19,7 @@ from test_native_decoder_run import _sine as _demo_sine
 def _decode(n: int, mid_interval: bool):
     levels = swi3score.make_immediate_scrambler_levels(n, mid_interval=mid_interval)
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    d = swi3score.Decoder(src, swi3score.DecoderSettings())
+    d = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     assert any(c["command"] == "WriteA32" and c["crc_valid"] and c["address"] == 0x200B
                for c in d.commands()), "fixture must carry the single-ranked write"
@@ -77,7 +77,7 @@ def test_sample_in_flight_keeps_its_width_across_sample_size_write(
     levels = swi3score.make_immediate_sample_size_levels(
         N, from_size, to_size, rows_into_sample)
     src = swi3score.MemorySampleSource(levels, 98_304_000, 4)
-    d = swi3score.Decoder(src, swi3score.DecoderSettings())
+    d = swi3score.Decoder(src, swi3score.DecoderSettings(starts_at_cold_start=True))
     d.run()
     assert any(c["command"] == "WriteA32" and c["crc_valid"] and c["address"] == 0x2009
                for c in d.commands()), "fixture must carry the SampleSizeGrouping write"

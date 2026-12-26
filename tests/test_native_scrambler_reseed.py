@@ -31,7 +31,7 @@ _SS = 15                      # SampleSize field: 16-bit samples
 
 
 def _decode(levels, **settings):
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     for k, v in settings.items():
         setattr(st, k, v)
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, _RATE, _SAMPLES_PER_UI), st)
@@ -71,7 +71,7 @@ def channel_decode():
     levels = swi3score.make_channel_reseed_levels(_K)
     plain_dec = _decode(levels)
     plain = _by_channel(plain_dec)
-    raw = _by_channel(_decode(levels, scrambler_overrides=[(0, 0, False)]))
+    raw = _by_channel(_decode(levels, scrambler_overrides=[(0, 0, 0)]))
     assert sorted(plain) == sorted(raw) == [0, 1]
     assert len(plain[0]) == len(raw[0]) == 7 * _K, "channel 0 runs through all seven phases"
     assert len(plain[1]) == len(raw[1])
@@ -182,7 +182,7 @@ def test_scrambler_en_off_then_on_across_two_re_anchors_seeds_the_channel():
         return sorted((a for a in d.audio() if a["channel"] == 0), key=lambda a: a["index"])
 
     plain = channel0()
-    raw = [a["value"] for a in channel0(scrambler_overrides=[(0, 0, False)])]
+    raw = [a["value"] for a in channel0(scrambler_overrides=[(0, 0, 0)])]
     values = [a["value"] for a in plain]
     i = next(k for k, a in enumerate(plain) if a["start_sample"] >= first)
     j = next(k for k, a in enumerate(plain) if a["start_sample"] >= second)

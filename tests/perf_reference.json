@@ -1,0 +1,14 @@
+{
+  "machine": "darwin arm64",
+  "python": "CPython 3.11",
+  "kinds": {
+    "compute": {
+      "workload": 1,
+      "seconds": 0.1708
+    },
+    "allocation": {
+      "workload": 1,
+      "seconds": 0.2457
+    }
+  }
+}

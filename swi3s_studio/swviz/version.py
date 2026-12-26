@@ -9,7 +9,7 @@ The CSV loader does not compare a file's AppVersion with this one: every v2.x co
 directly, and a v1.73 file is converted on import.
 """
 
-APP_VERSION = '3.3.1'      # pinned to swi3s_studio.__version__ by tests
+APP_VERSION = '3.4.0'      # pinned to swi3s_studio.__version__ by tests
 
 
 def app_version() -> str:

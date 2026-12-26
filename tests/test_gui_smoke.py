@@ -824,7 +824,7 @@ def test_the_register_map_dialog_names_the_encoding_it_read_an_xml_file_as(tmp_p
 def test_an_excess_one_field_tooltip_says_whether_the_value_is_the_whole_stored_value():
     from swi3s_studio.model.registers import RegisterMap
     from swi3s_studio.ui.register_view import _field_tooltip
-    rm = RegisterMap.load()
+    rm = RegisterMap.default()
     lo = next(f for f in rm.resolve(0x2083).register.fields if f.name == "Interval[3:0]")
     assert lo.excess1
     assert "the whole assembled value is stored + 1" in _field_tooltip(lo, 15)

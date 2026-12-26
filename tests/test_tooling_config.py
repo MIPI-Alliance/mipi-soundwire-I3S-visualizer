@@ -9,6 +9,7 @@ import glob
 import os
 import re
 import subprocess
+import sys
 import tomllib
 
 import pytest
@@ -17,6 +18,11 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _child(cmd, code=0, out="", err=""):
+    """What tools/proctree.py's run returns for a child `cmd` that ended with `code`."""
+    return load_tool("proctree").Run(list(cmd), code, out, err, False)
 
 
 def _text(*parts):
@@ -105,7 +111,8 @@ def test_every_installed_data_file_exists_and_the_user_guide_is_among_them():
     listed = {src for sources in data.values() for src in sources}
     assert "docs/USER_GUIDE.md" in listed
     assert data["share/swi3s-studio/docs"] == ["docs/USER_GUIDE.md"]
-    missing = sorted(src for src in listed if not os.path.isfile(os.path.join(_ROOT, src)))
+    missing = sorted(src for src in listed
+                     if not [p for p in glob.glob(os.path.join(_ROOT, src)) if os.path.isfile(p)])
     assert not missing, f"named in [tool.setuptools.data-files] but absent: {missing}"
 
 
@@ -186,6 +193,20 @@ def test_ci_installs_the_package_into_a_clean_environment_and_runs_it():
     assert "ubuntu-latest" in job and "windows-latest" in job
 
 
+def test_ci_gives_the_smoke_tools_interpreter_psutil_at_the_requirements_pin():
+    """The package job's interpreter runs tools/package_smoke.py, which runs its children
+    through tools/proctree.py and so needs psutil: the job installs psutil alone, constrained
+    by requirements.txt, before the smoke tool runs."""
+    ci = _text(".github", "workflows", "ci.yml")
+    job = ci.split("  package:", 1)[1].split("\n  lint:", 1)[0]
+    install = "python -m pip install psutil -c requirements.txt"
+    assert install in job, "the package job installs no psutil for the smoke tool"
+    assert job.index(install) < job.index("python tools/package_smoke.py")
+    assert "import proctree" in _text("tools", "package_smoke.py")
+    pins = [ln.split("#")[0].strip() for ln in _text("requirements.txt").splitlines()]
+    assert any(re.match(r"psutil\s*[<>=!~]", ln) for ln in pins), "requirements.txt pins no psutil"
+
+
 def test_the_smoke_tool_names_the_installed_data_files_and_reports_the_absent_ones(tmp_path):
     tool = load_tool("package_smoke")
     wanted = tool.data_files()
@@ -198,14 +219,41 @@ def test_the_smoke_tool_names_the_installed_data_files_and_reports_the_absent_on
     assert tool.missing_data_files(str(tmp_path)) == []
 
 
+@pytest.mark.parametrize("where", ["plain", "co[1]"])
+def test_the_smoke_tool_reads_a_checkout_at_any_path_and_refuses_an_entry_matching_nothing(
+        tmp_path, where):
+    """The expected data files and icons are those of the checkout whatever characters its
+    path holds; a data-files entry or icon glob that matches nothing is a problem."""
+    import shutil
+    tool = load_tool("package_smoke")
+    root = tmp_path / where
+    for rel in ("pyproject.toml", "docs/USER_GUIDE.md"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(os.path.join(_ROOT, rel), root / rel)
+    for rel in ("data", "swi3s_studio/ui/assets"):
+        shutil.copytree(os.path.join(_ROOT, rel), root / rel)
+    assert tool.data_files(str(root)) == tool.data_files()
+    assert tool.unmatched_data_files(str(root)) == []
+    icons = tool.lookup_problems({"ui": str(tmp_path / "nowhere")}, str(tmp_path), str(root))
+    on_disk = os.listdir(os.path.join(_ROOT, "swi3s_studio", "ui", "assets"))
+    assert sorted(p for p in icons if p.startswith("not installed")) == sorted(
+        f"not installed beside swi3s_studio.ui: {os.path.join('assets', n)}" for n in on_disk)
+    (root / "data" / "demos" / "phy1.swi3s").unlink()
+    shutil.rmtree(root / "swi3s_studio" / "ui" / "assets")
+    assert tool.unmatched_data_files(str(root)) == ["data/demos/phy1.swi3s"]
+    assert tool.lookup_problems({"ui": ""}, str(tmp_path), str(root))[-1] == (
+        "no icon in the source package matches assets/*.svg")
+
+
 @pytest.mark.platform
 def test_the_smoke_tool_checks_where_the_installed_lookups_resolve_and_that_the_icons_shipped(
         tmp_path):
     tool = load_tool("package_smoke")
     share = tmp_path / "prefix" / "share" / "swi3s-studio"
     ui = tmp_path / "site" / "swi3s_studio" / "ui"
-    found = {"registers": str(share / "registers.json"), "demos": str(share / "demos"),
-             "regmaps": str(share / "regmaps"), "ui": str(ui)}
+    found = {"registers": str(share / "data" / "registers.json"),
+             "demos": str(share / "data" / "demos"), "regmaps": str(share / "data" / "regmaps"),
+             "ui": str(ui)}
     icons = [os.path.basename(p) for p in
              glob.glob(os.path.join(_ROOT, "swi3s_studio", "ui", "assets", "*.svg"))]
     assert icons
@@ -280,13 +328,31 @@ def test_the_smoke_tool_copies_the_tree_when_git_is_not_usable(tmp_path, monkeyp
     def no_git(cmd, **kw):
         if git_state == "missing":
             raise FileNotFoundError("git")
-        return subprocess.CompletedProcess(cmd, 128, b"", b"not a git repository")
-    monkeypatch.setattr(tool.subprocess, "run", no_git)
+        return _child(cmd, 128, "", "not a git repository")
+    monkeypatch.setattr(tool.proctree, "run", no_git)
     dest = tmp_path / "source"
     tool.export_source(str(dest), str(repo))
     copied = sorted(os.path.relpath(os.path.join(base, n), dest).replace(os.sep, "/")
                     for base, _dirs, names in os.walk(dest) for n in names)
     assert copied == ["pkg/a.py"]
+
+
+@pytest.mark.parametrize("nested", ["swi3s_studio/build/m.py", "tools/x/build/y"])
+def test_the_smoke_copy_without_git_keeps_nested_build_dirs(tmp_path, monkeypatch, nested):
+    """Only the copy root's build/ and dist/ and native/build/ are build output; a directory of
+    that name deeper in the tree is copied."""
+    tool = load_tool("package_smoke")
+    repo = tmp_path / "repo"
+    for rel in (nested, "build/lib/gone.py", "dist/x.whl", "native/build/core.o"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(tool.proctree, "run", lambda cmd, **kw: tool.proctree.Run(
+        list(cmd), 128, "", "not a git repository", False))
+    dest = tmp_path / "source"
+    tool.export_source(str(dest), str(repo))
+    copied = sorted(os.path.relpath(os.path.join(base, n), dest).replace(os.sep, "/")
+                    for base, _dirs, names in os.walk(dest) for n in names)
+    assert copied == [nested]
 
 
 def test_the_smoke_tool_makes_its_children_write_utf8(monkeypatch):
@@ -298,8 +364,8 @@ def test_the_smoke_tool_makes_its_children_write_utf8(monkeypatch):
 
     def fake_run(cmd, **kw):
         envs.append(kw.get("env"))
-        return subprocess.CompletedProcess(cmd, 1, "", "stop")
-    monkeypatch.setattr(tool.subprocess, "run", fake_run)
+        return _child(cmd, 1, "", "stop")
+    monkeypatch.setattr(tool.proctree, "run", fake_run)
     tool.main([])
     assert envs and all(e is not None and e.get("PYTHONUTF8") == "1" for e in envs), envs
 
@@ -310,8 +376,8 @@ def test_the_smoke_tool_names_an_interpreter_that_cannot_report_its_prefix(monke
 
     def fake_run(cmd, **kw):
         failed = "sys.prefix" in " ".join(map(str, cmd))
-        return subprocess.CompletedProcess(cmd, 1 if failed else 0, "", "broken" if failed else "")
-    monkeypatch.setattr(tool.subprocess, "run", fake_run)
+        return _child(cmd, 1 if failed else 0, "", "broken" if failed else "")
+    monkeypatch.setattr(tool.proctree, "run", fake_run)
     assert tool.main([]) == 1
     out = capsys.readouterr().out
     assert "could not report sys.prefix" in out
@@ -375,8 +441,7 @@ def test_the_bundle_constraints_pin_every_qt_for_python_wheel_to_one_reviewed_re
             assert spec.operator == "==", line
             pins[canonicalize_name(req.name)] = spec.version
     assert set(_QT_WHEELS) <= set(pins), pins
-    assert all(n == "shiboken6" or n.startswith("pyside6") for n in pins), pins
-    assert len(set(pins.values())) == 1, pins
+    assert len({pins[n] for n in _QT_WHEELS}) == 1, pins
     series = tuple(int(x) for x in pins["pyside6"].split(".")[:2])
     assert series in _qt_reviewed(), (
         f"the bundle pins PySide6 {pins['pyside6']}, a series {_QT_NOTICE} was not reviewed for")
@@ -386,3 +451,55 @@ def test_the_pyside6_requirement_floor_is_the_same_in_both_requirement_files():
     floors = [_requirement_floors(lines).get("pyside6") for lines in (
         _text("requirements.txt").splitlines(), _pyproject()["project"]["dependencies"])]
     assert floors[0] and floors[0] == floors[1], floors
+
+
+_UBUNTU_PACKAGES = ".github/ubuntu-runtime-packages.txt"
+_QT_LDD_SCRIPT = ".github/qt-multimedia-ldd.sh"
+
+
+def _ci_jobs():
+    """ci.yml's jobs by name, each as its list of steps (text, comment lines stripped)."""
+    code = "\n".join(ln for ln in _text(".github", "workflows", "ci.yml").splitlines()
+                     if not ln.lstrip().startswith("#"))
+    body = code[code.index("\njobs:\n") + len("\njobs:\n"):]
+    jobs = {}
+    for job in re.split(r"^  (?=[\w-]+:\s*$)", body, flags=re.M):
+        if job.strip():
+            head, _, steps = job.partition("\n    steps:\n")
+            jobs[job.split(":", 1)[0]] = (head, re.split(r"^      - ", steps, flags=re.M)[1:])
+    return jobs
+
+
+def _runs_on_ubuntu(head):
+    return "ubuntu" in head
+
+
+def test_every_ubuntu_job_installs_the_runtime_package_list_and_checks_it():
+    """Every Ubuntu job that installs the requirements installs the one package list, with no
+    inline apt list, and after the Python install checks QtMultimedia's libraries with ldd."""
+    jobs = {name: steps for name, (head, steps) in _ci_jobs().items()
+            if _runs_on_ubuntu(head) and any("requirements-dev.txt" in s for s in steps)
+            and any("PySide6" in s or "pytest" in s for s in steps)}
+    assert {"core", "platform", "perf"} <= set(jobs), sorted(jobs)
+    for name, steps in jobs.items():
+        installs = [i for i, s in enumerate(steps) if "apt-get install" in s]
+        assert installs, f"{name} installs no system packages"
+        for i in installs:
+            assert f"xargs -a {_UBUNTU_PACKAGES} sudo apt-get install" in steps[i], (
+                f"{name} installs an inline package list: {steps[i]}")
+        python = max(i for i, s in enumerate(steps) if "pip install" in s)
+        ldd = [i for i, s in enumerate(steps) if f"run: bash {_QT_LDD_SCRIPT}" in s]
+        assert ldd and ldd[0] > python, (
+            f"{name} does not check QtMultimedia's libraries after installing PySide6")
+    assert os.path.isfile(os.path.join(_ROOT, _UBUNTU_PACKAGES))
+    assert "ldd " in _text(_QT_LDD_SCRIPT)
+
+
+@pytest.mark.platform
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ldd and the .so files: Linux")
+def test_qt_multimedia_resolves_every_library_it_loads():
+    """ci.yml's ldd check, run here: QtMultimedia and its FFmpeg plugin resolve every library."""
+    run = subprocess.run(["bash", _QT_LDD_SCRIPT], cwd=_ROOT, capture_output=True, text=True,
+                         env={**os.environ, "PATH": os.path.dirname(sys.executable)
+                              + os.pathsep + os.environ.get("PATH", "")})
+    assert run.returncode == 0, run.stdout + run.stderr

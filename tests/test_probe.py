@@ -61,8 +61,7 @@ def test_saleae_binary_pair(demo, tmp_path):
     # A .bin stores times, not a rate: the probe infers it from the grid the times sit on,
     # which is the capture's own rate, and the pair reloads edge for edge at it.
     loaded = Session.from_saleae_binary(clk, dat, int(pr.sample_rate_hz)).capture
-    assert pr.sample_rate_hz == saleae_binary.infer_sample_rate([clk, dat]) \
-        == cap.sample_rate_hz
+    assert pr.sample_rate_hz == loaded.sample_rate_hz == cap.sample_rate_hz
     assert _same_capture(loaded, cap)
     assert pr.duration_s == pytest.approx(cap.duration_s, rel=1e-2)
     assert pr.cost_bytes(0, 0.001) == pr.cost_all_bytes       # read whole, whatever the window
@@ -194,7 +193,8 @@ def _four_channel_sal(tmp_path):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
         z.writestr("meta.json", json.dumps(meta))
         for c, e in enumerate(chans):
-            z.writestr(f"digital-{c}.bin", saleae_binary.build_channel_v3(False, e, chunk_size=500))
+            z.writestr(f"digital-{c}.bin", saleae_binary.build_channel_v3(
+                False, e, chunk_size=500, capture_end=end + 1))
     return str(path)
 
 
@@ -309,7 +309,7 @@ def test_a_window_in_seconds_takes_the_nearest_samples_and_keeps_its_last():
     from swi3s_studio.ingest.capture import Capture
     cap = Capture(clock_edges=np.array([100, 200, 300], dtype=np.uint64),
                   data_edges=np.array([150], dtype=np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000, source="test")
     part = cap.subcapture(*Session.window_samples((50e-6, 300e-6), 1e6))
     assert part.clock_edges.tolist() == [50, 150, 250]
 
@@ -360,13 +360,21 @@ def test_the_window_probes_off_the_gui_thread_behind_a_busy_dialog(monkeypatch, 
         win._probe_files([str(tmp_path / "x.csv")])
 
 
-def test_a_csv_scan_finds_the_finest_spacing_across_a_batch_seam(tmp_path, monkeypatch):
+def test_a_csv_scan_reads_the_same_rate_across_a_batch_seam(tmp_path, monkeypatch):
+    """The scan reads the rate from the set of times, so a batch seam between the two rows
+    a nanosecond apart changes nothing: the counts and the rate are the unbatched scan's,
+    and the rate is the loader's."""
     from swi3s_studio.ingest import digital_csv
     path = tmp_path / "seam.csv"
-    rows = ["Time [s],CLK,DAT", "0.0,0,0", "1e-6,1,0", "2e-6,0,1", "2.001e-6,1,1"]
+    # printed to the picosecond, so the 1 ns step between the last two rows is resolved
+    rows = ["Time [s],CLK,DAT", "0.000000000000,0,0", "0.000001000000,1,0",
+            "0.000002000000,0,1", "0.000002001000,1,1"]
     path.write_text("\n".join(rows) + "\n")
+    whole = digital_csv.scan(str(path))
     monkeypatch.setattr(digital_csv, "_SCAN_CHUNK", 3)   # the 1 ns step spans two batches
-    assert digital_csv.scan(str(path)) == ([3, 1], 1_000_000_000)
+    assert digital_csv.scan(str(path)) == whole
+    assert whole[0] == [3, 1]
+    assert whole[1] == digital_csv.load_capture(str(path), 1, 2).sample_rate_hz
 
 
 
@@ -454,3 +462,68 @@ def test_a_csv_that_is_not_a_capture_is_refused_with_a_message_not_offered_as_ch
     p.write_bytes(content)
     with pytest.raises(ValueError, match=r"x\.csv"):
         probe_mod.probe([str(p)])
+
+
+def test_a_sal_probe_names_the_v0_end_times_in_the_order_its_load_names_them(tmp_path):
+    """A v0 .sal whose busier channel is the second: the probe's note on the channels' end
+    times names the pair as a load of that pair does, the clock (the busier) first."""
+    import json
+    import zipfile
+
+    import numpy as np
+
+    from swi3s_studio import import_notes
+    from swi3s_studio.ingest import probe, saleae_binary, saleae_sal
+
+    def v0(times, end):
+        t = np.asarray(times, dtype="<f8")
+        return saleae_binary.V0_HEADER.pack(b"<SALEAE>", 0, 0, 0, 0.0, end,
+                                            t.size) + t.tobytes()
+
+    rate = 1_000_000
+    quiet = np.arange(1, 40, 7) / rate
+    busy = np.arange(1, 200) / rate
+    path = tmp_path / "ends.sal"
+    meta = {"data": {"legacySettings": {"sampleRate": {"digital": rate}}},
+            "binData": [{"type": "Digital", "file": f"digital-{i}.bin", "deviceChannel": i}
+                        for i in range(2)]}
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("meta.json", json.dumps(meta))
+        z.writestr("digital-0.bin", v0(quiet, 1e-3))
+        z.writestr("digital-1.bin", v0(busy, 5e-3))
+    pr = probe.probe([str(path)])
+    ci, di = pr.busiest_pair()
+    clock, data = pr.channels[ci].value, pr.channels[di].value
+    assert (clock, data) == (1, 0)
+    with import_notes.collect() as notes:
+        saleae_sal.load_capture(str(path), clock, data, max_bytes=0)
+    loaded = [n.message for n in notes if "end" in n.message and "digital ch" in n.message]
+    probed = [n for n in pr.notes if "end" in n and "digital ch0" in n and "digital ch1" in n]
+    assert loaded and probed == loaded, (probed, loaded)
+
+
+def test_a_csv_probe_says_what_it_cannot_read(tmp_path, monkeypatch):
+    """A digital CSV whose rows cannot be scanned, or whose last Time cell is no number, opens
+    in the dialog with a note naming what was not read."""
+    from swi3s_studio.ingest import digital_csv, probe
+    good = tmp_path / "good.csv"
+    good.write_text("Time [s],A,B\n0.0,0,1\n1e-6,1,0\n")
+
+    def fails(path):
+        raise ValueError(f"{path}: not a text CSV")
+    with monkeypatch.context() as m:
+        m.setattr(digital_csv, "scan_reading", fails)
+        pr = probe.probe([str(good)])
+    assert any(n.startswith("the transitions and the sample rate cannot be read")
+               for n in pr.notes), pr.notes
+    bad_last = tmp_path / "last.csv"
+    bad_last.write_text("Time [s],A,B\n0.0,0,1\n1e-6,1,0\nend,1,1\n")
+    pr = probe.probe([str(bad_last)])
+    assert pr.duration_s is None
+    assert any(n.startswith("the length cannot be read from the first and last rows")
+               for n in pr.notes), pr.notes
+
+
+def test_probe_of_no_file_is_refused():
+    with pytest.raises(ValueError, match="no file chosen"):
+        probe_mod.probe([])

@@ -5,9 +5,8 @@ Visualization-mode authoring renders it from the Python `swviz` engine (via
 `model/viz_engine.py::render_payload`). Their §14.2.5 placement is held equal
 transitively through the golden suite, but this asserts it DIRECTLY: for each data
 port (solo-placed to avoid clash-interaction differences), the two engines put the
-same DP-owned cells at the same (row, col, slot), except a Sink port's wide bit: the
-core places every UI of the bit (the marker on the last), swviz only the last UI
-(`test_a_sink_wide_bit_differs_by_declaration`).
+same DP-owned cells at the same (row, col, slot); a Sink port's wide bit has a cell on its
+sample UI alone in both (`test_sink_wide_bit_follows_swviz`).
 
 If one engine's cascade changes without the other, this fails. The
 `test_cross_engine_all_configs_*` sweep runs EVERY example config (all flow modes), so a
@@ -26,10 +25,11 @@ import os
 import tempfile
 
 import swi3score
+from config_text import text_of
 
 from swi3s_studio import import_notes
 from swi3s_studio.model import viz_engine
-from swi3s_studio.model.bus_config import BusConfig, demo_config
+from swi3s_studio.model.bus_config import BusConfig, Device, Manager, demo_config
 from swi3s_studio.model.grid_slots import GridSlot
 
 # DP-owned kinds both engines emit as bit cells (GridSlot 1–6 == C++ SwI3sSlot 1–6).
@@ -71,7 +71,7 @@ def test_cross_engine_solo_placement_matches():
         placed = False
         for i, path in _solo_paths(cfg, d):
             placed = True
-            cpp = _owned(swi3score.grid_from_csv(path, rows))
+            cpp = _owned(swi3score.grid_from_config(text_of(path), rows))
             viz = _owned(viz_engine.render_payload(path, rows)[0])
             assert cpp == viz, (f"DP{i} placement differs between C++ and swviz engines: "
                                 f"C++-only={sorted(cpp - viz)[:5]} "
@@ -95,7 +95,7 @@ def test_cross_engine_all_configs_data_placement():
         rows = max(1, min(int(cfg.rows_to_draw), 64))
         with tempfile.TemporaryDirectory() as d:
             for i, path in _solo_paths(cfg, d):
-                cpp = _owned(swi3score.grid_from_csv(path, rows), _DP_ONLY_KINDS)
+                cpp = _owned(swi3score.grid_from_config(text_of(path), rows), _DP_ONLY_KINDS)
                 viz = _owned(viz_engine.render_payload(path, rows)[0], _DP_ONLY_KINDS)
                 if cpp != viz:
                     rel = os.path.relpath(csv, _EXAMPLES)
@@ -104,23 +104,29 @@ def test_cross_engine_all_configs_data_placement():
     assert not fails, "cross-engine DATA/TX_PRESENT mismatches:\n  " + "\n  ".join(fails)
 
 
-def test_a_sink_wide_bit_differs_by_declaration(tmp_path):
-    """Each enabled demo port as a solo Sink at BitWidth_REG 1: the core places both UIs of
-    each wide bit and swviz only the last, so the core's DATA cells are swviz's plus the UI
-    before each."""
-    cfg = demo_config()
-    for dp in cfg.dataports:
-        dp.port_direction = bool(dp.enabled)
-        dp.bit_width = 1 if dp.enabled else dp.bit_width
-    checked = 0
-    for i, path in _solo_paths(cfg, str(tmp_path)):
-        cpp = _owned(swi3score.grid_from_csv(path, 16), _DP_ONLY_KINDS)
-        viz = _owned(viz_engine.render_payload(path, 16)[0], _DP_ONLY_KINDS)
-        assert viz and viz < cpp, f"DP{i}: swviz does not place a subset of the core's cells"
-        assert cpp == viz | {(dp, row, col - 1, slot) for dp, row, col, slot in viz}, (
-            f"DP{i}: the core's extra cells are not the UI before each swviz bit")
-        checked += 1
-    assert checked, "demo config has no enabled data ports"
+def test_sink_wide_bit_follows_swviz(tmp_path):
+    """Each enabled demo port as a solo Sink with a wide bit (BitWidth_REG 1 and 2), in every
+    flow mode: on every configuration swviz does not flag as an error, the core places the
+    DATA and TX_PRESENT cells swviz places, each on its sample UI alone."""
+    from swi3s_studio.analysis.issues import ERROR
+    compared = 0
+    for bit_width in (1, 2):
+        for flow_mode in (0, 1, 2, 3):
+            cfg = demo_config()
+            for dp in cfg.dataports:
+                if dp.enabled:
+                    dp.port_direction, dp.bit_width, dp.flow_mode = True, bit_width, flow_mode
+            for i, path in _solo_paths(cfg, str(tmp_path)):
+                cells, _clashes, issues, _ncols, _nrows = viz_engine.render_payload(path, 16)
+                if any(x.severity == ERROR for x in issues):
+                    continue
+                cpp = _owned(swi3score.grid_from_config(text_of(path), 16), _DP_ONLY_KINDS)
+                viz = _owned(cells, _DP_ONLY_KINDS)
+                assert cpp == viz, (f"DP{i} BitWidth {bit_width} FlowMode {flow_mode}: "
+                                    f"C++-only={sorted(cpp - viz)[:3]} "
+                                    f"swviz-only={sorted(viz - cpp)[:3]}")
+                compared += 1
+    assert compared, "no configuration swviz accepts was compared"
 
 
 def test_txpresent_present_iff_flow_controlled():
@@ -142,7 +148,7 @@ def test_txpresent_present_iff_flow_controlled():
             rows = max(1, min(int(cfg.rows_to_draw), 64))
             path = cfg.to_csv_file(os.path.join(d, f"fm{fm}.csv"))
             cpp_txp = any(c["slot"] == _TXP and not c.get("is_cds")
-                          for c in swi3score.grid_from_csv(path, rows))
+                          for c in swi3score.grid_from_config(text_of(path), rows))
             viz_txp = any(c["slot"] == _TXP and not c.get("is_cds")
                           for c in viz_engine.render_payload(path, rows)[0])
             assert cpp_txp == expect_txp, (
@@ -168,7 +174,7 @@ def test_cell_dp_is_the_logical_dataport_number_not_the_slot_index():
         cfg = BusConfig.from_csv(csv)
     rows = max(1, min(int(cfg.rows_to_draw), 64))
 
-    declared = {i: (dp.device_number, dp.dp_number)
+    declared = {i: (-1 if dp.device == Manager() else dp.device.number, dp.dp_number)
                 for i, dp in enumerate(cfg.dataports) if dp.enabled}
     numbers = [n for _dev, n in declared.values()]
     assert numbers != sorted(set(declared)), \
@@ -177,7 +183,7 @@ def test_cell_dp_is_the_logical_dataport_number_not_the_slot_index():
     with tempfile.TemporaryDirectory() as d:
         for i, path in _solo_paths(cfg, d):
             dev_declared, dp_declared = declared[i]
-            cpp = {(c["device"], c["dp"]) for c in swi3score.grid_from_csv(path, rows)
+            cpp = {(c["device"], c["dp"]) for c in swi3score.grid_from_config(text_of(path), rows)
                    if c["dp"] >= 0 and not c.get("is_cds")}
             viz = {(c["device"], c["dp"]) for c in viz_engine.render_payload(path, rows)[0]
                    if c["dp"] >= 0 and not c.get("is_cds")}
@@ -237,7 +243,7 @@ def test_a_managers_tail_into_its_own_two_ui_sync0_is_suppressed():
 def test_the_core_places_the_figures_cells_as_the_swviz_engine_does():
     """`grid_from_csv` lays out the same figure as the swviz engine: Sync0 in its S0Width
     columns, 18 and 19, of every row, no Tail in them, and the same per-port cells."""
-    cells = swi3score.grid_from_csv(_TAIL_FIGURE, 8)
+    cells = swi3score.grid_from_config(text_of(_TAIL_FIGURE), 8)
     at = _cells_at(cells)
     for row in range(8):
         assert (-1, _S0) in at[(row, 18)] and (-1, _S0) in at[(row, 19)], row
@@ -252,7 +258,7 @@ def test_a_one_ui_sync0_leaves_the_managers_tail_before_it(tmp_path):
         text = f.read().replace("\nS0Width,2\n", "\nS0Width,1\n")
     path = tmp_path / "s0_1.csv"
     path.write_text(text, encoding="utf-8")
-    cpp = _owned(swi3score.grid_from_csv(str(path), 8))
+    cpp = _owned(swi3score.grid_from_config(text_of(str(path)), 8))
     assert cpp == _owned(viz_engine.render_payload(str(path), 8)[0])
     assert {(8, row, 18, _TAIL) for row in range(3)} <= cpp
 
@@ -268,7 +274,7 @@ def test_a_drq_in_the_last_ui_of_an_interval_follows_that_intervals_skip(tmp_pat
     cfg = BusConfig(num_columns=15, skipping_denominator=2, rows_to_draw=8)
     dp = cfg.dataports[0]
     dp.enabled = True
-    dp.device_number = 3
+    dp.device = Device(3)
     dp.port_direction = True
     dp.flow_mode = int(FlowMode.RX_CONTROLLED)
     dp.enable_ch = 0b1
@@ -279,7 +285,7 @@ def test_a_drq_in_the_last_ui_of_an_interval_follows_that_intervals_skip(tmp_pat
     dp.fcp_offset = 1
     path = cfg.to_csv_file(str(tmp_path / "drq_last_ui.csv"))
     kinds = _DP_ONLY_KINDS | {int(GridSlot.DRQ)}
-    cpp = _owned(swi3score.grid_from_csv(path, 8), kinds)
+    cpp = _owned(swi3score.grid_from_config(text_of(path), 8), kinds)
     viz = _owned(viz_engine.render_payload(path, 8)[0], kinds)
     assert cpp == viz, f"C++-only={sorted(cpp - viz)} swviz-only={sorted(viz - cpp)}"
     assert sorted(row for _dp, row, _col, slot in cpp if slot == int(GridSlot.DRQ)) == [1, 5]

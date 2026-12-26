@@ -13,12 +13,12 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QDialogButtonBox,
-    QLabel,
     QListWidget,
     QVBoxLayout,
 )
 
 from ..import_notes import ImportNote
+from . import plain
 from .copyable import enable_copy
 from .theme import analyzer_stylesheet
 
@@ -54,7 +54,7 @@ class ImportWarningsDialog(QDialog):
 
         lay = QVBoxLayout(self)
         n = len(self.warnings)
-        head = QLabel(f"{n} import warning{'s' if n != 1 else ''}. The import went ahead; "
+        head = plain.label(f"{n} import warning{'s' if n != 1 else ''}. The import went ahead; "
                       "these are the parts of the file that were not read as written.")
         head.setWordWrap(True)
         lay.addWidget(head)

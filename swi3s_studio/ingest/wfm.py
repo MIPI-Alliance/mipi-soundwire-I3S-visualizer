@@ -33,6 +33,7 @@ import os
 import re
 import struct
 import weakref
+from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -154,32 +155,103 @@ def _held_points(path: str, curve_off: int, bytes_per_point: int) -> int:
     return max(0, (os.path.getsize(path) - max(0, curve_off)) // max(1, bytes_per_point))
 
 
-def read_header(path: str) -> Dict[str, float]:
-    """What a .wfm is, from its first kilobyte: ``{"sample_rate_hz", "n_points", "t0",
-    "duration_s"}``. Every field read_wfm takes before the curve sits below 0x340, so the
-    Open Capture dialog learns a pair's length without reading either record. A sample
-    interval that read_wfm refuses is refused here with the same ValueError.
-    `n_points` is the curve the header gives, cut to the points the file holds."""
-    with open(path, "rb") as f:
-        data = f.read(_HEADER_BYTES)
-    if len(data) < 0x340:
+# The end of the header fields read: a curve starting before it would read them as samples.
+_HEADER_END = _POSTCHARGE_START_OFF_V3 + 4
+
+
+@dataclass(frozen=True)
+class WfmHeader:
+    """The fields of a version-3 .wfm header that the readers take (:func:`_header`):
+    the curve's element type, its absolute file offset and the points the header gives,
+    the sample interval and start time, and the vertical scale and offset."""
+    version: int
+    dtype: np.dtype
+    curve_off: int
+    n_points: int
+    dt: float
+    t0: float
+    v_scale: float
+    v_offset: float
+
+
+def _header(data: bytes, path: str) -> WfmHeader:
+    """The one parse of a .wfm header (`data`, the file's first `_HEADER_BYTES`).
+    ValueError, or NotImplementedError for a layout this reader does not implement, naming
+    `path`: a header too short, an unrecognised byte order or version tag, a version other
+    than 3, a data type other than single-valued, an unknown element type or one whose
+    size is not the header's bytes per point, a sample interval `_check_interval` refuses,
+    and a curve that starts inside the header (before `_HEADER_END`, through either the
+    curve buffer start or the data start)."""
+    if len(data) < _HEADER_END:
         raise ValueError(f"{path}: too short for a .wfm header ({len(data)} bytes)")
     endian = _endianness(data, path)
     version = _version(data, path)
     if version != 3:
-        raise NotImplementedError(f"{path}: .wfm version {version} is not supported")
-    bytes_per_point = struct.unpack_from(f"{endian}B", data, _BYTES_PER_POINT_OFF)[0]
-    dt = struct.unpack_from(f"{endian}d", data, _DT_OFF_V3)[0]
-    t0 = struct.unpack_from(f"{endian}d", data, _T0_OFF_V3)[0]
-    data_start = struct.unpack_from(f"{endian}I", data, _DATA_START_OFF_V3)[0]
-    postcharge_start = struct.unpack_from(f"{endian}I", data, _POSTCHARGE_START_OFF_V3)[0]
-    n = max(0, (postcharge_start - data_start) // max(1, bytes_per_point))
-    curve_buffer_start = struct.unpack_from(f"{endian}i", data, _CURVE_BUFFER_START_OFF)[0]
-    n = min(n, _held_points(path, curve_buffer_start + data_start, bytes_per_point))
+        # Only version 3 field offsets are implemented. Earlier/later versions move
+        # the static/horizontal/curve-object field offsets used below, so bail
+        # loudly rather than misread the header.
+        raise NotImplementedError(
+            f"{path}: .wfm version {version} is not supported (only version 3 "
+            f"field offsets are implemented); add offsets for this version "
+            f"before reading it")
+
+    def field(fmt: str, off: int):
+        return struct.unpack_from(f"{endian}{fmt}", data, off)[0]
+
+    bytes_per_point = field("B", _BYTES_PER_POINT_OFF)
+    data_type = field("i", _DATA_TYPE_OFF)
+    if data_type != _EXPECTED_DATA_TYPE:
+        raise NotImplementedError(
+            f"{path}: .wfm data_type {data_type} is not supported (expected "
+            f"{_EXPECTED_DATA_TYPE}, single-valued)")
+    v_format = field("i", _V_FORMAT_OFF)
+    if v_format not in _V_FORMAT_CODES:
+        raise NotImplementedError(f"{path}: .wfm v_format code {v_format} is not supported")
+    fmt_char, fmt_size = _V_FORMAT_CODES[v_format]
+    if fmt_size != bytes_per_point:
+        raise ValueError(
+            f"{path}: bytes_per_point ({bytes_per_point}) doesn't match v_format "
+            f"{v_format} ('{fmt_char}', {fmt_size} bytes) — unrecognised layout")
+    dt = field("d", _DT_OFF_V3)
     _check_interval(path, dt)
-    return {"sample_rate_hz": 1.0 / dt,
-            "n_points": float(n),
-            "t0": float(t0), "duration_s": float(n * dt)}
+    curve_buffer_start = field("i", _CURVE_BUFFER_START_OFF)
+    data_start = field("I", _DATA_START_OFF_V3)
+    curve_off = curve_buffer_start + data_start
+    if curve_off < _HEADER_END:
+        raise ValueError(f"{path}: .wfm curve offset {curve_off} (curve buffer start "
+                         f"{curve_buffer_start} + data start {data_start}) lies inside the "
+                         f"{_HEADER_END}-byte header (malformed header)")
+    n = (field("I", _POSTCHARGE_START_OFF_V3) - data_start) // bytes_per_point
+    return WfmHeader(version, np.dtype(f"{endian}{fmt_char}"), curve_off, int(n),
+                     float(dt), float(field("d", _T0_OFF_V3)), float(field("d", _V_SCALE_OFF)),
+                     float(field("d", _V_OFFSET_OFF)))
+
+
+def _checked_header(path: str) -> WfmHeader:
+    """The header of the .wfm at `path` (:func:`_header`), refused as :func:`_header`
+    refuses it and, naming `path`, when its curve holds no point or runs past the file's
+    end. The one validation of `read_header` and `read_wfm`."""
+    with open(path, "rb") as f:
+        h = _header(f.read(_HEADER_BYTES), path)
+    if h.n_points <= 0:
+        raise ValueError(f"{path}: empty or malformed curve ({h.n_points} points between the "
+                         f"data start and the postcharge start)")
+    held = _held_points(path, h.curve_off, h.dtype.itemsize)
+    if held < h.n_points:
+        raise ValueError(f"{path}: truncated curve ({held * h.dtype.itemsize} of "
+                         f"{h.n_points * h.dtype.itemsize} bytes at offset {h.curve_off})")
+    return h
+
+
+def read_header(path: str) -> Dict[str, float]:
+    """What a .wfm is, from its first kilobyte and its size: ``{"sample_rate_hz",
+    "n_points", "t0", "duration_s"}``. Every field read_wfm takes before the curve is in
+    the header, so the Open Capture dialog learns a pair's length without reading either
+    record; a file read_wfm refuses before reading the curve is refused here with the same
+    error (:func:`_checked_header`)."""
+    h = _checked_header(path)
+    return {"sample_rate_hz": 1.0 / h.dt, "n_points": float(h.n_points), "t0": h.t0,
+            "duration_s": float(h.n_points * h.dt)}
 
 
 def read_wfm_pair(clock_path: str, data_path: str, max_bytes: Optional[int] = None
@@ -241,64 +313,8 @@ def read_wfm(path: str, max_bytes: Optional[int] = None) -> Dict[str, Any]:
     budget. A curve the file does not hold is refused as truncated before it is priced.
     To read both files of a pair, use :func:`read_wfm_pair`, which checks the pair once
     before either is read."""
-    with open(path, "rb") as f:
-        data = f.read(_HEADER_BYTES)
-    if len(data) < 0x340:
-        raise ValueError(f"{path}: too short for a .wfm header ({len(data)} bytes)")
-
-    endian = _endianness(data, path)
-    version = _version(data, path)
-    if version != 3:
-        # Only version 3 field offsets are implemented. Earlier/later versions move
-        # the static/horizontal/curve-object field offsets used below, so bail
-        # loudly rather than misread the header.
-        raise NotImplementedError(
-            f"{path}: .wfm version {version} is not supported (only version 3 "
-            f"field offsets are implemented); add offsets for this version "
-            f"before reading it")
-
-    bytes_per_point = struct.unpack_from(f"{endian}B", data, _BYTES_PER_POINT_OFF)[0]
-    curve_buffer_start = struct.unpack_from(f"{endian}i", data, _CURVE_BUFFER_START_OFF)[0]
-    data_type = struct.unpack_from(f"{endian}i", data, _DATA_TYPE_OFF)[0]
-    if data_type != _EXPECTED_DATA_TYPE:
-        raise NotImplementedError(
-            f"{path}: .wfm data_type {data_type} is not supported (expected "
-            f"{_EXPECTED_DATA_TYPE}, single-valued)")
-
-    v_scale = struct.unpack_from(f"{endian}d", data, _V_SCALE_OFF)[0]
-    v_offset = struct.unpack_from(f"{endian}d", data, _V_OFFSET_OFF)[0]
-    v_format = struct.unpack_from(f"{endian}i", data, _V_FORMAT_OFF)[0]
-    if v_format not in _V_FORMAT_CODES:
-        raise NotImplementedError(f"{path}: .wfm v_format code {v_format} is not supported")
-    fmt_char, fmt_size = _V_FORMAT_CODES[v_format]
-    if fmt_size != bytes_per_point:
-        raise ValueError(
-            f"{path}: bytes_per_point ({bytes_per_point}) doesn't match v_format "
-            f"{v_format} ('{fmt_char}', {fmt_size} bytes) — unrecognised layout")
-
-    dt = struct.unpack_from(f"{endian}d", data, _DT_OFF_V3)[0]
-    t0 = struct.unpack_from(f"{endian}d", data, _T0_OFF_V3)[0]
-    _check_interval(path, dt)
-
-    data_start = struct.unpack_from(f"{endian}I", data, _DATA_START_OFF_V3)[0]
-    postcharge_start = struct.unpack_from(f"{endian}I", data, _POSTCHARGE_START_OFF_V3)[0]
-    n = (postcharge_start - data_start) // bytes_per_point
-    if n <= 0:
-        raise ValueError(f"{path}: empty or malformed curve (data_start={data_start}, "
-                         f"postcharge_start={postcharge_start})")
-
-    curve_off = curve_buffer_start + data_start
-    if curve_off < 0:
-        raise ValueError(f"{path}: .wfm curve offset {curve_off} is negative "
-                         f"(malformed header)")
-    dtype = np.dtype(f"{endian}{fmt_char}")
-    if dtype.itemsize != struct.calcsize(f"{endian}{fmt_char}"):
-        raise AssertionError(f"{path}: dtype/struct size mismatch for format '{fmt_char}'")
-    held = _held_points(path, curve_off, dtype.itemsize)
-    if held < n:
-        raise ValueError(f"{path}: truncated curve ({held * dtype.itemsize} of "
-                         f"{n * dtype.itemsize} bytes at offset {curve_off})")
-
+    h = _checked_header(path)
+    n, curve_off, dtype = h.n_points, h.curve_off, h.dtype
     analog.check_budget(path, n, predict_pair_peak_bytes(n), max_bytes)
     with open(path, "rb") as f:
         f.seek(curve_off)
@@ -311,15 +327,12 @@ def read_wfm(path: str, max_bytes: Optional[int] = None) -> Dict[str, Any]:
     # Converted in place: the same per-element arithmetic as codes * v_scale + v_offset.
     volts = codes.astype(np.float64)
     del codes, raw
-    volts *= v_scale
-    volts += v_offset
-    time = _time_axis(n, dt, t0)
-    sample_rate_hz = 1.0 / dt
-
+    volts *= h.v_scale
+    volts += h.v_offset
     return {
-        "time": time,
+        "time": _time_axis(n, h.dt, h.t0),
         "volts": volts,
-        "sample_rate_hz": sample_rate_hz,
+        "sample_rate_hz": 1.0 / h.dt,
         "label": _base_name(path),
-        "version": version,
+        "version": h.version,
     }
