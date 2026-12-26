@@ -15,6 +15,10 @@ UI period and clock high/low split (duty).
 Every transition in the range is measured; only the duty is estimated from a window.
 The range is one audio-mode region (Session.timing_regions), a span of constant clock
 rate; each region is measured on its own.
+
+RULE: work and memory follow the region's edges, not the capture's (`Capture.window`): a
+region is measured exactly as if it were cut out, so the edge-count gate counts the region's
+edges.
 """
 from __future__ import annotations
 
@@ -50,7 +54,8 @@ def measure_bus_timing(capture, *, segments=None, start_sample: int = 0,
                        end_sample: Optional[int] = None, max_edges: int = 3_000_000,
                        recovered_clock=None) -> Optional[BusTiming]:
     """Measure setup/hold for `capture` over the audio-mode region [start_sample,
-    end_sample). Returns None if there aren't enough edges to measure.
+    end_sample). Returns None when the region holds fewer than 100 clock edges or fewer than
+    16 data edges (PHY3: 16 DP edges), as the region cut out does.
 
     Every data transition in the range is measured. The §5.1.2 link-control / cold-start
     region (long idle gaps, not sampled UIs) is excluded: it precedes the audio start.
@@ -68,21 +73,32 @@ def measure_bus_timing(capture, *, segments=None, start_sample: int = 0,
     if recovered_clock is not None:
         return _measure_dlv_timing(capture, segments, start_sample, end_sample,
                                    recovered_clock, max_edges)
-    clk = np.asarray(capture.clock_edges, dtype=np.int64)
-    dat = np.asarray(capture.data_edges, dtype=np.int64)
+    all_clk, all_dat = capture.edges("clock"), capture.edges("data")
     rate = int(capture.sample_rate_hz) or 1
-    if clk.size < 100 or dat.size < 16:
-        return None
     to_ns = 1e9 / rate
-    n = clk.size
+    n = int(all_clk.size)
     initial_clock = bool(capture.initial_clock)
     initial_data = bool(capture.initial_data)
 
     # Clock-edge bounds of the region: [c0, c1) in edge-index space. c1 is the boundary
     # edge (the next region's first edge) — a transition sampled there sits in the
     # handover UI that spans the clock-rate change, so it's excluded from BOTH regions.
-    c0 = int(_ss(clk, int(start_sample), side="left")) if start_sample > 0 else 0
-    c1 = int(_ss(clk, int(end_sample), side="left")) if end_sample is not None else n
+    # An edge exactly at a start past 0 is the level the region starts at, not one of its
+    # edges, as `Capture.subcapture` folds it.
+    c0 = int(_ss(all_clk, int(start_sample), side="right")) if start_sample > 0 else 0
+    c1 = int(_ss(all_clk, int(end_sample), side="left")) if end_sample is not None else n
+    in_region = (int(_ss(all_dat, (1 << 62) if end_sample is None else int(end_sample),
+                         side="left"))
+                 - int(_ss(all_dat, int(start_sample),
+                           side="right" if start_sample > 0 else "left")))
+    if c1 - c0 < 100 or in_region < 16:
+        return None
+    # The region's clock edges and one more on each side (`i0` is the first one's index), and
+    # the data edges a measured transition can be: from edge c0 to edge c1 - 1 (`j0` first).
+    i0 = max(0, c0 - 1)
+    clk = all_clk[i0:min(n, c1 + 1)]
+    j0 = int(_ss(all_dat, int(all_clk[c0]), side="left"))
+    dat = all_dat[j0:int(_ss(all_dat, int(all_clk[c1 - 1]), side="left"))]
 
     # Clock duty + UI period from a window of up to `max_edges` of THIS region's gaps.
     # Edge k (0-based) leaves state = initial_clock ^ ((k+1) & 1); `rising` is that state.
@@ -90,7 +106,7 @@ def measure_bus_timing(capture, *, segments=None, start_sample: int = 0,
     # The duty window stays strictly inside [c0, c1), never past the handover edge at c1.
     # A region with < 2 edges has no measurable gap; ui/high/low then fall back to 0
     # (unknown).
-    clkw = clk[w0:min(c1, w0 + max_edges)]
+    clkw = clk[w0 - i0:min(c1, w0 + max_edges) - i0]
     rising_w = (initial_clock ^ (((np.arange(w0, w0 + clkw.size) + 1) & 1) == 1))
     gapw = np.diff(clkw) * to_ns
     after_rising = rising_w[:-1]
@@ -109,26 +125,26 @@ def measure_bus_timing(capture, *, segments=None, start_sample: int = 0,
     # margin (d - clk[e-1], how long the old value was held after it was last sampled).
     # Both bounding edges must lie strictly inside the region (c0 < end_i < c1), which
     # excludes the handover UI at the boundary.
-    end_i = np.searchsorted(clk, dat, side="right")      # first sample edge > d (UI end)
+    end_i = i0 + np.searchsorted(clk, dat, side="right")  # first sample edge > d (UI end)
     ok = (end_i >= c0 + 1) & (end_i <= min(c1, n) - 1)
     # A transition is measured only inside a real UI: its bounding clock gap is at most 1.5
     # times that clock phase's median, plus one sample. A longer gap is a clock pause, not a
     # UI, and its margins have no meaning.
     if clk_high > 0.0 and clk_low > 0.0:
-        ei = np.clip(end_i, 1, n - 1)
+        ei = np.clip(end_i, c0 + 1, c1 - 1)
         starts_high = initial_clock ^ (((ei - 1) & 1) == 0)    # edge ei-1 rose: clock high
         phase = np.where(starts_high, clk_high, clk_low) / to_ns
-        ok &= (clk[ei] - clk[ei - 1]) <= 1.5 * phase + 1
+        ok &= (clk[ei - i0] - clk[ei - 1 - i0]) <= 1.5 * phase + 1
     d, end_i = dat[ok], end_i[ok]
     start_i = end_i - 1
-    setup = (clk[end_i] - d) * to_ns                     # data edge -> its sampling edge
-    hold = (d - clk[start_i]) * to_ns                    # previous sample edge -> data edge
+    setup = (clk[end_i - i0] - d) * to_ns                # data edge -> its sampling edge
+    hold = (d - clk[start_i - i0]) * to_ns               # previous sample edge -> data edge
     # Polarity from the absolute edge-index parity (no need to materialise a full array).
     setup_pol = (initial_clock ^ (((end_i + 1) & 1) == 1))      # sampling edge
     hold_pol = (initial_clock ^ ((start_i & 1) == 0))           # previous edge (== end_i-1)
     # Data-transition direction: the data line's level *after* the edge (its index in
     # `dat` sets the toggle parity, same convention as the clock's `rising`).
-    d_abs = np.nonzero(ok)[0]
+    d_abs = j0 + np.flatnonzero(ok)
     data_rising = (initial_data ^ (((d_abs + 1) & 1) == 1))
     # Frame column of each transition: its UI (end_i) minus the containing segment's
     # start_ui, modulo that segment's column count. -1 when geometry is unknown.
@@ -159,18 +175,20 @@ def _measure_dlv_timing(capture, segments, start_sample, end_sample, recovered_c
     edges + each row's column count (the row rate is constant; UI = row_period / columns),
     so it tracks the 4x bit-clock change across a Safe-Lock -> operational commit."""
     syncs, ui = recovered_clock
-    syncs = np.asarray(syncs, dtype=np.int64)
+    syncs = np.asarray(syncs)                                # read in place, not copied
     rate = int(capture.sample_rate_hz) or 1
     to_ns = 1e9 / rate
-    dp = np.asarray(capture.clock_edges, dtype=np.int64)     # DLV: the DP wire's transitions
-    if syncs.size < 2 or dp.size < 16 or not (ui and ui > 0):
-        return None
     lo = int(start_sample)
     hi = int(end_sample) if end_sample is not None else int(syncs[-1])
+    all_dp = capture.edges("clock")                          # DLV: the DP wire's transitions
+    j0 = int(_ss(all_dp, lo, side="left"))
+    dp = capture.window("clock", lo, hi)                     # the region's DP transitions
+    if syncs.size < 2 or dp.size < 16 or not (ui and ui > 0):
+        return None
     # Whole rows strictly inside [lo, hi]. Partial boundary rows are excluded: a row that
     # straddles a commit would be subdivided at the adjacent region's column count.
-    i0 = int(np.searchsorted(syncs, lo, side="left"))          # first row starting at/after lo
-    i1 = int(np.searchsorted(syncs, hi, side="right")) - 1     # last row starting at/before hi
+    i0 = int(_ss(syncs, lo, side="left"))                      # first row starting at/after lo
+    i1 = int(_ss(syncs, hi, side="right")) - 1                 # last row starting at/before hi
     if i1 - i0 < 1:
         return None
     starts = syncs[i0:i1].astype(np.float64)
@@ -198,10 +216,10 @@ def _measure_dlv_timing(capture, segments, start_sample, end_sample, recovered_c
         return None
     # Each DP transition d in [lo, hi] sits between two mid-UI sample points; both must
     # exist (strictly inside the grid) so setup AND hold are defined.
-    d = dp[(dp >= lo) & (dp < hi)].astype(np.float64)
+    d = dp.astype(np.float64)
     j = np.searchsorted(sp, d, side="left")                  # first sample point >= d
     ok = (j >= 1) & (j <= sp.size - 1)
-    d, j = d[ok], j[ok]
+    d, j, d_abs = d[ok], j[ok], j0 + np.flatnonzero(ok)
     setup = (sp[j] - d) * to_ns                              # value stable before it was latched
     hold = (d - sp[j - 1]) * to_ns                           # value held after the previous latch
     # UI period of THIS region (row period / its columns), from the region's own rows, not
@@ -218,7 +236,6 @@ def _measure_dlv_timing(capture, segments, start_sample, end_sample, recovered_c
     # Data direction = the DP wire's level AFTER the transition (dp IS the DP wire /
     # clock_edges). Level after the k-th edge = initial ^ ((k+1) odd) — the same parity the
     # FBCSE path uses; a bare (k odd) is inverted (swaps the eye's rising/falling colours).
-    d_abs = np.searchsorted(dp, d.astype(np.int64), side="left")
     data_rising = (bool(capture.initial_clock) ^ (((d_abs + 1) & 1) == 1))   # DP level after the transition
     return BusTiming(
         sample_rate_hz=rate, ui_ns=ui_ns, clock_high_ns=ui_ns * 0.5, clock_low_ns=ui_ns * 0.5,

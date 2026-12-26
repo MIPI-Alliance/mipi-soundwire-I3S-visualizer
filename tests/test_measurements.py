@@ -2,6 +2,8 @@
 
 Run: python3 -m pytest tests/test_measurements.py
 """
+from audio_streams import one_row_each
+
 from swi3s_studio.analysis import capture_measurements
 from swi3s_studio.session import Session
 
@@ -292,7 +294,7 @@ def test_pm_actions_list_the_first_eight_and_count_them_all():
                 "address": PM_ACTION_ADDR, "data": bytes([1]), "device_mask": 1,
                 "bus_row": 100 + i, "start_sample": i}
     s = SimpleNamespace(link_control=None, link_controls=[], commands=[write(i) for i in range(9)],
-                        register_map=RegisterMap.load(), capture=None)
+                        register_map=RegisterMap.default(), capture=None)
     rows = _link_control_rows(s)
     assert ("PM actions", "9") in rows
     assert [r[0] for r in rows if r[0].startswith("  row")] == [f"  row {100 + i}" for i in range(8)]
@@ -383,10 +385,10 @@ def test_a_mixed_size_store_records_its_channel_size_range():
             "value": np.r_[np.arange(pdm) & 1, np.arange(pcm)].astype(np.uint32),
             "index": np.arange(n, dtype=np.uint64),
             "start_sample": (np.arange(n) * 8).astype(np.uint64)}
-    store = AudioStore.from_audio_columns(cols, {(0, 0): 2_822_400.0},
+    store = AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): 2_822_400.0},
                                           capture_rate_hz=8 * 2_822_400.0)
     assert store.native_size_range(0, 0, 0) == (1, 16)
-    one = AudioStore.from_audio_columns({**cols, "sample_size": np.full(n, 16, np.int32)},
+    one = AudioStore.from_audio_columns(one_row_each({**cols, "sample_size": np.full(n, 16, np.int32)}),
                                         {(0, 0): 2_822_400.0},
                                         capture_rate_hz=8 * 2_822_400.0)
     assert one.native_size_range(0, 0, 0) is None
@@ -577,3 +579,35 @@ def test_a_manager_data_port_is_tagged_manager_as_the_devices_section_names_it()
     labels = [r[0] for r in rows]
     assert "Manager DP2 channels" in labels and "Dev3 DP1 channels" in labels
     assert not any(label.startswith("Dev-1") for label in labels)
+
+
+class _FirstStream:
+    """An AudioStore that holds only the first stream of `store`."""
+
+    def __init__(self, store):
+        self._store = store
+
+    def streams(self):
+        return list(self._store.streams())[:1]
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+
+def _port_tags(rows):
+    """(the Devices section's data-port lists, the Data Ports section's row tags)."""
+    return ([r[1] for r in rows if r[0].strip() == "data ports"],
+            [r[0][:-len(" channels")] for r in rows
+             if r[0].endswith(" channels") and " DP" in r[0]])
+
+
+def test_capture_measurements_reads_the_store_given_else_the_sessions():
+    """capture_measurements' Devices and Data Ports sections both read the store given, and
+    the Session's store when none is given."""
+    from swi3s_studio.analysis.measurements import capture_measurements
+    from swi3s_studio.session import Session
+    s = Session.from_demo(32, phy=2, cold_start=True)
+    own = s.audio_store()
+    assert _port_tags(capture_measurements(s)) == _port_tags(capture_measurements(s, own)) == (
+        ["DP0, DP1, DP2, DP3"], ["Dev0 DP0", "Dev0 DP1", "Dev0 DP2", "Dev0 DP3"])
+    assert _port_tags(capture_measurements(s, _FirstStream(own))) == (["DP0"], ["Dev0 DP0"])

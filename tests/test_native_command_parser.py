@@ -11,8 +11,7 @@ phase's responses with their protocol spacers, and idle 0x155 spacers after.
 - Only an SSCR or DSCR commits: a confirmed Commit with a reserved opcode is named by its
   number, carries is_commit False and leaves the staged registers uncommitted.
 - A WriteA32 decodes its device mask, packet length, address and data; one byte changed in
-  its Manager Packet or its CRC makes crc_valid False, and command_store.register_writes
-  skips it. One byte changed in a ReadData delivery makes read_data_crc_valid False.
+  its Manager Packet or its CRC makes crc_valid False. One byte changed in a ReadData delivery makes read_data_crc_valid False.
 - A completed ReadData clears its device's pending read: the next ReadData with no
   ReadSetup before it reads 1 byte and carries no address.
 - The Device Mask's first token carries devices 8..11.
@@ -260,7 +259,7 @@ def _decode(phases):
     for _ in range(2):
         cds += _ping() + _idle(2)
     levels = _bus(4, {0: cds + _idle(4)})
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.forced_column_count, st.decode_audio = 4, False
     d = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, 4), st)
     d.run()
@@ -276,10 +275,8 @@ def test_a_write_a32_header_and_packet_decode():
 
 
 def test_a_corrupted_packet_or_read_data_fails_its_crc():
-    from swi3s_studio.store import command_store
     good, payload, crc = _decode([_write(), _write(corrupt=8), _write(corrupt=13)])
     assert [c["crc_valid"] for c in (good, payload, crc)] == [True, False, False]
-    assert [w[1] for w in command_store.register_writes([good, payload, crc])] == [0x1004]
     reads = _decode([_read_setup(0x001, 2, 0x1004, 0, [0x12, 0x34]),
                      _read_setup(0x001, 2, 0x1004, 0, [0x12, 0x34], corrupt=True)])
     assert [(c["command"], c["crc_valid"], c["has_read_data"], c["read_data_crc_valid"])
@@ -328,7 +325,7 @@ def test_a_bad_header_is_named_as_one_and_flagged_in_the_decode():
             [("Bad header", "?", False), ("WriteA32", "Write", True)], garble
     dec = swi3score.Decoder(swi3score.MemorySampleSource(swi3score.make_demo_levels(8),
                                                          98_304_000, 4),
-                            swi3score.DecoderSettings())
+                            swi3score.DecoderSettings(starts_at_cold_start=True))
     dec.run()
     cmds = dec.commands()
     assert cmds and all(c["header_valid"] is True for c in cmds)
@@ -352,7 +349,7 @@ def test_only_an_sscr_or_dscr_commits_the_staged_registers():
         cds = _idle(4)
         for p in [_ping(), write, _confirmed_commit(opcode)] + [_ping()] * 20:
             cds += p + _idle(2)
-        st = swi3score.DecoderSettings()
+        st = swi3score.DecoderSettings(starts_at_cold_start=True)
         st.forced_column_count, st.decode_audio = 4, False
         d = swi3score.Decoder(swi3score.MemorySampleSource(_bus(4, {0: cds + _idle(4)}),
                                                            98_304_000, 4), st)

@@ -1,17 +1,28 @@
 // Visualizer-format CSV loader for audio configuration. See CDpConfig.h.
 //
-// CSV layout (one field per line): interface fields are "Name,value"; per-
-// dataport fields are "Name,v0,v1,...,v11" (one column per dataport). Field
-// names match the visualizer's CSVFields. Cells are read as Python's csv reader with
-// newline='' reads them: a line ends at LF, CR LF or a lone CR outside a quoted cell, and a
-// cell opening with '"' is quoted, may span lines and holds ',' and doubled '""' as
-// literals. Unknown fields are ignored and reported, except the visualizer-only ones; a
-// row the decode reads that the file does not carry keeps its default and is reported.
+// CSV layout (one field per line): interface fields are "Name,value"; per-source CDS fields
+// "Name,v0,...,v12" (Manager, then Device 0..11); per-dataport fields "Name,v0,...,v11" (one
+// column per dataport). Rows are read as Python's csv reader with newline='' reads them: a
+// line ends at LF, CR LF or a lone CR outside a quoted cell, and a cell opening with '"' is
+// quoted, may span lines and holds ',' and doubled '""' as literals.
+//
+// Every row is a row of kConfigFields, the one list of the rows a config CSV carries; a key
+// that is none of them is ignored and reported, and a row with values and no key is reported.
+// Every cell is read by one grammar:
+// - trim: the code points Python's str.isspace() accepts (kSpaceCodePoints), at both ends;
+// - whole number: a full match of [+-]?(0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+), read exactly;
+// - decimal: a full match of [+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?;
+// - flag: true/false/yes/no/1/0, any case.
+// A cell that is none of its kind reads as a blank cell of that field reads, apart from
+// DeviceNumber_REG: a blank cell there keeps its port enabled, and one that is no number
+// disables it. A number outside its field's domain reads by the field's OutOfDomain policy.
+// Every cell not read as written is reported, one warning per field and kind.
 
 #include "CDpConfig.h"
 
 #include <cmath>
 #include <cstdlib>
+#include <cfloat>
 #include <climits>
 #include <fstream>
 #include <iomanip>
@@ -22,11 +33,8 @@
 #include <sstream>
 #include <unordered_set>
 #include <algorithm>
-#ifdef _WIN32
-#include <filesystem>
-#else
-#include <sys/stat.h>
-#endif
+#include <cstdio>
+#include <system_error>
 
 namespace {
 
@@ -34,15 +42,37 @@ namespace {
 constexpr double kMinRowRateKHz = 1.0;
 constexpr double kMaxRowRateKHz = 48000.0;
 
-// Cells LoadCsv could not read as written, by field name: "<where> '<cell>' read as <v>".
-// parseInt/parseBool record into it while LoadCsv runs on this thread; `tlField` and
-// `tlWhere` name the cell being read.
-thread_local std::map<std::string, std::vector<std::string>>* tlBadCells = nullptr;
-thread_local std::string tlField;
-thread_local std::string tlWhere;
-
 // The most characters (UTF-8 code points) of a cell a warning quotes.
 constexpr size_t kQuotedChars = 60;
+
+// The length of the well-formed UTF-8 sequence at `text[i]`, with its code point in `cp`;
+// 0 when the bytes there are not one.
+size_t decodeUtf8(const std::string& text, size_t i, char32_t& cp)
+{
+    const size_t n = text.size();
+    const unsigned char b = static_cast<unsigned char>(text[i]);
+    size_t len = 0;
+    unsigned char lo = 0x80, hi = 0xBF;     // the range of the second byte
+    if (b < 0x80) len = 1;
+    else if (b >= 0xC2 && b <= 0xDF) len = 2;
+    else if (b >= 0xE0 && b <= 0xEF) {
+        len = 3;
+        if (b == 0xE0) lo = 0xA0;
+        if (b == 0xED) hi = 0x9F;
+    } else if (b >= 0xF0 && b <= 0xF4) {
+        len = 4;
+        if (b == 0xF0) lo = 0x90;
+        if (b == 0xF4) hi = 0x8F;
+    }
+    if (len == 0 || i + len > n) return 0;
+    cp = len == 1 ? b : (b & (0x7F >> len));
+    for (size_t k = 1; k < len; ++k) {
+        const unsigned char c = static_cast<unsigned char>(text[i + k]);
+        if (c < (k == 1 ? lo : 0x80) || c > (k == 1 ? hi : 0xBF)) return 0;
+        cp = (cp << 6) | (c & 0x3F);
+    }
+    return len;
+}
 
 // `text` with each byte that is not part of a well-formed UTF-8 sequence replaced by
 // U+FFFD, so a warning that echoes file text converts to a Python str whatever the file holds.
@@ -50,29 +80,11 @@ std::string validUtf8(const std::string& text)
 {
     std::string out;
     out.reserve(text.size());
-    const size_t n = text.size();
     size_t i = 0;
-    while (i < n) {
-        const unsigned char b = static_cast<unsigned char>(text[i]);
-        size_t len = 0;
-        unsigned char lo = 0x80, hi = 0xBF;     // the range of the second byte
-        if (b < 0x80) len = 1;
-        else if (b >= 0xC2 && b <= 0xDF) len = 2;
-        else if (b >= 0xE0 && b <= 0xEF) {
-            len = 3;
-            if (b == 0xE0) lo = 0xA0;
-            if (b == 0xED) hi = 0x9F;
-        } else if (b >= 0xF0 && b <= 0xF4) {
-            len = 4;
-            if (b == 0xF0) lo = 0x90;
-            if (b == 0xF4) hi = 0x8F;
-        }
-        bool ok = len != 0 && i + len <= n;
-        for (size_t k = 1; ok && k < len; ++k) {
-            const unsigned char c = static_cast<unsigned char>(text[i + k]);
-            ok = c >= (k == 1 ? lo : 0x80) && c <= (k == 1 ? hi : 0xBF);
-        }
-        if (ok) {
+    char32_t cp = 0;
+    while (i < text.size()) {
+        const size_t len = decodeUtf8(text, i, cp);
+        if (len) {
             out.append(text, i, len);
             i += len;
         } else {
@@ -98,19 +110,12 @@ std::string clipQuoted(const std::string& raw)
     return text;
 }
 
-void noteBadCell(const std::string& raw, const std::string& readAs)
-{
-    if (tlBadCells == nullptr || tlField.empty()) return;
-    std::string where = tlWhere.empty() ? "" : tlWhere + " ";
-    (*tlBadCells)[tlField].push_back(where + "'" + clipQuoted(raw) + "' read as " + readAs);
-}
-
-// The longest prefix of `s` that is a decimal number, [+-] digits [. digits] [e [+-] digits]
-// with at least one mantissa digit, read in the classic locale whatever the process
-// LC_NUMERIC. Returns the prefix's length (0 when `s` does not open with a number) and sets
-// `value`; a prefix too large for a double sets `value` to infinity and one too small to 0,
-// as strtod and Python's float() read them.
-size_t parseDecimal(const std::string& s, double& value)
+// Whether `s` is a decimal number, a full match of
+// [+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?, read in the classic locale whatever the
+// process LC_NUMERIC into `value`. A number too large for a double reads as infinity, one
+// too small for a normal double as its nearest subnormal or 0, as Python's float() reads
+// them.
+bool readDecimal(const std::string& s, double& value)
 {
     auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
     size_t i = 0;
@@ -131,30 +136,34 @@ size_t parseDecimal(const std::string& s, double& value)
             ++i; ++mantissa;
         }
     }
-    if (mantissa == 0) { value = 0.0; return 0; }
+    if (mantissa == 0) return false;
     long long exponent = 0;
     if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
         size_t j = i + 1;
         const bool down = j < s.size() && s[j] == '-';
         if (j < s.size() && (s[j] == '+' || s[j] == '-')) ++j;
-        if (j < s.size() && isDigit(s[j])) {
-            for (; j < s.size() && isDigit(s[j]); ++j) {
-                if (exponent < 100000) exponent = exponent * 10 + (s[j] - '0');
-            }
-            if (down) exponent = -exponent;
-            i = j;
+        if (j == s.size() || !isDigit(s[j])) return false;
+        for (; j < s.size() && isDigit(s[j]); ++j) {
+            if (exponent < 100000) exponent = exponent * 10 + (s[j] - '0');
         }
+        if (down) exponent = -exponent;
+        i = j;
     }
-    std::istringstream in(s.substr(0, i));
+    if (i != s.size()) return false;
+    std::istringstream in(s);
     in.imbue(std::locale::classic());
     double v = 0.0;
     in >> v;
+    // A number out of a double's range fails the read. One too large reads as infinity; one
+    // too small keeps the subnormal the read stored (its nearest double), else 0.
     if (in.fail()) {
-        v = (lead + exponent > 0) ? HUGE_VAL : 0.0;
+        if (lead + exponent > 0) v = HUGE_VAL;
+        else if (!(std::fabs(v) > 0.0 && std::fabs(v) < DBL_MIN)) v = 0.0;
+        else v = std::fabs(v);
         if (negative) v = -v;
     }
     value = v;
-    return i;
+    return true;
 }
 
 // A finite `value` from 0 to below 1e16 as Python's repr writes it: the fewest decimals
@@ -188,70 +197,106 @@ std::string formatGeneral(double value)
     return out.str();
 }
 
+// The code points Python's str.isspace() accepts: a cell is trimmed of these at both ends.
+constexpr char32_t kSpaceCodePoints[] = {
+    0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x85, 0xA0, 0x1680,
+    0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+    0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+};
+
+bool isSpace(char32_t cp)
+{
+    return std::find(std::begin(kSpaceCodePoints), std::end(kSpaceCodePoints), cp) !=
+           std::end(kSpaceCodePoints);
+}
+
+// `s` without the white space (kSpaceCodePoints) at either end. Bytes that are not
+// well-formed UTF-8 are not white space.
 std::string trim(const std::string& s)
 {
-    size_t a = s.find_first_not_of(" \t\r\n");
-    if (a == std::string::npos) return "";
-    size_t b = s.find_last_not_of(" \t\r\n");
-    return s.substr(a, b - a + 1);
-}
-
-// Decimal, 0x hex or 0b binary. A cell that is not a number, or whose value does not fit
-// an int, reads as 0, and one with trailing characters as its leading digits; both are
-// recorded (noteBadCell). A blank cell reads as 0 unrecorded. A 0x or 0b prefix is followed
-// by a digit of its base (a sign or a space there is not a number), as the Python readers'
-// 0[xX][0-9a-fA-F]+ and 0[bB][01]+. Hex and binary parse at 64 bits on every platform, so
-// the same cell reads the same on all of them.
-int parseInt(const std::string& raw)
-{
-    auto narrow = [](unsigned long long v) {
-        if (v > static_cast<unsigned long long>(INT_MAX)) throw std::out_of_range("int");
-        return static_cast<int>(v);
-    };
-    auto isHex = [](char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-    };
-    std::string s = trim(raw);
-    if (s.empty()) return 0;
-    int value = 0;
-    size_t used = 0;
-    size_t start = 0;
-    try {
-        if (s.size() > 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
-            start = 2;
-            if (s[2] != '0' && s[2] != '1') throw std::invalid_argument("binary");
-            value = narrow(std::stoull(s.substr(2), &used, 2));
-        } else if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
-            start = 2;
-            if (!isHex(s[2])) throw std::invalid_argument("hex");
-            value = narrow(std::stoull(s.substr(2), &used, 16));
-        } else {
-            value = std::stoi(s, &used);
-        }
-    } catch (...) {
-        noteBadCell(s, "0");
-        return 0;
+    char32_t cp = 0;
+    size_t a = 0;
+    while (a < s.size()) {
+        const size_t len = decodeUtf8(s, a, cp);
+        if (len == 0 || !isSpace(cp)) break;
+        a += len;
     }
-    if (start + used != s.size()) noteBadCell(s, std::to_string(value));
-    return value;
+    size_t b = s.size();
+    while (b > a) {
+        size_t k = b - 1;
+        while (k > a && b - k < 4 && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80) --k;
+        if (decodeUtf8(s, k, cp) != b - k || !isSpace(cp)) break;
+        b = k;
+    }
+    return s.substr(a, b - a);
 }
 
-// true/1/yes and false/0/no, any case. Anything else reads as false and is recorded; a
-// blank cell reads as false unrecorded.
-bool parseBool(const std::string& raw)
+// A whole-number cell, a full match of [+-]?(0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+). Its
+// magnitude is held as its exact low 64 bits and whether it is larger, so the low bits of
+// any value are exact and no value wraps into another.
+struct Whole
 {
-    std::string s = trim(raw);
-    // ASCII only: a byte at or above 0x80 is kept as it is.
+    bool number = false;
+    bool negative = false;
+    unsigned long long low = 0;
+    bool overflow = false;
+
+    // The value, when it lies in lo..hi.
+    bool within(long long lo, long long hi, long long& v) const
+    {
+        if (overflow) return false;
+        if (!negative) {
+            if (low > static_cast<unsigned long long>(LLONG_MAX)) return false;
+            v = static_cast<long long>(low);
+        } else {
+            if (low > static_cast<unsigned long long>(LLONG_MAX) + 1) return false;
+            v = static_cast<long long>(0 - low);
+        }
+        return v >= lo && v <= hi;
+    }
+    // The low `bits` (1..31) of the value in two's complement.
+    long long lowBits(int bits) const
+    {
+        const unsigned long long u = negative ? 0 - low : low;
+        return static_cast<long long>(u & ((1ULL << bits) - 1));
+    }
+};
+
+Whole readWhole(const std::string& t)
+{
+    Whole w;
+    size_t i = 0;
+    if (i < t.size() && (t[i] == '+' || t[i] == '-')) w.negative = t[i++] == '-';
+    unsigned base = 10;
+    if (i + 1 < t.size() && t[i] == '0' && (t[i + 1] | 0x20) == 'x') { base = 16; i += 2; }
+    else if (i + 1 < t.size() && t[i] == '0' && (t[i + 1] | 0x20) == 'b') { base = 2; i += 2; }
+    if (i == t.size()) return Whole{};
+    for (; i < t.size(); ++i) {
+        const char c = t[i];
+        unsigned d = 99;
+        if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
+        else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') d = static_cast<unsigned>((c | 0x20) - 'a' + 10);
+        if (d >= base) return Whole{};
+        if (w.low > (ULLONG_MAX - d) / base) w.overflow = true;
+        w.low = w.low * base + d;
+    }
+    w.number = true;
+    return w;
+}
+
+// A flag cell: true/1/yes or false/0/no, any case. Returns false when it is neither.
+bool readFlag(const std::string& t, bool& value)
+{
+    std::string s = t;
     std::transform(s.begin(), s.end(), s.begin(), [](char c) {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
     });
-    if (s == "true" || s == "1" || s == "yes") return true;
-    if (!(s.empty() || s == "false" || s == "0" || s == "no")) noteBadCell(trim(raw), "false");
+    if (s == "true" || s == "1" || s == "yes") { value = true; return true; }
+    if (s == "false" || s == "0" || s == "no") { value = false; return true; }
     return false;
 }
 
-// The most items a warning lists; the rest are counted. BusConfig's import warnings list
-// the same number, so the two engines word a file's warnings alike.
+// The most items a warning lists; the rest are counted.
 constexpr size_t kListedItems = 3;
 // The Reserved CDS_TailWidth value (0..2 UI are defined).
 constexpr int kCdsTailReserved = 3;
@@ -267,53 +312,6 @@ std::string joinList(const std::vector<std::string>& items, size_t listed = kLis
     }
     if (items.size() > shown) out += " and " + std::to_string(items.size() - shown) + " more";
     return out;
-}
-
-// The rows the decode reads that a config CSV writer always writes, in the order the app
-// writes them, each with the legacy scalar row that stands in for it (or nullptr). A file
-// that carries neither spelling of a row is reported; Description is optional and the
-// visualizer-only rows are not read.
-struct ReadRow { const char* name; const char* legacy; };
-const ReadRow kReadRows[] = {
-    {"NumColumns_REG", nullptr}, {"SkippingDenominator_REG", nullptr},
-    {"PHY3Enabled", nullptr}, {"S1TailWidth_REG", nullptr}, {"EnforceS1Handover", nullptr},
-    {"CDS_BitWidth_REG", nullptr}, {"RowRate", nullptr},
-    {"CDS_GuardEnable_REG_PerSource", "CDS_GuardEnabled_REG"},
-    {"CDS_GuardPolarity_REG_PerSource", "CDS_GuardPolarity_REG"},
-    {"CDS_TailWidth_REG_PerSource", "CDS_TailWidth_REG"},
-    {"CDS_DriveType_REG_PerSource", "CDS_DriveType"},
-    {"CDS_EndDriveEarly_REG_PerSource", nullptr},
-    {"Enabled", nullptr}, {"DeviceNumber_REG", nullptr}, {"PortDirection_REG", nullptr},
-    {"EnableCh_REG", nullptr}, {"SampleSize_REG", nullptr}, {"SampleGrouping_REG", nullptr},
-    {"ChannelGrouping_REG", nullptr}, {"Spacing_REG", nullptr}, {"Interval_REG", nullptr},
-    {"Offset_REG", nullptr}, {"HorizontalStart_REG", nullptr}, {"HorizontalCount_REG", nullptr},
-    {"BitWidth_REG", nullptr}, {"TailWidth_REG", nullptr}, {"SkippingNumerator_REG", nullptr},
-    {"SubRowInterval_REG", nullptr}, {"FlowMode_REG", nullptr}, {"PortMode_REG", nullptr},
-    {"ScramblerEn_REG", nullptr}, {"GuardEnable_REG", nullptr}, {"GuardPolarity_REG", nullptr},
-    {"FCP_HorizontalStart_REG", nullptr}, {"FCP_BitWidth_REG", nullptr},
-    {"FCP_TailWidth_REG", nullptr}, {"FCP_Offset_REG", nullptr},
-    {"FCP_GuardEnable_REG", nullptr}, {"FCP_GuardPolarity_REG", nullptr},
-    {"DataPortNumber", nullptr}, {"ManagerDataport", nullptr},
-};
-
-// The older spelling of each per-source CDS row and its name. A row is read under its name,
-// so a file carrying both spellings repeats the row. BusConfig (_CDS_ROW_ALIASES) and the
-// swviz CSVHandler hold the same table.
-struct RowAlias { const char* older; const char* name; };
-const RowAlias kCdsRowAliases[] = {
-    {"CDS_GuardEnabledPerSource", "CDS_GuardEnable_REG_PerSource"},
-    {"CDS_GuardPolarityPerSource", "CDS_GuardPolarity_REG_PerSource"},
-    {"CDS_TailWidthPerSource", "CDS_TailWidth_REG_PerSource"},
-    {"CDS_DriveTypePerSource", "CDS_DriveType_REG_PerSource"},
-    {"CDS_EndDriveEarlyPerSource", "CDS_EndDriveEarly_REG_PerSource"},
-};
-
-// `key` under its current name: an older spelling (kCdsRowAliases) maps to its name.
-std::string rowName(const std::string& key)
-{
-    for (const RowAlias& a : kCdsRowAliases)
-        if (key == a.older) return a.name;
-    return key;
 }
 
 // "low bit" for a 1-bit field, else "low N bits".
@@ -362,7 +360,7 @@ struct CsvQuoteScan
     bool open() const { return quoted && !pendingQuote; }
 };
 
-// The cells of one CSV row, trimmed, read with CsvQuoteScan's rules: a cell whose first
+// The cells of one CSV row as written, read with CsvQuoteScan's rules: a cell whose first
 // character is '"' is quoted, its enclosing quotes are dropped and a doubled '""' inside
 // reads as one '"'; characters after its closing quote join the cell. A ',' or line break
 // inside a quoted cell is part of it. A row ending in ',' has an empty last cell.
@@ -386,7 +384,7 @@ std::vector<std::string> splitCsv(const std::string& line)
             quoted = true;
             atCellStart = false;
         } else if (c == ',') {
-            out.push_back(trim(cell));
+            out.push_back(cell);
             cell.clear();
             atCellStart = true;
         } else {
@@ -394,7 +392,7 @@ std::vector<std::string> splitCsv(const std::string& line)
             atCellStart = false;
         }
     }
-    if (!line.empty()) out.push_back(trim(cell));
+    if (!line.empty()) out.push_back(cell);
     return out;
 }
 
@@ -420,111 +418,346 @@ bool readCsvLine(std::istream& in, std::string& line, std::string& eol)
     return any;
 }
 
-// Opens `path`, which is UTF-8 (as Python passes it). On Windows a narrow std::ifstream path
-// is read in the ANSI code page, so the path is converted to a wide path there. A directory
-// is not opened: the returned stream is in the failed state.
-std::ifstream openUtf8(const std::string& path)
+
+// ---- The field table ----
+
+// What one cell of a known row reads as, after its field's kind and policy.
+struct CellRead
 {
-#ifdef _WIN32
-    return std::ifstream(std::filesystem::u8path(path));
-#else
-    struct stat st;
-    if (::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-        std::ifstream none;
-        none.setstate(std::ios::failbit);
-        return none;
+    ConfigCell::Status status = ConfigCell::AsWritten;
+    long long whole = 0;        // Whole: the value read; Flag: 0 or 1
+    double decimal = 0.0;       // Decimal: the value read
+    std::string text;           // the cell read (trimmed, a text cell as written)
+};
+
+// The state one LoadCsvText call builds while it reads rows, beyond the config itself.
+struct LoadState
+{
+    explicit LoadState(SwI3sConfig& c)
+        : cfg(c), deviceCell(swi3s::kMaxPeripherals),
+          deviceBad(swi3s::kMaxPeripherals, false) {}
+    SwI3sConfig& cfg;
+    std::vector<std::string> deviceCell;   // each port's DeviceNumber_REG cell
+    std::vector<bool> deviceBad;           // ... when it is no number in 0..11
+    int legacyGuardEn = -1, legacyGuardPol = -1, legacyTail = -1, legacyDrive = -1;
+    bool zeroRowRate = false;
+    std::string outOfRangeRowRate;   // a RowRate outside the field's range (formatGeneral)
+};
+
+enum class Scope { Iface, CdsSource, Port };
+enum class Kind { Whole, Flag, Decimal, Text };
+// How a number outside the field's domain reads.
+enum class OutOfDomain {
+    Keep,      // its low `bits`: what the register holds
+    Clamp,     // the nearest end of the domain
+    Disable,   // the port is disabled; the cell's value is the number as written when it
+               // fits in 64 bits, else `missing`
+    Unset,     // not set: RowRate 0 (the decode measures it), DataPortNumber the column's
+};
+
+using Setter = void (*)(LoadState&, size_t index, const CellRead&);
+
+// One row a config CSV carries. An absent row, a short row's missing cell, a blank cell and
+// a cell that is not a number all read `missing`: for an interface or CDS row the value the
+// Visualizer gives a file without the row, for a data-port row its register's reset
+// (data/registers.json), or where that is ImpDef the value stated here. A `required` row
+// the file does not carry under its name, its `older` spelling or the legacy scalar row
+// that `standsFor` it is reported missing; a legacy scalar row is applied only when present.
+struct ConfigField
+{
+    const char* name;
+    Scope scope;
+    Kind kind;
+    long long lo, hi;        // the domain
+    int bits;                // Keep: the register field's width
+    OutOfDomain policy;
+    long long missing;       // what a missing cell reads
+    bool required;
+    const char* older;       // an older spelling of the row, or nullptr
+    const char* standsFor;   // the row this legacy scalar row stands in for, or nullptr
+    Setter set;              // nullptr: the row is read and not stored
+};
+
+#define DP_INT(field) [](LoadState& s, size_t i, const CellRead& r) { s.cfg.dps[i].field = static_cast<int>(r.whole); }
+#define DP_FLAG(field) [](LoadState& s, size_t i, const CellRead& r) { s.cfg.dps[i].field = r.whole != 0; }
+#define PORT_REG(name, bits, field) \
+    {name, Scope::Port, Kind::Whole, 0, (1LL << (bits)) - 1, bits, OutOfDomain::Keep, 0, true, nullptr, nullptr, DP_INT(field)}
+#define PORT_FLAG(name, missing, field) \
+    {name, Scope::Port, Kind::Flag, 0, 1, 1, OutOfDomain::Keep, missing, true, nullptr, nullptr, DP_FLAG(field)}
+#define CDS_REG(name, bits, missing, older, field) \
+    {name, Scope::CdsSource, Kind::Whole, 0, (1LL << (bits)) - 1, bits, OutOfDomain::Keep, missing, true, older, nullptr, \
+     [](LoadState& s, size_t i, const CellRead& r) { s.cfg.field[i] = static_cast<int>(r.whole); }}
+#define CDS_FLAG(name, older, field) \
+    {name, Scope::CdsSource, Kind::Flag, 0, 1, 1, OutOfDomain::Keep, 0, true, older, nullptr, \
+     [](LoadState& s, size_t i, const CellRead& r) { s.cfg.field[i] = static_cast<int>(r.whole); }}
+#define TEXT_ROW(name, scope) \
+    {name, scope, Kind::Text, 0, 0, 0, OutOfDomain::Keep, 0, false, nullptr, nullptr, nullptr}
+
+const ConfigField kConfigFields[] = {
+    // Interface fields: the Visualizer's ranges (InterfaceRanges), held by Clamp.
+    {"NumColumns_REG", Scope::Iface, Kind::Whole, 1, 31, 5, OutOfDomain::Clamp, 15, true, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.NumColumns = static_cast<int>(r.whole); }},
+    {"SkippingDenominator_REG", Scope::Iface, Kind::Whole, 1, 4095, 12, OutOfDomain::Clamp, 1, true, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.SkippingDenominator = static_cast<int>(r.whole); }},
+    {"PHY3Enabled", Scope::Iface, Kind::Flag, 0, 1, 1, OutOfDomain::Keep, 0, true, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.PHY3Enabled = r.whole != 0; }},
+    {"S0Width", Scope::Iface, Kind::Whole, 1, 8, 3, OutOfDomain::Clamp, 1, false, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.S0Width = static_cast<int>(r.whole); }},
+    {"S1TailWidth_REG", Scope::Iface, Kind::Whole, 0, 2, 2, OutOfDomain::Clamp, 0, true, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.S1TailWidth = static_cast<int>(r.whole); }},
+    {"EnforceS1Handover", Scope::Iface, Kind::Flag, 0, 1, 1, OutOfDomain::Keep, 1, true, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.S1Handover = r.whole != 0; }},
+    // Each row sets the rate, so a repeated row's last one is used. A cell reading exactly
+    // 0, and one outside the domain, set 0: the decode takes the row rate it measures.
+    {"RowRate", Scope::Iface, Kind::Decimal, static_cast<long long>(kMinRowRateKHz),
+     static_cast<long long>(kMaxRowRateKHz), 0, OutOfDomain::Unset, 0, true, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) {
+         s.cfg.RowRateKHz = r.decimal;
+         s.zeroRowRate = r.status == ConfigCell::AsWritten && r.decimal == 0.0;
+         s.outOfRangeRowRate.clear();
+         if (r.status == ConfigCell::OutOfDomain) {
+             double rate = 0.0;
+             readDecimal(r.text, rate);
+             s.outOfRangeRowRate = formatGeneral(rate);
+         }
+     }},
+    {"RowsToDraw", Scope::Iface, Kind::Whole, 1, 10240, 14, OutOfDomain::Clamp, 64, false, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.RowsToDraw = static_cast<int>(r.whole); }},
+    {"EnforceCDSHandover", Scope::Iface, Kind::Flag, 0, 1, 1, OutOfDomain::Keep, 1, false, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.EnforceCdsHandover = r.whole != 0; }},
+    {"Description", Scope::Iface, Kind::Text, 0, 0, 0, OutOfDomain::Keep, 0, false, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.description = r.text; }},
+    // Control Data Stream. CDS_BitWidth is bus-wide; the rest are per source (index 0 the
+    // Manager, i Device i-1), because each register lives in that source's own CDS block.
+    // CDS_DriveType reads Normal (1) when missing, as the Visualizer gives it.
+    {"CDS_BitWidth_REG", Scope::Iface, Kind::Whole, 0, 7, 3, OutOfDomain::Clamp, 0, true, nullptr, nullptr,
+     [](LoadState& s, size_t, const CellRead& r) { s.cfg.CdsBitWidth = static_cast<int>(r.whole); }},
+    CDS_FLAG("CDS_GuardEnable_REG_PerSource", "CDS_GuardEnabledPerSource", CdsGuardEnable),
+    CDS_FLAG("CDS_GuardPolarity_REG_PerSource", "CDS_GuardPolarityPerSource", CdsGuardPolarity),
+    CDS_REG("CDS_TailWidth_REG_PerSource", 2, 0, "CDS_TailWidthPerSource", CdsTailWidth),
+    CDS_REG("CDS_DriveType_REG_PerSource", 1, 1, "CDS_DriveTypePerSource", CdsDriveType),
+    CDS_REG("CDS_EndDriveEarly_REG_PerSource", 1, 0, "CDS_EndDriveEarlyPerSource", CdsEndDriveEarly),
+    // Legacy scalars from a pre-per-source file, read as their per-source row reads a cell
+    // and broadcast to every source when the per-source row is absent.
+    {"CDS_GuardEnabled_REG", Scope::Iface, Kind::Flag, 0, 1, 1, OutOfDomain::Keep, 0, false, nullptr,
+     "CDS_GuardEnable_REG_PerSource",
+     [](LoadState& s, size_t, const CellRead& r) { s.legacyGuardEn = static_cast<int>(r.whole); }},
+    {"CDS_GuardPolarity_REG", Scope::Iface, Kind::Flag, 0, 1, 1, OutOfDomain::Keep, 0, false, nullptr,
+     "CDS_GuardPolarity_REG_PerSource",
+     [](LoadState& s, size_t, const CellRead& r) { s.legacyGuardPol = static_cast<int>(r.whole); }},
+    {"CDS_TailWidth_REG", Scope::Iface, Kind::Whole, 0, 3, 2, OutOfDomain::Keep, 0, false, nullptr,
+     "CDS_TailWidth_REG_PerSource",
+     [](LoadState& s, size_t, const CellRead& r) { s.legacyTail = static_cast<int>(r.whole); }},
+    {"CDS_DriveType", Scope::Iface, Kind::Whole, 0, 1, 1, OutOfDomain::Keep, 1, false, nullptr,
+     "CDS_DriveType_REG_PerSource",
+     [](LoadState& s, size_t, const CellRead& r) { s.legacyDrive = static_cast<int>(r.whole); }},
+    // Per data port, one column each.
+    PORT_FLAG("Enabled", 0, Enabled),
+    // A port whose DeviceNumber_REG names no device is disabled after the loop, where the
+    // ManagerDataport flag of the same port is known whatever the row order. A missing cell
+    // reads Device 0.
+    {"DeviceNumber_REG", Scope::Port, Kind::Whole, 0, swi3s::kMaxPeripherals - 1, 0, OutOfDomain::Disable, 0, true,
+     nullptr, nullptr,
+     [](LoadState& s, size_t i, const CellRead& r) {
+         s.deviceCell[i] = r.text;
+         s.deviceBad[i] = r.status == ConfigCell::NotNumber || r.status == ConfigCell::OutOfDomain;
+         s.cfg.dps[i].deviceNum = s.deviceBad[i] ? 0 : static_cast<int>(r.whole);
+     }},
+    PORT_FLAG("PortDirection_REG", 0, PortDirection),
+    PORT_REG("EnableCh_REG", 16, EnableCh),
+    PORT_REG("SampleSize_REG", 5, SampleSize),
+    PORT_REG("SampleGrouping_REG", 3, SampleGrouping),
+    PORT_REG("ChannelGrouping_REG", 4, ChannelGrouping),
+    PORT_REG("Spacing_REG", 4, Spacing),
+    PORT_REG("Interval_REG", 12, Interval),
+    PORT_REG("Offset_REG", 12, Offset),
+    PORT_REG("HorizontalStart_REG", 5, HorizontalStart),
+    PORT_REG("HorizontalCount_REG", 5, HorizontalCount),
+    PORT_REG("BitWidth_REG", 2, BitWidth),
+    PORT_REG("TailWidth_REG", 2, TailWidth),
+    PORT_REG("SkippingNumerator_REG", 12, SkippingNumerator),
+    PORT_FLAG("SubRowInterval_REG", 0, SubRowInterval),
+    PORT_REG("FlowMode_REG", 2, FlowMode),
+    PORT_REG("PortMode_REG", 2, PortMode),
+    PORT_FLAG("ScramblerEn_REG", 1, ScramblerEn),
+    PORT_FLAG("GuardEnable_REG", 0, GuardEnable),
+    PORT_FLAG("GuardPolarity_REG", 0, GuardPolarity),
+    PORT_REG("FCP_HorizontalStart_REG", 5, FCP_HorizontalStart),
+    PORT_REG("FCP_BitWidth_REG", 2, FCP_BitWidth),
+    PORT_REG("FCP_TailWidth_REG", 2, FCP_TailWidth),
+    PORT_REG("FCP_Offset_REG", 12, FCP_Offset),
+    PORT_FLAG("FCP_GuardEnable_REG", 0, FCP_GuardEnable),
+    PORT_FLAG("FCP_GuardPolarity_REG", 0, FCP_GuardPolarity),
+    // The logical DP number 0-31; one missing or outside it is the column's number.
+    {"DataPortNumber", Scope::Port, Kind::Whole, 0, 31, 5, OutOfDomain::Unset, 0, true, nullptr, nullptr,
+     [](LoadState& s, size_t i, const CellRead& r) {
+         s.cfg.dps[i].dpNumber = r.status == ConfigCell::AsWritten ? static_cast<int>(r.whole)
+                                                                     : static_cast<int>(i);
+     }},
+    // A MANAGER data port: DeviceNumber_REG and ManagerDataport are two rows of one
+    // encoding, combined after the loop.
+    PORT_FLAG("ManagerDataport", 0, managerDp),
+    {"EnforceHandover", Scope::Port, Kind::Flag, 0, 1, 1, OutOfDomain::Keep, 1, false, nullptr, nullptr,
+     DP_FLAG(EnforceHandover)},
+    {"Name", Scope::Port, Kind::Text, 0, 0, 0, OutOfDomain::Keep, 0, false, nullptr, nullptr,
+     [](LoadState& s, size_t i, const CellRead& r) { s.cfg.dps[i].name = r.text; }},
+    {"DisplayFields", Scope::Port, Kind::Text, 0, 0, 0, OutOfDomain::Keep, 0, false, nullptr, nullptr,
+     [](LoadState& s, size_t i, const CellRead& r) { s.cfg.dps[i].displayFields = r.text; }},
+    TEXT_ROW("AppVersion", Scope::Iface),
+    TEXT_ROW("Save file using excess one", Scope::Iface),
+};
+
+#undef DP_INT
+#undef DP_FLAG
+#undef PORT_REG
+#undef PORT_FLAG
+#undef CDS_REG
+#undef CDS_FLAG
+#undef TEXT_ROW
+
+// The row of `key`, under its name or its older spelling, or nullptr.
+const ConfigField* findField(const std::string& key)
+{
+    for (const ConfigField& f : kConfigFields)
+        if (key == f.name || (f.older && key == f.older)) return &f;
+    return nullptr;
+}
+
+size_t cellsOf(Scope scope)
+{
+    switch (scope) {
+    case Scope::Iface: return 1;
+    case Scope::CdsSource: return SwI3sConfig::kCdsSources;
+    case Scope::Port: return swi3s::kMaxPeripherals;
     }
-    return std::ifstream(path);
-#endif
+    return 1;
+}
+
+std::string cellLabel(Scope scope, size_t index)
+{
+    switch (scope) {
+    case Scope::Iface: return "";
+    case Scope::CdsSource: return cdsSourceLabel(static_cast<int>(index));
+    case Scope::Port: return dpLabel(index);
+    }
+    return "";
+}
+
+// A missing cell of `f`: blank, reading the field's missing value.
+CellRead missingCell(const ConfigField& f)
+{
+    CellRead r;
+    r.status = ConfigCell::Blank;
+    r.whole = f.missing;
+    r.decimal = static_cast<double>(f.missing);
+    return r;
+}
+
+// Reads the cell `t` (trimmed, a text cell as written) by `f`'s kind and policy (the grammar
+// at the top of the file).
+CellRead readCell(const ConfigField& f, const std::string& t)
+{
+    if (t.empty() && f.kind != Kind::Text) return missingCell(f);
+    CellRead r;
+    r.text = t;
+    CellRead notNumber = missingCell(f);
+    notNumber.status = ConfigCell::NotNumber;
+    notNumber.text = t;
+    switch (f.kind) {
+    case Kind::Text:
+        return r;
+    case Kind::Flag: {
+        bool v = false;
+        if (!readFlag(t, v)) return notNumber;
+        r.whole = v ? 1 : 0;
+        return r;
+    }
+    case Kind::Decimal: {
+        double v = 0.0;
+        if (!readDecimal(t, v) || !std::isfinite(v) || v < 0.0) return notNumber;
+        if (v != 0.0 && (v < static_cast<double>(f.lo) || v > static_cast<double>(f.hi))) {
+            r.status = ConfigCell::OutOfDomain;
+        } else {
+            r.decimal = v;
+        }
+        return r;
+    }
+    case Kind::Whole:
+        break;
+    }
+    const Whole w = readWhole(t);
+    if (!w.number) return notNumber;
+    long long v = 0;
+    if (w.within(f.lo, f.hi, v)) {
+        r.whole = v;
+        return r;
+    }
+    r.status = ConfigCell::OutOfDomain;
+    switch (f.policy) {
+    case OutOfDomain::Keep: r.whole = w.lowBits(f.bits); break;
+    case OutOfDomain::Clamp: {
+        long long any = 0;
+        const bool below = w.within(LLONG_MIN, LLONG_MAX, any) ? any < f.lo : w.negative;
+        r.whole = below ? f.lo : f.hi;
+        break;
+    }
+    case OutOfDomain::Disable: {
+        long long any = 0;
+        r.whole = w.within(LLONG_MIN, LLONG_MAX, any) ? any : f.missing;
+        break;
+    }
+    case OutOfDomain::Unset: r.whole = f.missing; break;
+    }
+    return r;
+}
+
+// How a cell read as `r` of `f` is shown in a note: "read as <value>".
+std::string readAs(const ConfigField& f, const CellRead& r)
+{
+    if (f.policy == OutOfDomain::Unset && f.kind == Kind::Whole) return "read as the column's number";
+    if (f.kind == Kind::Flag) return std::string("read as ") + (r.whole ? "true" : "false");
+    if (f.kind == Kind::Decimal) return "read as " + formatDecimal(r.decimal);
+    return "read as " + std::to_string(r.whole);
 }
 
 } // namespace
 
-bool SwI3sConfig::LoadCsv(const std::string& path, std::string& error)
+
+void SwI3sConfig::LoadCsvText(const std::string& text)
 {
     warnings.clear();
-    std::ifstream in = openUtf8(path);
-    if (!in) {
-        error = "Cannot open config CSV: " + path;
-        warnings.push_back(error);
-        return false;
-    }
+    cells.clear();
+    std::istringstream in(text);
 
-    // Unreadable cells by field (parseInt/parseBool), fields with values beyond their last
-    // column, and the raw values that are narrowed on the way in.
-    std::map<std::string, std::vector<std::string>> badCells;
+    // The cells each field did not read as written, by field and status, in the form
+    // "<where> '<cell>' read as <v>".
+    using Listed = std::map<std::string, std::vector<std::string>>;
+    Listed badCells, blankCells, keptCells, clampedCells, unsetCells, extraCells;
     std::vector<std::string> fieldOrder;
     std::unordered_set<std::string> seenFields;      // the keys of fieldOrder
-    std::map<std::string, std::vector<std::string>> extraCells;
-    struct CellScope {
-        explicit CellScope(std::map<std::string, std::vector<std::string>>* m) { tlBadCells = m; }
-        ~CellScope() { tlBadCells = nullptr; tlField.clear(); tlWhere.clear(); }
-    } cellScope(&badCells);
-    std::vector<int> rawSampleSize(swi3s::kMaxPeripherals, 0);
-    std::vector<int> rawEnableCh(swi3s::kMaxPeripherals, 0);
-    std::vector<int> rawDpNumber(swi3s::kMaxPeripherals, 0);
-    std::vector<bool> gotDpNumber(swi3s::kMaxPeripherals, false);
-
-    dps.assign(swi3s::kMaxPeripherals, SwI3sDpConfig());
-    for (size_t i = 0; i < dps.size(); ++i) {
-        dps[i].dpNumber = static_cast<int>(i);   // CSV column index = DP number
-        dps[i].deviceNum = 0;    // Device 0 when DeviceNumber_REG is absent or short, as
-                                 // BusConfig and the swviz CSVHandler read it
-    }
-
-    // Records the non-empty cells of row `v` past column `last` (1-based value columns).
-    auto noteExtra = [&](const std::vector<std::string>& v, size_t last) {
-        for (size_t i = last + 1; i < v.size(); ++i) {
-            if (!v[i].empty()) extraCells[v[0]].push_back("'" + clipQuoted(v[i]) + "'");
-        }
-    };
-
-    // Per-dataport setter applied across the 12 value columns.
-    auto setDp = [&](const std::vector<std::string>& v, auto setter) {
-        for (size_t i = 1; i < v.size() && (i - 1) < dps.size(); ++i) {
-            tlWhere = dpLabel(i - 1);
-            setter(dps[i - 1], v[i]);
-        }
-        tlWhere.clear();
-        noteExtra(v, dps.size());
-    };
-    auto dpIndex = [&](const SwI3sDpConfig& d) { return static_cast<size_t>(&d - dps.data()); };
-
-    // Per-SOURCE setter for the 13-wide CDS rows (index 0 = Manager, i = Device i-1).
-    // A SHORT OR BLANK CELL KEEPS THE FIELD'S DEFAULT rather than reading as 0: on
-    // CDS_DriveType 0 means Special, so a row truncated by a hand edit would otherwise
-    // relabel the whole bus as passively driven. Same rule as both Python engines.
-    auto setCds = [&](const std::vector<std::string>& v, std::vector<int>& dst) {
-        for (int i = 0; i < SwI3sConfig::kCdsSources; ++i) {
-            size_t col = static_cast<size_t>(i) + 1;
-            tlWhere = cdsSourceLabel(i);
-            if (col < v.size() && !v[col].empty()) dst[i] = parseInt(v[col]);
-        }
-        tlWhere.clear();
-        noteExtra(v, SwI3sConfig::kCdsSources);
-    };
-    // The guard arrives as two rows mirroring its two register fields, read into
-    // CdsGuardEnable and CdsGuardPolarity independently after the loop.
-    std::vector<int> guardEn, guardPol;
-    // Legacy pre-per-source scalars, broadcast to every source only if no per-source row
-    // appeared. Every device may use the CDS regardless of its data ports, so a global
-    // value is SHARED by all sources — matching the Python loaders.
-    int legacyGuardEn = -1, legacyGuardPol = -1, legacyTail = -1;
-    bool gotTail = false, gotGuard = false;
-    int legacyDrive = -1;
-    bool gotDrive = false;
-    bool gotLegacyTail = false, gotLegacyDrive = false;
     std::map<std::string, int> fieldCount;
-    // Visualizer-only fields the decode does not read; any other unrecognised key is
-    // reported.
-    static const std::set<std::string> kIgnoredFields = {
-        "AppVersion", "Name", "RowsToDraw", "EnforceHandover",
-        "EnforceCDSHandover", "DisplayFields", "Save file using excess one"};
     std::vector<std::string> unknownFields;          // in file order, each once
     std::unordered_set<std::string> unknownSeen;
-    bool zeroRowRate = false;
-    std::string outOfRangeRowRate;   // a RowRate outside the field's range (formatGeneral)
-    bool blankDenominator = false;
+    std::vector<std::string> unnamedRows;            // the line numbers of rows with values
+                                                     // and no field name
+    struct FieldRow
+    {
+        size_t line;
+        const ConfigField* field;
+        std::vector<std::string> cells;      // trimmed
+        std::vector<std::string> written;    // as written
+    };
+    std::vector<FieldRow> rows;                      // each row of a known field, in file order
+    std::map<std::string, size_t> lastRowOf;         // field -> index in rows of its last row
+
+    dps.assign(swi3s::kMaxPeripherals, SwI3sDpConfig());
+    markFromConfigCsv();
+    LoadState st(*this);
+    // Every field starts at what a missing cell reads, so an absent row reads it too.
+    for (const ConfigField& f : kConfigFields) {
+        if (!f.set || f.standsFor) continue;
+        for (size_t i = 0; i < cellsOf(f.scope); ++i) f.set(st, i, missingCell(f));
+    }
 
     std::string line, eol;
     bool firstLine = true;
@@ -554,299 +787,151 @@ bool SwI3sConfig::LoadCsv(const std::string& path, std::string& error)
             warnings.push_back("Line " + std::to_string(rowLine) + " opens a quoted cell that "
                                "is not closed; the rest of the file is read as that cell.");
         }
-        line = trim(line);
-        if (line.empty()) continue;
+        // The row splits as written, so a quote after white space is a character of its
+        // cell, as Python's csv reader reads it. A key and a number or flag cell are trimmed
+        // after the split; a text cell reads as written.
+        if (trim(line).empty()) continue;
 
-        std::vector<std::string> v = splitCsv(line);
+        const std::vector<std::string> written = splitCsv(line);
+        std::vector<std::string> v;
+        v.reserve(written.size());
+        for (const std::string& c : written) v.push_back(trim(c));
         if (v.empty()) continue;
-        v[0] = rowName(v[0]);
-        const std::string& key = v[0];
-        const std::string val = (v.size() > 1) ? v[1] : "";
-        tlField = key;
-        tlWhere.clear();
+        if (v[0].empty()) {
+            // No field name: silent when the row is blank, reported when it holds values.
+            if (std::any_of(v.begin() + 1, v.end(), [](const std::string& c) { return !c.empty(); }))
+                unnamedRows.push_back(std::to_string(rowLine));
+            continue;
+        }
+        const ConfigField* f = findField(v[0]);
+        if (f == nullptr) {
+            if (unknownSeen.insert(v[0]).second) unknownFields.push_back(clipQuoted(v[0]));
+            continue;
+        }
+        const std::string key = f->name;
         if (seenFields.insert(key).second) fieldOrder.push_back(key);
-        bool recognised = true;
+        ++fieldCount[key];
+        lastRowOf[key] = rows.size();
+        rows.push_back({rowLine, f, v, written});
+    }
 
-        // Interface-level fields.
-        if (key == "NumColumns_REG")            NumColumns = parseInt(val);
-        else if (key == "SkippingDenominator_REG") {
-            // A blank cell reads as the register's reset value 1, and is reported.
-            blankDenominator = val.empty();
-            SkippingDenominator = blankDenominator ? 1 : parseInt(val);
-        }
-        else if (key == "PHY3Enabled")          PHY3Enabled = parseBool(val);
-        else if (key == "S1TailWidth_REG")      S1TailWidth = parseInt(val);
-        else if (key == "EnforceS1Handover")    S1Handover = parseBool(val);
-        else if (key == "S0Width") {
-            // Visualizer-level: read for the authored grid only, and never reported here
-            // (BusConfig reports a value outside 1..8). A cell that is not a whole number
-            // reads as 1; a value outside 1..8 is held in that range.
-            const std::string t = trim(val);
-            char* end = nullptr;
-            const long w = t.empty() ? 1 : std::strtol(t.c_str(), &end, 10);
-            S0Width = (end == t.c_str()) ? 1 : static_cast<int>(std::clamp(w, 1L, 8L));
-        }
-        else if (key == "RowRate") {
-            // Each row sets the rate, so a repeated row's last one is used. A blank cell,
-            // one that is not a number, a non-finite or negative rate, or one outside the
-            // field's range kMinRowRateKHz..kMaxRowRateKHz sets the default 0 (the decode
-            // takes the row rate it measures). Each cell is reported once: a bad cell as
-            // such, an out-of-range rate as out of range, a cell reading exactly 0 as 0.
-            // The rate is decimal with a '.' point whatever the locale (parseDecimal): a
-            // hexadecimal cell (0x...) and inf/nan are not numbers, as for Python's float().
-            double rate = 0.0;
-            const size_t used = parseDecimal(val, rate);
-            const size_t digits = (!val.empty() && (val[0] == '+' || val[0] == '-')) ? 1 : 0;
-            const bool hex = val.size() > digits + 1 && val[digits] == '0' &&
-                             (val[digits + 1] == 'x' || val[digits + 1] == 'X');
-            RowRateKHz = 0.0;
-            zeroRowRate = false;
-            outOfRangeRowRate.clear();
-            if (val.empty()) {
-                // unset
-            } else if (hex || used == 0 || !std::isfinite(rate) || rate < 0.0) {
-                noteBadCell(val, formatDecimal(RowRateKHz));
-            } else if (rate != 0.0 && (rate < kMinRowRateKHz || rate > kMaxRowRateKHz)) {
-                outOfRangeRowRate = formatGeneral(rate);
-            } else if (used != val.size()) {
-                RowRateKHz = rate;
-                noteBadCell(val, formatDecimal(RowRateKHz));
-            } else {
-                RowRateKHz = rate;
-                zeroRowRate = (rate == 0.0);
+    // A field given on more than one row takes its last row whole: an earlier copy supplies
+    // no cell, no value and no note, so a short last row's missing cells read as missing.
+    for (size_t r = 0; r < rows.size(); ++r) {
+        const ConfigField* f = rows[r].field;
+        const std::string key = f->name;
+        if (lastRowOf[key] != r) continue;
+        const size_t rowLine = rows[r].line;
+        const std::vector<std::string>& v = rows[r].cells;
+        const std::vector<std::string>& written = rows[r].written;
+        const size_t width = cellsOf(f->scope);
+        for (size_t i = 0; i < width; ++i) {
+            const size_t col = i + 1;
+            const std::string asWritten = col < v.size() ? written[col] : std::string();
+            const std::string cell = f->kind == Kind::Text ? asWritten
+                                     : col < v.size() ? v[col] : std::string();
+            const CellRead r = readCell(*f, cell);
+            // A short row's missing cells read as blank cells and are not cells of the file.
+            if (col < v.size()) {
+                ConfigCell rec;
+                rec.line = rowLine;
+                rec.key = key;
+                rec.column = col;
+                rec.raw = validUtf8(asWritten);
+                rec.kind = static_cast<ConfigCell::Kind>(f->kind);
+                rec.whole = r.whole;
+                rec.decimal = r.decimal;
+                rec.status = r.status;
+                cells.push_back(rec);
+            }
+            if (f->set) f->set(st, i, r);
+            if (f->kind == Kind::Text) continue;
+            const std::string where = f->scope == Scope::Iface ? "" : cellLabel(f->scope, i) + " ";
+            const std::string quoted = where + "'" + clipQuoted(cell) + "' " + readAs(*f, r);
+            switch (r.status) {
+            case ConfigCell::AsWritten: break;
+            case ConfigCell::Blank: blankCells[key].push_back(where + readAs(*f, r)); break;
+            case ConfigCell::NotNumber:
+                // A field that disables its port reports a cell naming nothing once, in the
+                // note on the disabled ports, whatever the cell holds.
+                if (f->policy != OutOfDomain::Disable) badCells[key].push_back(quoted);
+                break;
+            case ConfigCell::OutOfDomain:
+                switch (f->policy) {
+                case OutOfDomain::Keep: keptCells[key].push_back(quoted); break;
+                case OutOfDomain::Clamp: clampedCells[key].push_back(quoted); break;
+                case OutOfDomain::Unset:
+                    if (f->kind == Kind::Whole) unsetCells[key].push_back(quoted);
+                    break;
+                case OutOfDomain::Disable: break;
+                }
+                break;
             }
         }
-        else if (key == "Description")          description = val;
-
-        // Control Data Stream. CDS_BitWidth is bus-wide; the rest are per source because
-        // each register lives in that source's own CDS block (0x1100).
-        else if (key == "CDS_BitWidth_REG")     CdsBitWidth = parseInt(val);
-        else if (key == "CDS_GuardEnable_REG_PerSource")   { guardEn.assign(SwI3sConfig::kCdsSources, 0);  setCds(v, guardEn);  gotGuard = true; }
-        else if (key == "CDS_GuardPolarity_REG_PerSource") { guardPol.assign(SwI3sConfig::kCdsSources, 0); setCds(v, guardPol); }
-        else if (key == "CDS_TailWidth_REG_PerSource")     { setCds(v, CdsTailWidth); gotTail = true; }
-        else if (key == "CDS_DriveType_REG_PerSource")     { setCds(v, CdsDriveType); gotDrive = true; }
-        else if (key == "CDS_EndDriveEarly_REG_PerSource") setCds(v, CdsEndDriveEarly);
-        // Legacy scalars from a pre-per-source file.
-        else if (key == "CDS_GuardEnabled_REG")  legacyGuardEn  = parseBool(val) ? 1 : 0;
-        else if (key == "CDS_GuardPolarity_REG") legacyGuardPol = parseBool(val) ? 1 : 0;
-        else if (key == "CDS_TailWidth_REG") {
-            legacyTail = parseInt(val);
-            gotLegacyTail = true;
-        }
-        // The scalar drive type is broadcast to every source; a blank cell keeps the default.
-        else if (key == "CDS_DriveType") {
-            if (!val.empty()) {
-                legacyDrive = parseInt(val);
-                gotLegacyDrive = true;
+        if (f->scope != Scope::Iface) {
+            for (size_t i = width + 1; i < v.size(); ++i) {
+                if (!v[i].empty()) extraCells[key].push_back("'" + clipQuoted(v[i]) + "'");
             }
         }
-
-        // Per-dataport fields.
-        else if (key == "EnableCh_REG")         setDp(v, [&](SwI3sDpConfig& d, const std::string& s){ const int n = parseInt(s); rawEnableCh[dpIndex(d)] = n; d.EnableCh = static_cast<U16>(n); });
-        else if (key == "ChannelGrouping_REG")  setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.ChannelGrouping = parseInt(s); });
-        else if (key == "Spacing_REG")          setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.Spacing = parseInt(s); });
-        // SampleSize is a 5-bit register field: masked as the register path (decodeDp) and
-        // registersFromConfig mask it, so the audio decode, the grid and the register map
-        // read one width, and the sample assembly's shift stays within 32 bits.
-        else if (key == "SampleSize_REG")       setDp(v, [&](SwI3sDpConfig& d, const std::string& s){ const int n = parseInt(s); rawSampleSize[dpIndex(d)] = n; d.SampleSize = n & 0x1F; });
-        else if (key == "SampleGrouping_REG")   setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.SampleGrouping = parseInt(s); });
-        else if (key == "Interval_REG")         setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.Interval = parseInt(s); });
-        else if (key == "SkippingNumerator_REG")setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.SkippingNumerator = parseInt(s); });
-        else if (key == "Offset_REG")           setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.Offset = parseInt(s); });
-        else if (key == "HorizontalStart_REG")  setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.HorizontalStart = parseInt(s); });
-        else if (key == "HorizontalCount_REG")  setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.HorizontalCount = parseInt(s); });
-        else if (key == "TailWidth_REG")        setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.TailWidth = parseInt(s); });
-        else if (key == "BitWidth_REG")         setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.BitWidth = parseInt(s); });
-        else if (key == "PortDirection_REG")    setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.PortDirection = parseBool(s); });
-        else if (key == "GuardEnable_REG")      setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.GuardEnable = parseBool(s); });
-        else if (key == "GuardPolarity_REG")    setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.GuardPolarity = parseBool(s); });
-        else if (key == "SubRowInterval_REG")   setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.SubRowInterval = parseBool(s); });
-        else if (key == "FlowMode_REG")         setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.FlowMode = parseInt(s); });
-        else if (key == "PortMode_REG")         setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.PortMode = parseInt(s); });
-        else if (key == "ScramblerEn_REG")      setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.ScramblerEn = parseBool(s); });
-        else if (key == "Enabled")              setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.Enabled = parseBool(s); });
-        else if (key == "DeviceNumber_REG")     setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.deviceNum = parseInt(s); });
-        // Explicit logical DP number 0-31; overrides the column-index default only when
-        // the cell carries a non-negative value.
-        else if (key == "DataPortNumber")       setDp(v, [&](SwI3sDpConfig& d, const std::string& s){ if (!s.empty()) { int n = parseInt(s); rawDpNumber[dpIndex(d)] = n; gotDpNumber[dpIndex(d)] = true; if (n >= 0) d.dpNumber = n; } });
-        else if (key == "FCP_HorizontalStart_REG") setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.FCP_HorizontalStart = parseInt(s); });
-        else if (key == "FCP_BitWidth_REG")     setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.FCP_BitWidth = parseInt(s); });
-        else if (key == "FCP_TailWidth_REG")    setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.FCP_TailWidth = parseInt(s); });
-        else if (key == "FCP_Offset_REG")       setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.FCP_Offset = parseInt(s); });
-        else if (key == "FCP_GuardEnable_REG")  setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.FCP_GuardEnable = parseBool(s); });
-        else if (key == "FCP_GuardPolarity_REG")setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.FCP_GuardPolarity = parseBool(s); });
-        // A MANAGER data port. Read into its own field and decoded after the loop, because
-        // DeviceNumber_REG and ManagerDataport are two rows of one encoding and applying the
-        // flag inline would depend on which row the writer happened to emit first.
-        else if (key == "ManagerDataport")      setDp(v, [](SwI3sDpConfig& d, const std::string& s){ d.managerDp = parseBool(s); });
-        else recognised = false;
-        if (recognised) {
-            ++fieldCount[key];
-        } else if (!kIgnoredFields.count(key) && unknownSeen.insert(key).second) {
-            unknownFields.push_back(clipQuoted(key));
-        }
-    }
-    // A read error ends the loop as the end of the file would; the file is then not read.
-    if (in.bad()) {
-        error = "Cannot open config CSV: " + path;
-        warnings.assign(1, error);
-        return false;
     }
 
-    // The enable comes from the per-source row, else from the scalar CDS_GuardEnabled_REG
-    // broadcast to every source; the polarity, independently, from the per-source row, else
-    // from the scalar CDS_GuardPolarity_REG broadcast to every source, whatever the enables.
-    // Each row is a 1-bit register field: a value other than 0 or 1 reads as 1 and is
-    // reported.
-    std::vector<std::string> guardWide;
-    auto noteGuardWidth = [&](const char* name, const std::vector<int>& values) {
-        std::vector<std::string> over;
-        for (int i = 0; i < static_cast<int>(values.size()); ++i) {
-            if (values[i] != 0 && values[i] != 1)
-                over.push_back(cdsSourceLabel(i) + " = " + std::to_string(values[i]));
-        }
-        if (!over.empty()) {
-            guardWide.push_back(std::string(name) + " does not fit its 1-bit register field "
-                                "(0..1) for " + joinList(over) + "; a value other than 0 reads as 1.");
-        }
-    };
-    noteGuardWidth("CDS_GuardEnable_REG_PerSource", guardEn);
-    noteGuardWidth("CDS_GuardPolarity_REG_PerSource", guardPol);
-    const bool gotGuardPol = !guardPol.empty();
-    for (int i = 0; i < SwI3sConfig::kCdsSources; ++i) {
-        CdsGuardEnable[i] = (gotGuard ? guardEn[i] != 0 : legacyGuardEn > 0) ? 1 : 0;
-        CdsGuardPolarity[i] = (gotGuardPol ? guardPol[i] != 0 : legacyGuardPol > 0) ? 1 : 0;
-    }
-    // A negative legacy scalar is ignored; it is reported below, worded as BusConfig words
-    // it so one file read by both reports it once.
-    if (!gotDrive && legacyDrive >= 0) {
-        CdsDriveType.assign(SwI3sConfig::kCdsSources, legacyDrive);
-    }
-    if (!gotTail && legacyTail > 0) {
-        CdsTailWidth.assign(SwI3sConfig::kCdsSources, legacyTail);
-    }
+    // The guard's enable comes from the per-source row, else from the scalar
+    // CDS_GuardEnabled_REG broadcast to every source; its polarity, independently, from the
+    // per-source row, else from the scalar CDS_GuardPolarity_REG, whatever the enables.
+    if (!seenFields.count("CDS_GuardEnable_REG_PerSource") && st.legacyGuardEn >= 0)
+        CdsGuardEnable.assign(SwI3sConfig::kCdsSources, st.legacyGuardEn);
+    if (!seenFields.count("CDS_GuardPolarity_REG_PerSource") && st.legacyGuardPol >= 0)
+        CdsGuardPolarity.assign(SwI3sConfig::kCdsSources, st.legacyGuardPol);
+    if (!seenFields.count("CDS_DriveType_REG_PerSource") && st.legacyDrive >= 0)
+        CdsDriveType.assign(SwI3sConfig::kCdsSources, st.legacyDrive);
+    if (!seenFields.count("CDS_TailWidth_REG_PerSource") && st.legacyTail >= 0)
+        CdsTailWidth.assign(SwI3sConfig::kCdsSources, st.legacyTail);
 
     // Decode the manager sentinel. DeviceNumber_REG is a 0..11 register and cannot hold -1,
     // so a config CSV writes the manager as device 0 plus ManagerDataport=True; recombine
     // them here, since 0 is a REAL peripheral address. registersFromConfig skips
     // deviceNum < 0: a manager data port is not addressable as a peripheral register write.
-    // A port no DeviceNumber_REG cell covers (no row, or a short one) keeps the register's
-    // default, Device 0, as BusConfig reads it. A peripheral port whose DeviceNumber_REG is outside
-    // 0..kMaxPeripherals-1 names no device on the bus, so it is disabled: the audio decode,
-    // the grid and the register map all leave it out.
+    // A peripheral port whose DeviceNumber_REG cell is not a number in 0..kMaxPeripherals-1
+    // names no device on the bus, so it is disabled: the audio decode, the grid and the
+    // register map all leave it out.
     std::vector<std::string> noDevice;
-    for (SwI3sDpConfig& d : dps) {
+    for (size_t k = 0; k < dps.size(); ++k) {
+        SwI3sDpConfig& d = dps[k];
         if (d.managerDp) {
             d.deviceNum = -1;
-        } else if (d.deviceNum < 0 || d.deviceNum >= swi3s::kMaxPeripherals) {
+        } else if (st.deviceBad[k]) {
             if (d.Enabled && d.numChannels() > 0) {
-                noDevice.push_back(dpLabel(dpIndex(d)) + " (" + std::to_string(d.deviceNum) + ")");
+                noDevice.push_back(dpLabel(k) + " (" + clipQuoted(st.deviceCell[k]) + ")");
             }
             d.Enabled = false;
         }
     }
-    // The PHY3 CDS column, summed in 64 bits. A column past the int range is stored with
-    // its low 5 bits (all CDS_HorizontalStart carries) under the largest such int.
-    long long cdsStart = -1;
-    if (PHY3Enabled) {
-        cdsStart = 1LL + std::max(0, S1TailWidth) + (S1Handover ? 1 : 0);
-        CdsHorizontalStart = (cdsStart <= INT_MAX)
-            ? static_cast<int>(cdsStart)
-            : static_cast<int>((INT_MAX & ~0x1F) | (cdsStart & 0x1F));
-    }
-    tlBadCells = nullptr;
+    // The PHY3 CDS column: S1 at Column 0, then its tail, its handover, then the CDS.
+    if (PHY3Enabled) CdsHorizontalStart = 1 + S1TailWidth + (S1Handover ? 1 : 0);
 
-    // SkippingDenominator is at least 1 (the register model's rule): a 0 or negative value
-    // would skip every interval while the stream list reports the unskipped rate.
-    const int rawDenominator = SkippingDenominator;
-    if (SkippingDenominator < 1) SkippingDenominator = 1;
-
-    collectWarnings(badCells, fieldOrder, extraCells, noDevice, rawSampleSize, rawEnableCh,
-                    rawDpNumber, gotDpNumber);
-    warnings.insert(warnings.end(), guardWide.begin(), guardWide.end());
-    if (!gotTail && gotLegacyTail && legacyTail < 0) {
-        warnings.push_back("CDS_TailWidth_REG " + std::to_string(legacyTail) +
-                           " is negative and is ignored; the CDS sources keep their defaults.");
-    }
-    if (!gotDrive && gotLegacyDrive && legacyDrive < 0) {
-        warnings.push_back("CDS_DriveType " + std::to_string(legacyDrive) +
-                           " is negative and is ignored; the CDS sources keep their defaults.");
-    }
-
-    if (zeroRowRate) {
-        warnings.push_back("RowRate is 0; the decode uses the row rate it measures.");
-    }
-    if (!outOfRangeRowRate.empty()) {
-        warnings.push_back("RowRate " + outOfRangeRowRate + " kHz is outside " +
-                           std::to_string(static_cast<int>(kMinRowRateKHz)) + ".." +
-                           std::to_string(static_cast<int>(kMaxRowRateKHz)) +
-                           " kHz; the decode uses the row rate it measures.");
-    }
-    if (blankDenominator) {
-        warnings.push_back("SkippingDenominator_REG is blank; the decode and the expected "
-                           "registers use its reset value 1.");
-    } else if (rawDenominator < 1) {
-        warnings.push_back("SkippingDenominator_REG " + std::to_string(rawDenominator) +
-                           " is below 1; the decode and the expected registers use 1.");
-    }
-    if (PHY3Enabled) {
-        if (S1TailWidth < 0) {
-            warnings.push_back("S1TailWidth_REG " + std::to_string(S1TailWidth) +
-                               " is negative; the CDS column is placed as for 0.");
+    auto noteCells = [&](const Listed& by, const std::string& what) {
+        for (const std::string& f : fieldOrder) {
+            auto it = by.find(f);
+            if (it == by.end()) continue;
+            const size_t n = it->second.size();
+            const ConfigField* field = findField(f);
+            std::string kind = what;
+            if (&by == &keptCells) {
+                const long long max = (1LL << field->bits) - 1;
+                kind = "outside its " + std::to_string(field->bits) + "-bit register field (0.." +
+                       std::to_string(max) + "), each read as its " + lowBits(field->bits);
+            } else if (&by == &clampedCells || &by == &unsetCells) {
+                kind = "outside " + std::to_string(field->lo) + ".." + std::to_string(field->hi);
+            }
+            warnings.push_back(f + ": " + std::to_string(n) + (n == 1 ? " cell is " : " cells are ") +
+                               kind + ": " + joinList(it->second) + ".");
         }
-        if (cdsStart > 31) {
-            warnings.push_back("S1TailWidth_REG " + std::to_string(S1TailWidth) +
-                               " places the CDS at column " + std::to_string(cdsStart) +
-                               ", beyond its 5-bit CDS_HorizontalStart field (0..31); the expected "
-                               "registers carry its low 5 bits (" +
-                               std::to_string(cdsStart & 0x1F) + ").");
-        }
-    }
-    std::vector<std::string> missingRows;
-    for (const ReadRow& r : kReadRows) {
-        if (!seenFields.count(r.name) && !(r.legacy && seenFields.count(r.legacy)))
-            missingRows.push_back(r.name);
-    }
-    if (!missingRows.empty()) {
-        const bool one = missingRows.size() == 1;
-        warnings.push_back(std::to_string(missingRows.size()) +
-                           (one ? " row is missing and takes its default: "
-                                : " rows are missing and take their defaults: ") +
-                           joinList(missingRows) + ".");
-    }
-    if (!unknownFields.empty()) {
-        warnings.push_back(std::string(unknownFields.size() == 1 ? "Field " : "Fields ") +
-                           joinList(unknownFields) + (unknownFields.size() == 1 ? " is" : " are") +
-                           " not a config field and " +
-                           (unknownFields.size() == 1 ? "is" : "are") + " ignored.");
-    }
-    // A field given on more than one row takes the last row.
-    for (const std::string& f : fieldOrder) {
-        auto it = fieldCount.find(f);
-        if (it != fieldCount.end() && it->second > 1) {
-            warnings.push_back(f + " appears " + std::to_string(it->second) +
-                               " times; the last row is used.");
-        }
-    }
-    return true;
-}
-
-void SwI3sConfig::collectWarnings(
-    const std::map<std::string, std::vector<std::string>>& badCells,
-    const std::vector<std::string>& fieldOrder,
-    const std::map<std::string, std::vector<std::string>>& extraCells,
-    const std::vector<std::string>& noDevice,
-    const std::vector<int>& rawSampleSize, const std::vector<int>& rawEnableCh,
-    const std::vector<int>& rawDpNumber, const std::vector<bool>& gotDpNumber)
-{
-    // Unreadable cells, in the file's field order.
-    for (const std::string& f : fieldOrder) {
-        auto it = badCells.find(f);
-        if (it == badCells.end()) continue;
-        const size_t n = it->second.size();
-        warnings.push_back(f + ": " + std::to_string(n) + (n == 1 ? " cell is" : " cells are") +
-                           " not a valid value: " + joinList(it->second) + ".");
-    }
+    };
+    noteCells(badCells, "not a valid value");
+    noteCells(keptCells, "");
+    noteCells(clampedCells, "");
+    noteCells(unsetCells, "");
+    noteCells(blankCells, "blank or missing");
     for (const std::string& f : fieldOrder) {
         auto it = extraCells.find(f);
         if (it == extraCells.end()) continue;
@@ -863,53 +948,56 @@ void SwI3sConfig::collectWarnings(
                            (noDevice.size() == 1 ? "that port is" : "those ports are") +
                            " disabled and left out of the audio, the grid and the registers.");
     }
+    collectReserved();
+    if (st.zeroRowRate) {
+        warnings.push_back("RowRate is 0; the decode uses the row rate it measures.");
+    }
+    if (!st.outOfRangeRowRate.empty()) {
+        warnings.push_back("RowRate " + st.outOfRangeRowRate + " kHz is outside " +
+                           std::to_string(static_cast<int>(kMinRowRateKHz)) + ".." +
+                           std::to_string(static_cast<int>(kMaxRowRateKHz)) +
+                           " kHz; the decode uses the row rate it measures.");
+    }
+    std::vector<std::string> missingRows;
+    for (const ConfigField& f : kConfigFields) {
+        if (!f.required || seenFields.count(f.name)) continue;
+        const bool stoodIn = std::any_of(std::begin(kConfigFields), std::end(kConfigFields),
+            [&](const ConfigField& g) { return g.standsFor && f.name == std::string(g.standsFor) &&
+                                               seenFields.count(g.name); });
+        if (!stoodIn) missingRows.push_back(f.name);
+    }
+    if (!missingRows.empty()) {
+        const bool one = missingRows.size() == 1;
+        warnings.push_back(std::to_string(missingRows.size()) +
+                           (one ? " row is missing and takes its default: "
+                                : " rows are missing and take their defaults: ") +
+                           joinList(missingRows) + ".");
+    }
+    if (!unknownFields.empty()) {
+        warnings.push_back(std::string(unknownFields.size() == 1 ? "Field " : "Fields ") +
+                           joinList(unknownFields) + (unknownFields.size() == 1 ? " is" : " are") +
+                           " not a config field and " +
+                           (unknownFields.size() == 1 ? "is" : "are") + " ignored.");
+    }
+    if (!unnamedRows.empty()) {
+        const bool one = unnamedRows.size() == 1;
+        warnings.push_back((one ? "Line " : "Lines ") + joinList(unnamedRows) +
+                           (one ? " has values but no field name; it is ignored."
+                                : " have values but no field name; they are ignored."));
+    }
+    // A field given on more than one row takes the last row.
+    for (const std::string& f : fieldOrder) {
+        auto it = fieldCount.find(f);
+        if (it != fieldCount.end() && it->second > 1) {
+            warnings.push_back(f + " appears " + std::to_string(it->second) +
+                               " times; the last row is used.");
+        }
+    }
+}
 
-    // Interface fields.
-    const long long cols = static_cast<long long>(NumColumns) + 1;
-    if (cols < swi3s::kMinColumnCount || cols > swi3s::kMaxColumnCount) {
-        warnings.push_back("NumColumns_REG " + std::to_string(NumColumns) + " is outside " +
-                           std::to_string(swi3s::kMinColumnCount - 1) + ".." +
-                           std::to_string(swi3s::kMaxColumnCount - 1) + " (" +
-                           std::to_string(swi3s::kMinColumnCount) + " to " +
-                           std::to_string(swi3s::kMaxColumnCount) +
-                           " columns); the decode uses " + std::to_string(columnCount()) +
-                           " columns and the expected registers carry its low 5 bits (" +
-                           std::to_string(NumColumns & 0x1F) + ").");
-    }
-    auto fit = [&](const std::string& name, long value, int bits, const std::string& where) {
-        const long max = (1L << bits) - 1;
-        if (value >= 0 && value <= max) return;
-        warnings.push_back(name + " " + std::to_string(value) + (where.empty() ? "" : " for " + where) +
-                           " does not fit its " + std::to_string(bits) + "-bit register field (0.." +
-                           std::to_string(max) + "); the expected registers carry its " +
-                           lowBits(bits) + " (" + std::to_string(value & max) +
-                           ") and the decode uses the value as written.");
-    };
-    fit("SkippingDenominator_REG", SkippingDenominator, 12, "");
-    fit("CDS_BitWidth_REG", CdsBitWidth, 3, "");
-    struct CdsField { const char* name; const std::vector<int>* values; int bits; };
-    const CdsField cdsFields[] = {
-        {"CDS_TailWidth_REG_PerSource", &CdsTailWidth, 2},
-        {"CDS_DriveType_REG_PerSource", &CdsDriveType, 1},
-        {"CDS_EndDriveEarly_REG_PerSource", &CdsEndDriveEarly, 1},
-    };
-    for (const CdsField& f : cdsFields) {
-        const long max = (1L << f.bits) - 1;
-        std::vector<std::string> over;
-        for (int i = 0; i < kCdsSources && i < static_cast<int>(f.values->size()); ++i) {
-            const int v = (*f.values)[i];
-            if (v < 0 || v > max) over.push_back(cdsSourceLabel(i) + " = " + std::to_string(v));
-        }
-        if (!over.empty()) {
-            warnings.push_back(std::string(f.name) + " does not fit its " + std::to_string(f.bits) +
-                               "-bit register field (0.." + std::to_string(max) + ") for " +
-                               joinList(over) + "; the expected registers carry its " +
-                               lowBits(f.bits) + ".");
-        }
-    }
-    // A CDS_TailWidth of 3 fits its field but is Reserved: the value is kept and reported
-    // once, worded as BusConfig's reserved_cds_tail_note so one file read by both reports it
-    // once.
+void SwI3sConfig::collectReserved()
+{
+    // A CDS_TailWidth of 3 fits its field but is Reserved: the value is kept and reported.
     std::vector<std::string> reservedTail;
     for (int i = 0; i < kCdsSources && i < static_cast<int>(CdsTailWidth.size()); ++i) {
         if (CdsTailWidth[i] == kCdsTailReserved)
@@ -923,72 +1011,8 @@ void SwI3sConfig::collectWarnings(
                            "-UI tail and the expected registers carry " + r + ".");
     }
 
-    // Per-port fields, for the ports that carry audio: one warning per field, listing ports.
-    // EnableCh_REG is checked on every enabled port, since a value that does not fit its 16
-    // bits can leave the port with no channel.
-    std::vector<std::string> sizeMasked, enableWide, dpNumBad;
-    struct DpField { const char* name; int (*get)(const SwI3sDpConfig&); int bits; };
-    const DpField dpFields[] = {
-        {"SampleGrouping_REG",      [](const SwI3sDpConfig& d) { return d.SampleGrouping; }, 3},
-        {"ChannelGrouping_REG",     [](const SwI3sDpConfig& d) { return d.ChannelGrouping; }, 4},
-        {"Spacing_REG",             [](const SwI3sDpConfig& d) { return d.Spacing; }, 4},
-        {"Interval_REG",            [](const SwI3sDpConfig& d) { return d.Interval; }, 12},
-        {"SkippingNumerator_REG",   [](const SwI3sDpConfig& d) { return d.SkippingNumerator; }, 12},
-        {"Offset_REG",              [](const SwI3sDpConfig& d) { return d.Offset; }, 12},
-        {"HorizontalStart_REG",     [](const SwI3sDpConfig& d) { return d.HorizontalStart; }, 5},
-        {"HorizontalCount_REG",     [](const SwI3sDpConfig& d) { return d.HorizontalCount; }, 5},
-        {"TailWidth_REG",           [](const SwI3sDpConfig& d) { return d.TailWidth; }, 2},
-        {"BitWidth_REG",            [](const SwI3sDpConfig& d) { return d.BitWidth; }, 2},
-        {"FlowMode_REG",            [](const SwI3sDpConfig& d) { return d.FlowMode; }, 2},
-        {"PortMode_REG",            [](const SwI3sDpConfig& d) { return d.PortMode; }, 2},
-        {"FCP_HorizontalStart_REG", [](const SwI3sDpConfig& d) { return d.FCP_HorizontalStart; }, 5},
-        {"FCP_BitWidth_REG",        [](const SwI3sDpConfig& d) { return d.FCP_BitWidth; }, 2},
-        {"FCP_TailWidth_REG",       [](const SwI3sDpConfig& d) { return d.FCP_TailWidth; }, 2},
-        {"FCP_Offset_REG",          [](const SwI3sDpConfig& d) { return d.FCP_Offset; }, 12},
-    };
-    std::map<std::string, std::vector<std::string>> overByField;
-    for (size_t k = 0; k < dps.size(); ++k) {
-        const SwI3sDpConfig& d = dps[k];
-        const std::string at = dpLabel(k);
-        if (d.Enabled && (rawEnableCh[k] < 0 || rawEnableCh[k] > 0xFFFF))
-            enableWide.push_back(at + " = " + std::to_string(rawEnableCh[k]));
-        if (!(d.Enabled && d.numChannels() > 0)) continue;
-        if (rawSampleSize[k] != d.SampleSize)
-            sizeMasked.push_back(at + " = " + std::to_string(rawSampleSize[k]) + " (read as " +
-                                 std::to_string(d.SampleSize) + ")");
-        if (gotDpNumber[k] && (rawDpNumber[k] < 0 || rawDpNumber[k] > 31))
-            dpNumBad.push_back(at + " = " + std::to_string(rawDpNumber[k]));
-        for (const DpField& f : dpFields) {
-            const int v = f.get(d);
-            if (v < 0 || v > (1 << f.bits) - 1)
-                overByField[f.name].push_back(at + " = " + std::to_string(v));
-        }
-    }
-    if (!sizeMasked.empty()) {
-        warnings.push_back("SampleSize_REG does not fit its 5-bit register field (0..31) for " +
-                           joinList(sizeMasked) + "; the audio decode, the grid and the registers read its low 5 bits.");
-    }
-    if (!enableWide.empty()) {
-        warnings.push_back("EnableCh_REG does not fit its 16 channel bits for " +
-                           joinList(enableWide) + "; only channels 0..15 are read.");
-    }
-    if (!dpNumBad.empty()) {
-        warnings.push_back("DataPortNumber is outside 0..31 for " + joinList(dpNumBad) +
-                           "; a negative number is ignored (the port keeps its column's number) "
-                           "and a larger one addresses no data port register block.");
-    }
-    for (const DpField& f : dpFields) {
-        auto it = overByField.find(f.name);
-        if (it == overByField.end()) continue;
-        const int max = (1 << f.bits) - 1;
-        warnings.push_back(std::string(f.name) + " does not fit its " + std::to_string(f.bits) +
-                           "-bit register field (0.." + std::to_string(max) + ") for " +
-                           joinList(it->second) + "; the expected registers carry its " +
-                           lowBits(f.bits) + " and the decode uses the value as written.");
-    }
     // A per-port field holding its Reserved encoding fits the field: the value is kept and
-    // reported once per field, on the ports checked above, worded as BusConfig's
-    // reserved_dp_note (bus_config.DP_RESERVED, the same table in the same order).
+    // reported once per field, on the ports that carry audio.
     struct DpReserved {
         const char* row; const char* field; int (*get)(const SwI3sDpConfig&); int value;
         const char* defined; const char* effect;

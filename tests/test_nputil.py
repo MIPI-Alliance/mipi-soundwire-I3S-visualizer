@@ -3,9 +3,14 @@ float64 promotion (which casts the whole array).
 
 Run: python3 -m pytest tests/test_nputil.py
 """
-import numpy as np
+import math
+from decimal import Decimal
+from fractions import Fraction
 
-from swi3s_studio.nputil import searchsorted, searchsorted_many
+import numpy as np
+import pytest
+
+from swi3s_studio.nputil import in_window, searchsorted, searchsorted_many, window_bound
 
 
 def test_matches_numpy_for_uint64_array():
@@ -134,3 +139,32 @@ def test_a_float_key_equal_to_the_dtype_maximum_finds_it_in_narrow_integer_array
                     dtype.__name__, key, side)
             assert int(searchsorted_many(a, np.array([key]))[0]) == _exact_count(vals, key, "left"), (
                 dtype.__name__, key)
+
+
+_BOUNDS = [Fraction(3, 2), Fraction(5, 2), Fraction(-7, 3), Fraction(10 ** 30 + 1, 10 ** 30),
+           Fraction(2 ** 70 + 1, 2), Decimal("1.5"), Decimal("2.0000000000000000000001"),
+           Decimal("-0.5"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity"), 2.5,
+           math.nan, -math.inf, 3, np.int64(4)]
+
+
+def test_in_window_selects_what_window_bound_selects():
+    """in_window reads both bounds through window_bound: a Fraction or Decimal bound is its
+    exact ceiling, so the entries kept are those at or past the bound and below the other."""
+    for dtype in (np.int64, np.uint64):
+        marks = np.arange(0, 8, dtype=dtype)
+        for lo in _BOUNDS:
+            for hi in _BOUNDS:
+                a, b = window_bound(lo), window_bound(hi)
+                want = [int(m) for m in marks if a <= int(m) < b]
+                assert in_window(marks, lo, hi).tolist() == want, (dtype, lo, hi)
+    assert window_bound(Fraction(10 ** 30 + 1, 10 ** 30)) == 2
+    assert window_bound(Decimal("2.0000000000000000000001")) == 3
+    assert window_bound(Fraction(2 ** 70 + 1, 2)) == 2 ** 64
+
+
+@pytest.mark.parametrize("n, block", [(0, 4), (1, 4), (4, 4), (5, 4), (17, 4), (10, 1), (3, 10)])
+def test_blockwise_covers_the_range_once_in_order(n, block):
+    from swi3s_studio.nputil import blockwise
+    spans = list(blockwise(n, block))
+    assert [i for s in spans for i in range(n)[s]] == list(range(n))
+    assert all(0 < s.stop - s.start <= block for s in spans)

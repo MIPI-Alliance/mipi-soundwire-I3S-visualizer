@@ -22,6 +22,28 @@ On a **Cold Start** the Manager then clocks a 4-bit PHY number on DN — sampled
 off to the selected audio PHY. A **Warm Start** carries **no** PHY number: the
 previously-selected PHY is reused (so a decoder must carry it over).
 
+**Where a bring-up is.** A start pulse is a stretch of at least ACK_VS_WARM_US in which
+neither line moves, DP is high and DN is low (LC:10, or a Warm Start; ``LC_TIMING_LIMITS``
+"DP=1,DN=0"). DP enters it by rising out of a stretch of at least LC_EDGE_GAP_MIN_US in
+which both lines are low and neither moves (Idle or LC:00, "DP=0,DN=0"); a stretch both
+lines hold from sample 0 counts as long enough. DP is the line that is high in it. Every edge,
+level and edge count below is read through one glitch rule (`_settled`): a cluster spanning less
+than Man_tClock's minimum settles, whatever its edge count. A stop or a pause holds the levels audio mode
+left, which it entered from no both-low stretch, so it is no start pulse at any level pair.
+
+A start pulse that is high at sample 0 has an unknown entry and length. It is a candidate
+when at least ACK_VS_WARM_US of it is visible with DN low and still, and it is classed by
+what follows its fall, within the spec's bounds give or take a sample: a Cold Start when a
+Man_tResetRecovery low, a PHY-number burst and a PhyStart low follow and audio mode then
+starts within Man_tPhyStart; a Warm Start when audio mode starts within Man_tPhyStart of
+its fall. Anything else is no candidate, and a rejected candidate hides no later one.
+
+A start pulse is a bring-up when it is anchored: by the capture's start (at most
+START_PULSE_MAX_EDGES edges, on the two lines together, before it); by a link-idle stretch
+(at most that many edges after a stretch of at least LINK_IDLE_MIN_US in which neither line
+moves); or by its own length (at least LINK_IDLE_MIN_US, a Bus Reset). The first bring-up is
+one anchored at the capture's start; every other is a later bring-up.
+
 All thresholds and the PHY-number→type map are sourced from the MIPI SWI3S
 specification and kept as table-driven constants. The specification leaves the PHY-number encoding
 (Table 9) as ``###TBD``, so ``PHY_NUMBER_MAP`` is a 1-based literal.
@@ -52,21 +74,15 @@ MAN_TPHYSTART_US = 80.0     # nominal DP-low after PhyStart before audio mode
 # above the 32 µs clock max and below the 64 µs recovery/PhyStart floor — so it
 # cleanly separates the PHY-number burst from the reset structure around it.
 CLOCK_PULSE_MAX_US = 50.0
-# Edges closer than this are a sub-sample capture glitch, not a real LC pulse (the
-# shortest real pulse — an audio-mode CDS half-bit — is ~2.6 µs); coalesced away
-# so a glitch can't add a spurious PHY-number bit.
+# Edges each within this of the one before form one cluster under the glitch rule
+# (`_settled`), so a glitch or a ring can't add a spurious PHY-number bit.
 GLITCH_MAX_US = 0.5
 
 PHY_NUMBER_BITS = 4         # normative 4-bit PHY number, MSb first
-
-# A Cold/Warm Start is the FIRST thing on the bus (power-on bring-up), before audio
-# mode — a handful of slow pulses (a few Bus-Reset pulses, a ≤~8-edge PHY-number
-# clock burst, PhyStart): a few dozen edges, always at the very start of the capture.
-# Detecting it (or confirming 'none') therefore scans only a PREFIX of the edge list.
-# This bound is far larger than any real bring-up, and audio-mode edges (sub-µs gaps)
-# never satisfy the ≥150µs start-pulse test, so a truncated audio capture still
-# resolves to 'none'.
-_LC_MAX_EDGES = 8192
+# The longest Cold Start after its start pulse's fall, in settled DP transitions: the rise that
+# ends Man_tResetRecovery, PHY_NUMBER_BITS clock cycles (a fall sampling a PHY-number bit and a
+# rise sampling an extension bit each), and PhyStart's fall. A walk past it is no Cold Start.
+COLD_START_TRANSITIONS = 2 + 2 * PHY_NUMBER_BITS
 
 # PHY number → (name, kind). The specification leaves the encoding undefined (Table 9 is
 # ###TBD); the map is 1-based in the order #1 FBCSE-slow, #2 FBCSE-fast, #3 DLV.
@@ -118,8 +134,17 @@ def _timing_row(param: str, measured_us: float) -> dict:
 class LinkControlResult:
     """The decoded pre-audio link bring-up. ``sequence`` is 'cold' | 'warm' |
     'none' (no observable bring-up — e.g. a capture that starts mid-stream in
-    audio mode). Sample fields are absolute capture sample numbers, or None when
-    not applicable to the detected sequence."""
+    audio mode). Sample fields are absolute capture sample numbers, or None.
+
+    RULE: a field holds only what the capture shows, measured against its last edge on
+    either line: every sample field lies at or before it; `phy_number` and `phy_name` are
+    set only when all PHY_NUMBER_BITS bits were clocked; `phystart_sample` only when an
+    edge lies at least PHYSTART_LOW_MIN_US after it with no DP rise between;
+    `audio_start_sample` only when an edge lies at or after it; a length row
+    (Man_tReset10, Man_tWarmStart10) and `bus_reset_sample` only when the start pulse's
+    rise is in the capture. A sequence the capture ends inside is shown as far as it goes
+    and starts no decode. A Warm Start names no PHY and runs no Safe-Lock rows, so it has
+    no `safe_lock_columns`."""
     sequence: str = "none"
     phy_number: Optional[int] = None
     phy_name: Optional[str] = None          # 'PHY1' | 'PHY2' | 'PHY3'
@@ -150,11 +175,11 @@ class LinkControlResult:
         """Short human label for the status bar / grid overlay."""
         if self.sequence == "none":
             return "No PHY selected (no link bring-up in capture)"
+        if self.sequence == "warm":
+            return f"Warm Start — {self.phy_name or 'PHY'} reused"
         if self.phy_name:
             sl = f", Safe-Lock-{self.safe_lock_columns}" if self.safe_lock_columns else ""
             return f"{self.phy_name} selected ({self.phy_kind}{sl})"
-        if self.sequence == "warm":
-            return "Warm Start — PHY reused (not captured)"
         return "PHY selected (number unrecognized)"
 
 
@@ -165,94 +190,441 @@ def _level_at(edges: np.ndarray, initial: bool, sample: int) -> bool:
     return bool(initial) ^ bool(n & 1)
 
 
-def _phystart_row(phystart: int, spp: float, *lines: np.ndarray) -> List[dict]:
-    """The Man_tPhyStart row: PhyStart's falling edge to the first edge of audio mode, the
-    first transition on either line after it (the audio clock is on one line or the other,
-    by how the capture is stored). No row when no edge follows, as the capture ends first.
+def _settled(edges: np.ndarray, gap: int, span: int) -> np.ndarray:
+    """The edges a line settles to under the glitch rule. A cluster is a run of edges, each
+    within `gap` samples of the one before. A cluster that spans less than `span` (a glitch or
+    a ring on one edge) cancels when it holds an even number of edges and leaves its first
+    edge when odd; a longer run is real edges (a clock) and is kept whole. The level after
+    every cluster is unchanged, so the result keeps the line's levels between clusters."""
+    e = np.asarray(edges, dtype=np.int64)
+    if e.size < 2:
+        return e
+    cut = np.flatnonzero(np.diff(e) > gap) + 1
+    starts = np.concatenate(([0], cut))
+    ends = np.concatenate((cut, [e.size]))
+    real = e[ends - 1] - e[starts] >= span
+    keep = np.repeat(real, ends - starts)
+    keep[starts[~real & ((ends - starts) % 2 == 1)]] = True
+    return e[keep]
 
-    `phystart` is an edge of the coalesced clock, and `lines` are raw, so glitches are
-    skipped as _coalesce_edges skips them (GLITCH_MAX_US): the edges chained to PhyStart
-    within the glitch gap (the rest of a ring at its falling edge), and an even cluster of
-    edges, each within the gap of the one before, spanning at most the gap (a glitch that
-    leaves the level unchanged).
 
-    The walk reads the edges near PhyStart only: a cluster is followed no further than the
-    gap past its first edge, and the ring is searched in growing NumPy chunks, so a dense
-    audio clock after PhyStart costs no per-edge Python loop."""
-    min_gap = max(1, int(GLITCH_MAX_US * spp))
-    firsts = []
-    for edges in lines:
-        i = _chain_end(edges, int(_ss(edges, int(phystart), side="right")), int(phystart),
-                       min_gap)                        # past the ring at PhyStart
-        while i < edges.size:
-            start = int(edges[i])
-            j = i + 1
-            wide = False                               # edges[i:j] spans more than the gap
-            while j < edges.size and int(edges[j]) - int(edges[j - 1]) <= min_gap:
-                if int(edges[j]) - start > min_gap:
-                    wide = True
-                    break
-                j += 1                                 # edges[i:j] is one cluster
-            if wide or (j - i) % 2 == 1:
-                firsts.append(start)
+# Raw edges of the first read of a walk; each read takes twice the one before.
+_CHUNK = 64
+MAN_TCLOCK_MIN_US = LC_TIMING_LIMITS["Man_tClock1"][0]
+
+
+def _cluster_start(raw: np.ndarray, i: int, gap: int, span: int) -> tuple:
+    """(c, False): `c` is where the cluster holding raw edge `i` begins; or (i, True) when the
+    edges before `i` within the glitch gap already span `span` (a run the rule keeps whole).
+    Reads back from `i`, twice as far each time, to the cluster's start or `span` before it."""
+    if i == 0 or i >= raw.size:
+        return i, False
+    top, c, size = int(raw[i]), i, _CHUNK
+    while True:
+        lo = max(0, c - size)
+        w = np.asarray(raw[lo:c + 1], dtype=np.int64)
+        brk = np.flatnonzero(np.diff(w) > gap)
+        if brk.size:
+            c = lo + int(brk[-1]) + 1
+            return (i, True) if top - int(raw[c]) >= span else (c, False)
+        if top - int(w[0]) >= span:
+            return i, True
+        if lo == 0:
+            return 0, False
+        c, size = lo, size * 2
+
+
+class _Lines:
+    """The capture's two lines as link control reads them: edges, levels, and the sample
+    counts of the rule's durations. Every edge and level it gives is a settled one
+    (`_settled`, over whole clusters)."""
+
+    def __init__(self, capture) -> None:
+        self.edges = {"clock": capture.edges("clock"), "data": capture.edges("data")}
+        self.initial = {"clock": bool(capture.initial_clock), "data": bool(capture.initial_data)}
+        self.spp = (float(capture.sample_rate_hz) or 1.0) / 1e6
+        self.gap = max(1, int(GLITCH_MAX_US * self.spp))
+        self.span = max(self.gap + 1, int(MAN_TCLOCK_MIN_US * self.spp))
+        self.last = max((int(e[-1]) for e in self.edges.values() if e.size), default=-1)
+
+    def us(self, x: float) -> int:
+        return int(round(x * self.spp))
+
+    def level(self, line: str, sample: int) -> bool:
+        """The settled level of `line` after every settled edge at or before `sample`."""
+        return _Walk(self, line, sample + 1).level()
+
+    def first_after(self, line: str, sample: int) -> Optional[int]:
+        """The first settled edge of `line` after `sample`, or None when the capture holds none."""
+        return _Walk(self, line, sample + 1).get(0)
+
+    def before(self, line: str, sample: int, n: int) -> np.ndarray:
+        """The last `n` settled edges of `line` before `sample` (all of them when it has fewer),
+        where no cluster holds both `sample` and an edge before it. Reads back from `sample`,
+        twice as far each time, settling whole clusters only."""
+        e = self.edges[line]
+        b, size = int(_ss(e, sample, side="left")), _CHUNK
+        while True:
+            a = max(0, b - size)
+            c, real = _cluster_start(e, a, self.gap, self.span)
+            w = np.asarray(e[a if real else c:b], dtype=np.int64)
+            head = w[:0]
+            if real:                               # the leading run is kept whole
+                brk = np.flatnonzero(np.diff(w) > self.gap)
+                k = int(brk[0]) + 1 if brk.size else w.size
+                head, w = w[:k], w[k:]
+            s = np.concatenate((head, _settled(w, self.gap, self.span)))
+            if s.size >= n or a == 0:
+                return s[s.size - min(n, s.size):]
+            size *= 2
+
+
+class _Walk:
+    """The settled edges of one line at or after `start`, in order, read from the capture's
+    array as far as a caller asks: get(j) is the j-th, or None past the last; level() is the
+    line's settled level at `start`, before any edge at it. The walk begins at the start of
+    the cluster that holds `start` (`_cluster_start`). Each read takes twice the raw edges of
+    the one before and settles only the clusters it completes: the trailing cluster waits for
+    the next read until it ends, or until it spans the rule's span, when it is a run kept
+    whole and its edges are kept as they arrive. The cost is linear in the edges read."""
+
+    def __init__(self, lines: _Lines, line: str, start: int) -> None:
+        self.gap, self.span = lines.gap, lines.span
+        self.raw, self.start = lines.edges[line], int(start)
+        c, real = _cluster_start(self.raw, int(_ss(self.raw, start, side="left")),
+                                 self.gap, self.span)
+        self.n, self.size = c, _CHUNK
+        self.level0 = lines.initial[line] ^ bool(c & 1)
+        self.run_end = int(self.raw[c - 1]) if real else None   # the last edge of a kept run
+        self.pend = np.zeros(0, dtype=np.int64)
+        self.out: List[int] = []
+        self.dropped = 0                           # settled edges before `start`
+
+    def _keep(self, x: np.ndarray) -> None:
+        if x.size and int(x[0]) < self.start:
+            k = int(np.searchsorted(x, self.start, side="left"))
+            self.dropped += k
+            x = x[k:]
+        self.out.extend(x.tolist())
+
+    def _read(self) -> None:
+        got = np.asarray(self.raw[self.n:self.n + self.size], dtype=np.int64)
+        self.n += got.size
+        self.size *= 2
+        if self.run_end is not None:               # inside a run kept whole
+            ends = np.flatnonzero(np.diff(np.concatenate(([self.run_end], got))) > self.gap)
+            k = int(ends[0]) if ends.size else got.size
+            self._keep(got[:k])
+            if k == got.size:
+                self.run_end = int(got[-1])
+                return
+            self.run_end, got = None, got[k:]
+        arr = np.concatenate((self.pend, got))
+        self.pend = arr[:0]
+        if self.n >= self.raw.size:
+            self._keep(_settled(arr, self.gap, self.span))
+            return
+        cut = np.flatnonzero(np.diff(arr) > self.gap)
+        t = int(cut[-1]) + 1 if cut.size else 0
+        self._keep(_settled(arr[:t], self.gap, self.span))
+        tail = arr[t:]
+        if int(tail[-1]) - int(tail[0]) >= self.span:
+            self._keep(tail)
+            self.run_end = int(tail[-1])
+        else:
+            self.pend = tail
+
+    def get(self, j: int) -> Optional[int]:
+        while j >= len(self.out) and self.n < self.raw.size:
+            self._read()
+        return self.out[j] if j < len(self.out) else None
+
+    def level(self) -> bool:
+        while self.n < self.raw.size and (self.n == 0 or int(self.raw[self.n - 1]) < self.start
+                                          or (self.pend.size and int(self.pend[0]) < self.start)):
+            self._read()                           # until every cluster before `start` is settled
+        return self.level0 ^ bool(self.dropped & 1)
+
+
+@dataclass(frozen=True)
+class Pulse:
+    """A start pulse on line `dp` (the capture line DP is on): DP rises at `rise` (None when
+    it is high from sample 0) and falls at `fall`; `before` is the DP edge before the rise.
+    `at_start`, `by_idle` and `by_length` are the anchors it has (module header)."""
+    rise: Optional[int]
+    fall: int
+    dp: str
+    before: Optional[int]
+    at_start: bool
+    by_idle: bool
+    by_length: bool
+
+
+def _pulse_at(lines: _Lines, dp: str, i: int) -> Optional[tuple]:
+    """(rise, fall, the DP edge before the rise) of the start pulse holding the stretch after
+    raw DP edge `i` (from sample 0 when `i` is -1), in which DP is high, or None when the
+    stretch is not in one: the rule's levels and stillness, read from settled edges."""
+    dn = "data" if dp == "clock" else "clock"
+    e = lines.edges[dp]
+    fall = _Walk(lines, dp, int(e[i + 1])).get(0)
+    if fall is None:
+        return None                                # no fall in the capture
+    back = lines.before(dp, int(e[i]) + 1, 2) if i >= 0 else e[:0]
+    rise = int(back[-1]) if back.size else None
+    before = int(back[-2]) if back.size >= 2 else None
+    calm = 0 if rise is None else max(0, rise - lines.us(LC_EDGE_GAP_MIN_US))
+    if before is not None and before > calm:
+        return None                                # DP was not low and still before it
+    w = _Walk(lines, dn, calm)
+    nxt = w.get(0)
+    if w.level() or (nxt is not None and nxt < fall):
+        return None                                # DN is high, or moves
+    if fall - (rise or 0) < lines.us(ACK_VS_WARM_US):
+        return None
+    return rise, fall, before
+
+
+def _anchors(lines: _Lines, rise: Optional[int], fall: int) -> tuple:
+    """(at_start, by_idle, by_length) of a start pulse (module header), counted in settled
+    edges."""
+    if rise is None:
+        return True, False, False
+    k = START_PULSE_MAX_EDGES + 1
+    m = np.sort(np.concatenate([lines.before("clock", rise, k), lines.before("data", rise, k),
+                                [rise]]))
+    after = m.size - 2 - np.arange(m.size - 1)
+    by_idle = bool(np.any((np.diff(m) >= lines.us(LINK_IDLE_MIN_US))
+                          & (after <= START_PULSE_MAX_EDGES)))
+    return m.size - 1 <= START_PULSE_MAX_EDGES, by_idle, fall - rise >= lines.us(LINK_IDLE_MIN_US)
+
+
+def _start_pulses(capture) -> List[Pulse]:
+    """Every start pulse in the capture, in order. Found once per capture and kept on it,
+    keyed by its edge arrays: they depend on its edges alone, which do not change."""
+    cached = capture.__dict__.get("_lc_pulses")
+    if cached is not None and cached[0] is capture.clock_edges and cached[1] is capture.data_edges:
+        return cached[2]
+    lines = _Lines(capture)
+    half = lines.us(ACK_VS_WARM_US / 2)
+    found = {}
+    for dp in ("clock", "data"):
+        e = lines.edges[dp]
+        if not e.size:
+            continue
+        idx = _clock_stops(e, half)
+        if int(e[0]) > half:
+            idx = np.concatenate(([-1], idx))
+        high = lines.initial[dp] ^ ((idx + 1) & 1 == 1)
+        for i in idx[high]:
+            got = _pulse_at(lines, dp, int(i))
+            if got is not None:
+                found[(dp, got[0], got[1])] = got
+    pulses = [Pulse(rise, fall, dp, before, *_anchors(lines, rise, fall))
+              for (dp, rise, fall), (_r, _f, before) in found.items()]
+    pulses.sort(key=lambda p: (p.rise or 0, p.fall))
+    capture._lc_pulses = (capture.clock_edges, capture.data_edges, pulses)
+    return pulses
+
+
+def _within(us: float, limit: str, lines: _Lines) -> bool:
+    """Whether a duration of `us` µs is within `limit`'s LC_TIMING_LIMITS bounds, give or
+    take one sample."""
+    lo, hi, _desc = LC_TIMING_LIMITS[limit]
+    slack = 1.0 / lines.spp
+    return (lo is None or us >= lo - slack) and (hi is None or us <= hi + slack)
+
+
+def _decode_from_pulse(lines: _Lines, p: Pulse, idle_from: int
+                       ) -> Optional[LinkControlResult]:
+    """The start sequence from start pulse `p`, read from DP's settled edges after its fall,
+    or None when the edges after it are no start sequence (malformed). A walk that reaches
+    the capture's last edge first returns what it read: a cut sequence (`LinkControlResult`).
+    Before PhyStart, a gap shorter than Man_tClock's minimum is audio mode, so no start
+    sequence, and a Cold Start ends within COLD_START_TRANSITIONS: the walk reads the
+    link-control edges only."""
+    dn = "data" if p.dp == "clock" else "clock"
+    w = _Walk(lines, p.dp, p.fall)
+    spp = lines.spp
+    audio_gap = lines.us(MAN_TCLOCK_MIN_US) - 1
+    low_min = PHYSTART_LOW_MIN_US * spp
+    rise = p.rise if p.rise is not None else 0
+    kind = "cold" if p.fall - rise >= lines.us(WARM_VS_COLD_US) else "warm"
+    nxt = w.get(1)
+    if p.rise is None:                             # opened inside the pulse: what follows
+        first = min((x for x in (nxt, lines.first_after(dn, p.fall)) if x is not None),
+                    default=None)
+        burst = w.get(2)
+        if nxt is not None and burst is not None and burst - nxt >= audio_gap \
+                and _within((nxt - p.fall) / spp, "Man_tResetRecovery", lines):
+            kind = "cold"
+        elif first is not None and _audio_follows(lines, first, audio_gap) \
+                and _within((first - p.fall) / spp, "Man_tPhyStart", lines):
+            kind = "warm"
+        else:
+            return None
+    if kind == "warm":
+        if nxt is not None and nxt - p.fall <= low_min:
+            return None
+        return _warm_result(lines, p, idle_from, dn)
+    return _cold_result(lines, p, w, idle_from, dn, audio_gap, low_min)
+
+
+def _audio_follows(lines: _Lines, t: int, audio_gap: int) -> bool:
+    """Whether an edge on either line follows the edge at `t` within an audio-mode gap."""
+    nxt = [x for x in (lines.first_after(line, t) for line in ("clock", "data"))
+           if x is not None and x > t]
+    return bool(nxt) and min(nxt) - t < audio_gap
+
+
+def _audio_after(lines: _Lines, phystart: Optional[int]) -> Optional[int]:
+    """The audio start after PhyStart (Man_tPhyStart's nominal low), when the capture holds an
+    edge at or after it."""
+    if phystart is None:
+        return None
+    audio = phystart + lines.us(MAN_TPHYSTART_US)
+    return audio if lines.last >= audio else None
+
+
+def _phystart_rows(lines: _Lines, phystart: Optional[int]) -> List[dict]:
+    """The Man_tPhyStart row: PhyStart's falling edge to the first settled edge on either line
+    after it (the audio clock is on one line or the other, by how the capture is stored). No
+    row when no edge follows, as the capture ends first."""
+    if phystart is None:
+        return []
+    firsts = [x for x in (lines.first_after(line, phystart) for line in ("clock", "data"))
+              if x is not None and x > phystart]
+    return [_timing_row("Man_tPhyStart", (min(firsts) - phystart) / lines.spp)] if firsts else []
+
+
+def _warm_result(lines: _Lines, p: Pulse, idle_from: int, dn: str) -> LinkControlResult:
+    fall = p.fall
+    phystart = fall if lines.last >= fall + PHYSTART_LOW_MIN_US * lines.spp else None
+    audio = _audio_after(lines, phystart)
+    rise = p.rise if p.rise is not None else 0
+    sections = []
+    if rise > idle_from:
+        sections.append({"name": "Idle", "start": idle_from, "end": rise})
+    sections.append({"name": "Warm Start", "start": rise, "end": fall})
+    if audio is not None:
+        sections.append({"name": "PhyStart", "start": fall, "end": audio})
+    timing = ([] if p.rise is None else
+              [_timing_row("Man_tWarmStart10", (fall - p.rise) / lines.spp)])
+    return LinkControlResult(
+        sequence="warm", phystart_sample=phystart, audio_start_sample=audio,
+        lc_on_data_line=p.dp == "data",
+        note="Warm Start: PHY reused from the prior Cold Start (not in this capture).",
+        sections=sections, timing=timing + _phystart_rows(lines, phystart))
+
+
+def _cold_result(lines: _Lines, p: Pulse, w: _Walk, idle_from: int, dn: str, audio_gap: int,
+                 low_min: float) -> Optional[LinkControlResult]:
+    spp = lines.spp
+    clock_pulse_max = CLOCK_PULSE_MAX_US * spp
+    j = 0
+    while j < COLD_START_TRANSITIONS:              # past the Bus Reset and recovery pulses
+        a, b = w.get(j), w.get(j + 1)
+        if a is None or b is None:
+            break
+        if b - a < audio_gap:
+            return None
+        if b - a <= clock_pulse_max:
+            break
+        j += 1
+    burst_start = j
+    bits: List[int] = []
+    ext_bits: List[int] = []
+    phystart = phy_select = None
+    clock_highs: List[float] = []
+    clock_lows: List[float] = []
+    walked = p.fall
+    while (e := w.get(j)) is not None:
+        if j > COLD_START_TRANSITIONS:
+            return None                            # longer than any Cold Start
+        walked = e
+        n = w.get(j + 1)
+        if j % 2 == 0:                             # a falling edge (the pulse's fall is j = 0)
+            if n is None:
+                if lines.last - e >= low_min:
+                    phystart = e                   # DP stays low to the end, past the PhyStart low
                 break
-            i = j
-    return [_timing_row("Man_tPhyStart", (min(firsts) - phystart) / spp)] if firsts else []
-
-
-def _chain_end(edges: np.ndarray, i: int, prev: int, gap: int) -> int:
-    """The index of the first edge from `i` on that lies more than `gap` after the edge
-    before it (`prev` before edges[i]), or edges.size when every one is chained. Searched
-    in chunks that grow from 64 edges, so a short chain reads few of them."""
-    n = int(edges.size)
-    step = 64
-    while i < n:
-        hi = min(n, i + step)
-        seg = np.asarray(edges[i:hi], dtype=np.int64)
-        k = np.flatnonzero(np.diff(seg, prepend=np.int64(prev)) > gap)
-        if k.size:
-            return i + int(k[0])
-        prev, i, step = int(seg[-1]), hi, min(step * 4, 1 << 20)
-    return n
-
-
-def _coalesce_edges(edges: np.ndarray, min_gap: int = 0) -> np.ndarray:
-    """Collapse transitions closer together than `min_gap` samples — sub-sample
-    glitches in a real capture (a real LC pulse is ≥ ~2.6 µs, so any cluster of
-    edges within a fraction of a µs is spurious). Each cluster of k toggles is k
-    net toggles, so an even cluster cancels (drop all) and an odd one leaves a
-    single edge (kept at the cluster's first sample). The result strictly
-    alternates rising/falling at well-separated samples, which the structure logic
-    below (rising/falling by index parity) relies on — without this, a glitch pair
-    shifts the parity and mis-aligns the PHY-number bits (off-by-one → wrong PHY).
-    `min_gap <= 0` collapses only exactly-coincident edges."""
-    if edges.size == 0:
-        return edges
-    e = np.sort(edges.astype(np.int64))
-    if min_gap <= 0:
-        vals, counts = np.unique(e, return_counts=True)
-        return np.ascontiguousarray(vals[counts % 2 == 1], dtype=np.uint64)
-    cut = np.diff(e) > min_gap                     # cluster boundary where gap is real
-    starts = np.concatenate(([0], np.nonzero(cut)[0] + 1))
-    ends = np.concatenate((np.nonzero(cut)[0] + 1, [e.size]))
-    # Keep the first sample of each odd-sized cluster (odd = net one toggle survives).
-    keep = e[starts[((ends - starts) & 1) == 1]]
-    return np.ascontiguousarray(keep, dtype=np.uint64)
+            if n - e > low_min:
+                phystart = e
+                break
+            if n - e < audio_gap:
+                return None
+            clock_lows.append((n - e) / spp)
+            if len(bits) < PHY_NUMBER_BITS:
+                phy_select = e if phy_select is None else phy_select
+                bits.append(int(lines.level(dn, e)))
+        else:
+            if n is None:
+                break
+            if n - e < audio_gap:
+                return None
+            clock_highs.append((n - e) / spp)
+            ext_bits.append(int(lines.level(dn, e)))
+        j += 1
+    if p.rise is None and not (phystart is not None and burst_start == 1
+                               and _audio_after(lines, phystart) is not None
+                               and all(_within(t["measured_us"], "Man_tPhyStart", lines)
+                                       for t in _phystart_rows(lines, phystart))):
+        return None                                # opened inside a pulse: no Cold Start shape
+    phy_number = None
+    if len(bits) == PHY_NUMBER_BITS:
+        phy_number = 0
+        for bit in bits:
+            phy_number = (phy_number << 1) | bit   # MSb first
+    name_kind = PHY_NUMBER_MAP.get(phy_number) if phy_number is not None else None
+    phy_name, phy_kind = name_kind if name_kind else (None, None)
+    ext_val = None
+    if ext_bits:
+        ext_val = 0
+        for bit in ext_bits:
+            ext_val = (ext_val << 1) | bit
+    audio = _audio_after(lines, phystart)
+    note = ""
+    if phy_number is not None and name_kind is None:
+        note = (f"PHY number 0x{phy_number:X} not in the (draft/TBD) PHY-number map "
+                f"— encoding is ###TBD in the spec.")
+    rise = p.rise if p.rise is not None else 0
+    lc00_start = p.before if p.before is not None else rise
+    cold_end = phystart if phystart is not None else walked
+    sections = []
+    if lc00_start > idle_from:
+        sections.append({"name": "Idle", "start": idle_from, "end": lc00_start})
+    sections.append({"name": "Bus Reset", "start": lc00_start, "end": p.fall})
+    if cold_end > p.fall:
+        sections.append({"name": "Cold Start", "start": p.fall, "end": cold_end})
+    if audio is not None:
+        sections.append({"name": "PhyStart", "start": phystart, "end": audio})
+    timing = []
+    if p.rise is not None:
+        if p.before is not None:                   # the LC:00 low before the reset high
+            timing.append(_timing_row("Man_tReset00", (p.rise - p.before) / spp))
+        timing.append(_timing_row("Man_tReset10", (p.fall - p.rise) / spp))
+    low_from, low_to = (w.get(burst_start - 1), w.get(burst_start)) if burst_start % 2 else (None, None)
+    if low_from is not None and low_to is not None:
+        timing.append(_timing_row("Man_tResetRecovery", (low_to - low_from) / spp))
+    timing += _clock_timing_rows(clock_highs, clock_lows)
+    # On PHY3 (DLV) the first edge after PhyStart is a Row Sync, not the start of a clock, so
+    # the span is not Man_tPhyStart there.
+    if phy_name != "PHY3":
+        timing += _phystart_rows(lines, phystart)
+    return LinkControlResult(
+        sequence="cold", phy_number=phy_number, phy_name=phy_name, phy_kind=phy_kind,
+        safe_lock_columns=PHY_SAFE_LOCK_COLUMNS.get(phy_name) if phy_name else None,
+        bus_reset_sample=p.rise, phy_select_sample=phy_select,
+        phystart_sample=phystart, audio_start_sample=audio, ext_bits=ext_val,
+        lc_on_data_line=p.dp == "data", note=note, sections=sections, timing=timing)
 
 
 # A forwarded clock that stops for this long has left audio mode, which never pauses it, so
 # the link went inactive and any later audio follows a new start sequence. Far longer than
 # the clock stutter inside a bring-up (~130 µs) and shorter than Man_tReset10 (≥ 1569 µs).
 LINK_IDLE_MIN_US = 1000.0
-# How much of the capture after a restarted clock a later bring-up is decoded from: the
-# sequence ends a few hundred µs after the restart, so this bounds the work per stop.
-RESTART_WINDOW_MS = 20.0
-# A later start sequence begins where the clock stopped: its start pulse (the Bus Reset's
-# LC:10 rise, or the Warm Start pulse) rises during the stop or after at most this many
-# clock-line edges once the clock moves again — room for a few LC_Ack / LC_Request pulses
-# (two edges each) and the LC:00 low before it. Audio mode clocks thousands of edges a
-# millisecond, so a "start pulse" found further on is an audio pulse that happens to be
-# long, not a bring-up.
+# A start pulse rises during a link-idle stretch or after at most this many edges, on the two
+# lines together, once one moves again: room for a few LC_Ack / LC_Request pulses (two edges
+# each) and the LC:00 low before it. Audio mode clocks thousands of edges a millisecond.
 START_PULSE_MAX_EDGES = 16
 # Audio mode follows a bring-up, and its forwarded clock toggles every UI: millions of edges
 # a second at any PHY rate. A "bring-up" with fewer clock edges than this in its first
@@ -267,7 +639,7 @@ _GAP_CHUNK = 1 << 22
 
 
 def _clock_stops(edges: np.ndarray, min_gap: int) -> np.ndarray:
-    """Indices i where the clock held its level for more than `min_gap` samples after edge
+    """Indices i where the line held its level for more than `min_gap` samples after edge
     i. Differences the edge array in place, chunk by chunk: the edges are sorted, so the
     unsigned differences cannot wrap, and no full-size copy is made."""
     out = [np.flatnonzero(np.diff(edges[lo:lo + _GAP_CHUNK + 1]) > min_gap) + lo
@@ -279,14 +651,11 @@ def _link_idle_stops(capture, ce: np.ndarray) -> np.ndarray:
     """`_clock_stops` of the capture's clock edges `ce` longer than LINK_IDLE_MIN_US, found
     once per capture and kept on it: they depend on its edges alone, which do not change."""
     min_gap = int(LINK_IDLE_MIN_US * float(capture.sample_rate_hz) / 1e6)
-    cached = getattr(capture, "_link_idle_stops", None)
+    cached = capture.__dict__.get("_link_idle_stops")
     if cached is not None and cached[0] is ce and cached[1] == min_gap:
         return cached[2]
     stops = _clock_stops(ce, min_gap)
-    try:
-        capture._link_idle_stops = (ce, min_gap, stops)
-    except AttributeError:
-        pass                                   # a capture that takes no attribute: not kept
+    capture._link_idle_stops = (ce, min_gap, stops)
     return stops
 
 
@@ -305,62 +674,41 @@ def _start_pulse(r: LinkControlResult) -> Optional[int]:
 
 def decode_link_controls(capture, first: Optional[LinkControlResult] = None
                          ) -> List[LinkControlResult]:
-    """Every link bring-up in the capture, in order: the first as decode_link_control finds
-    it (sequence 'none' when the capture starts in audio mode), then one per later start
-    sequence. A Link can go inactive (its clock stops) and be brought up again.
+    """Every link bring-up in the capture, in order (module header): the first, the one
+    anchored at the capture's start ('none' when there is none), then each later one, anchored
+    by a link-idle stretch or by its own length. A later start sequence the capture ends
+    inside is listed last, cut (`LinkControlResult`).
 
     `first`, when given, is the first bring-up as the caller has validated it, and is used
     in place of decoding it again: the later ones are looked for after its audio start, from
     the start of the capture when it has none.
 
-    A later one is looked for after each clock stop longer than LINK_IDLE_MIN_US past the
-    previous bring-up's audio start, decoded from the stop (whose Idle section is then the
-    inactive stretch) and shifted back to capture samples. When the clock held HIGH through
-    the stop, the stop may be the Bus Reset's LC:10 pulse itself (an idle shorter than
-    LINK_IDLE_MIN_US before it), whose rising edge a window starting at the stop folds into
-    its initial level; then the window starting at the clock edge before it is tried too.
-    A detection counts only if it is complete (it reaches audio mode), its start pulse
-    rises within START_PULSE_MAX_EDGES clock edges of the clock moving again, and the clock
-    then runs as audio mode does (AUDIO_MIN_EDGES_PER_MS). A Warm Start names no PHY, so it carries the
-    previous bring-up's; a Cold Start whose PHY number is not recognised names none."""
+    A later one counts when it is complete and the clock then runs as audio mode does
+    (AUDIO_MIN_EDGES_PER_MS). Its Idle section runs from the last audio-mode clock edge
+    before it (`clock_stop_sample`). A Warm Start names no PHY and runs no Safe-Lock rows:
+    it carries the PHY of the bring-up before it."""
+    pulses = _start_pulses(capture)
+    lines = _Lines(capture)
     if first is None:
-        first = decode_link_control(capture)
+        first = _first_bringup(lines, pulses)
     found = [first]
-    ce = np.asarray(capture.clock_edges)
-    if ce.size < 2:
-        return found
-    spp = float(capture.sample_rate_hz) / 1e6
-    one_ms = int(1000.0 * spp)
+    ce = lines.edges["clock"]
+    one_ms = lines.us(1000.0)
     after = int(first.audio_start_sample or 0)
-    for g in _link_idle_stops(capture, ce):
-        g = int(g)
-        stop, restart = int(ce[g]), int(ce[g + 1])
-        if stop < after:
+    for p in pulses:
+        if p.rise is None or p.at_start or not (p.by_idle or p.by_length) or p.rise < after:
             continue
-        end = restart + int(RESTART_WINDOW_MS * one_ms)
-        if _edges_in(ce, restart, end) < AUDIO_MIN_EDGES_PER_MS:
-            continue                                   # no audio mode after this stop
-        held_high = bool(capture.initial_clock) ^ bool((g + 1) & 1)
-        bases = [stop] + ([int(ce[g - 1])] if held_high and g > 0 else [])
-        r, audio = None, 0
-        for base in bases:
-            got = decode_link_control(capture.subcapture(base, end))
-            if got.sequence == "none":
-                continue
-            got = _shifted(got, base)
-            rise = _start_pulse(got)
-            if got.audio_start_sample is None or rise is None or (
-                    rise > restart and _edges_in(ce, restart, rise) > START_PULSE_MAX_EDGES):
-                continue
-            last = _last_audio_edge(ce, g if base == stop else g - 1,
-                                    int(LC_EDGE_GAP_MIN_US * spp))
-            sections = list(got.sections)
-            if sections and sections[0]["name"] == "Idle" and last < int(sections[0]["start"]):
-                sections[0] = dict(sections[0], start=last)   # from where the Link stopped
-            r = replace(got, clock_stop_sample=last, sections=sections)
-            audio = int(got.audio_start_sample)
+        back = lines.before("clock", p.rise, START_PULSE_MAX_EDGES + 1)
+        stop = _last_audio_edge(back, lines.us(LC_EDGE_GAP_MIN_US)) if back.size else 0
+        r = _decode_from_pulse(lines, p, stop)
+        if r is None:
+            continue
+        r = replace(r, clock_stop_sample=stop if back.size else None)
+        if r.audio_start_sample is None:
+            found.append(r)                        # the capture ends inside it
             break
-        if r is None or _edges_in(ce, audio, audio + one_ms) < AUDIO_MIN_EDGES_PER_MS:
+        audio = int(r.audio_start_sample)
+        if _edges_in(ce, audio, audio + one_ms) < AUDIO_MIN_EDGES_PER_MS:
             continue
         if r.sequence == "warm":
             prev = found[-1]
@@ -368,8 +716,7 @@ def decode_link_controls(capture, first: Optional[LinkControlResult] = None
             timing = ([t for t in r.timing if t["param"] != "Man_tPhyStart"]
                       if prev.phy_name == "PHY3" else r.timing)
             r = replace(r, phy_number=prev.phy_number, phy_name=prev.phy_name,
-                        phy_kind=prev.phy_kind, safe_lock_columns=prev.safe_lock_columns,
-                        timing=timing,
+                        phy_kind=prev.phy_kind, timing=timing,
                         note=(f"Warm Start: {prev.phy_name} reused from the bring-up before it."
                               if prev.phy_name else
                               "Warm Start: the PHY of the bring-up before it is reused, and "
@@ -407,231 +754,29 @@ def clock_resumes(capture, bringups: List[LinkControlResult]) -> List[int]:
     return out
 
 
-def _last_audio_edge(ce: np.ndarray, i: int, min_gap: int) -> int:
-    """The last audio-mode clock edge at or before `ce[i]`, where the Link went inactive:
-    back over the link-control edges before it (each more than `min_gap` after the one
-    before), at most START_PULSE_MAX_EDGES of them. After a long idle that is `ce[i]`
-    itself; after a short one the stop found is the Bus Reset's LC:10, and the LC_Ack and
-    LC:00 edges before it are link control too."""
-    k = i
-    while k > 0 and i - k < START_PULSE_MAX_EDGES and int(ce[k]) - int(ce[k - 1]) > min_gap:
+def _last_audio_edge(back: np.ndarray, min_gap: int) -> int:
+    """The last audio-mode clock edge in `back` (the settled clock edges before a start pulse,
+    at most START_PULSE_MAX_EDGES + 1), where the Link went inactive: back over the
+    link-control edges before the pulse (each more than `min_gap` after the one before)."""
+    k = back.size - 1
+    while k > 0 and int(back[k]) - int(back[k - 1]) > min_gap:
         k -= 1
-    return int(ce[k])
+    return int(back[k])
 
 
-def _shifted(r: LinkControlResult, base: int) -> LinkControlResult:
-    """`r`, decoded from a window starting at sample `base`, in capture samples."""
-    def at(v):
-        return None if v is None else int(v) + base
-    return replace(r, bus_reset_sample=at(r.bus_reset_sample),
-                   phy_select_sample=at(r.phy_select_sample),
-                   phystart_sample=at(r.phystart_sample),
-                   audio_start_sample=at(r.audio_start_sample),
-                   sections=[dict(sec, start=int(sec["start"]) + base,
-                                  end=int(sec["end"]) + base) for sec in r.sections])
+def _first_bringup(lines: _Lines, pulses: List[Pulse]) -> LinkControlResult:
+    """The start sequence of the first start pulse anchored at the capture's start that reads
+    as one, or 'none'."""
+    return next((r for r in (_decode_from_pulse(lines, p, 0) for p in pulses if p.at_start)
+                 if r is not None), LinkControlResult())
 
 
 def decode_link_control(capture) -> LinkControlResult:
-    """Recover the §5.1.2 Cold/Warm Start sequence from a :class:`Capture`.
-
-    **Self-orienting.** The forwarded clock in FBCSE is on DP during link control
-    but moves to DN for audio mode, so a capture stored in its audio orientation
-    (clock_edges = the audio clock = DN) has its *link-control* clock on the data
-    line. We therefore try the bring-up decode on BOTH physical lines as the LC
-    clock and return whichever carries the sequence; ``sequence == 'none'`` only
-    when neither does (a mid-stream capture with no bring-up)."""
-    rate = int(capture.sample_rate_hz) or 1
-    a = _decode_oriented(capture.clock_edges, capture.initial_clock,
-                         capture.data_edges, capture.initial_data, rate)
-    b = _decode_oriented(capture.data_edges, capture.initial_data,
-                         capture.clock_edges, capture.initial_clock, rate)
-    # Prefer the MORE DEFINITIVE sequence, not just the first orientation that matches.
-    # A complete one (it reaches PhyStart and audio mode) outranks one that does not: the
-    # wrong line can show a long pulse with no PhyStart after it. Then a Cold Start (a rich
-    # structure: long Bus Reset + PHY-number burst + PhyStart) outranks a Warm Start, a
-    # lone [150,500) µs pulse that the WRONG line can match spuriously (e.g. an audio-data
-    # pulse). Ties keep the clock line (a).
-    rank = {"cold": 2, "warm": 1, "none": 0}
-
-    def strength(r: LinkControlResult):
-        return (r.audio_start_sample is not None, rank.get(r.sequence, 0))
-
-    if strength(b) > strength(a):
-        b.lc_on_data_line = True                   # LC clock (DP) is the DATA line
-        return b
-    return a
-
-
-def _decode_oriented(clock_edges, initial_clock, data_edges, initial_data,
-                     rate: int) -> LinkControlResult:
-    """Decode the bring-up treating `clock_edges` as DP (the LC clock) and
-    `data_edges` as DN (where the PHY number is clocked)."""
-    rate = int(rate) or 1
-    spp = rate / 1e6                              # samples per microsecond
-    # Only the leading edges can carry the bring-up (see _LC_MAX_EDGES): coalesce just
-    # that prefix, so this is O(prefix) not O(whole audio capture). `dat` stays full but
-    # is only probed by searchsorted (_level_at), which is O(log n).
-    clk = _coalesce_edges(np.asarray(clock_edges, dtype=np.uint64)[:_LC_MAX_EDGES],
-                          min_gap=max(1, int(GLITCH_MAX_US * spp)))
-    dat = np.asarray(data_edges, dtype=np.uint64)
-    if clk.size < 2:
-        return LinkControlResult(sequence="none")
-
-    # On the coalesced clock, edges strictly alternate, so rising/falling is pure
-    # index parity: with DP low before edge 0, even indices rise and odd fall.
-    invert = bool(initial_clock)                  # True ⇒ DP high before edge 0
-    gaps = np.diff(clk.astype(np.int64))          # duration DP holds each level
-    first_rise_idx = 1 if invert else 0
-
-    seq_idx = None
-    seq_kind = None
-    # DP-high (rising) pulse durations, vectorised. A pulse >= WARM_VS_COLD_US is a
-    # definitive Cold Start Bus Reset: prefer the FIRST such pulse even when a shorter
-    # warm-range pulse precedes it. Only when NO cold-reset pulse exists anywhere is the
-    # first warm-range pulse a Warm Start; sub-ACK pulses are LC_Ack/Request (ignored).
-    rise_us = gaps[first_rise_idx::2].astype(np.float64) / spp
-    cold = np.flatnonzero(rise_us >= WARM_VS_COLD_US)
-    if cold.size:
-        seq_idx, seq_kind = first_rise_idx + 2 * int(cold[0]), "cold"
-    else:
-        warm = np.flatnonzero(rise_us >= ACK_VS_WARM_US)
-        if warm.size:
-            seq_idx, seq_kind = first_rise_idx + 2 * int(warm[0]), "warm"
-
-    if seq_idx is None:
-        return LinkControlResult(sequence="none")
-
-    # The start pulse is chosen from a measured gap (`gaps[seq_idx]`), so its falling edge
-    # `clk[seq_idx + 1]` exists.
-    rise_sample = int(clk[seq_idx])
-    fall_sample = int(clk[seq_idx + 1])
-
-    if seq_kind == "warm":
-        # No PHY-number transfer; the warm pulse's own falling edge is PhyStart.
-        audio = fall_sample + int(round(MAN_TPHYSTART_US * spp))
-        sections = []
-        if rise_sample > 0:
-            sections.append({"name": "Idle", "start": 0, "end": rise_sample})
-        sections.append({"name": "Warm Start", "start": rise_sample, "end": fall_sample})
-        sections.append({"name": "PhyStart", "start": fall_sample, "end": audio})
-        return LinkControlResult(
-            sequence="warm",
-            phystart_sample=fall_sample,
-            audio_start_sample=audio,
-            note="Warm Start: PHY reused from the prior Cold Start (not in this capture).",
-            sections=sections,
-            timing=[_timing_row("Man_tWarmStart10", (fall_sample - rise_sample) / spp)]
-            + _phystart_row(fall_sample, spp, np.asarray(clock_edges, dtype=np.uint64), dat),
-        )
-
-    # ---- Cold Start: reset structure → PHY-number clock burst → PhyStart ----
-    # The reset structure is variable (one or more long DP-high Bus-Reset pulses,
-    # inter-reset lows, and a recovery low — all ≥ ~70 µs, some > 1 ms). Rather than
-    # assume a fixed shape, skip every long pulse and land on the PHY-number CLOCK
-    # BURST: the first run of medium (≤ CLOCK_PULSE_MAX) pulses. Then sample DN on
-    # each falling edge (MSb first) until a falling edge is followed by a DP-low
-    # longer than PHYSTART_LOW_MIN — that edge is PhyStart, ending the burst.
-    bus_reset_sample = rise_sample
-    phystart_low_min = PHYSTART_LOW_MIN_US * spp
-    clock_pulse_max = CLOCK_PULSE_MAX_US * spp
-    burst_start = seq_idx
-    while burst_start < gaps.size and gaps[burst_start] > clock_pulse_max:
-        burst_start += 1                          # skip Bus-Reset / recovery pulses
-
-    bits: List[int] = []
-    ext_bits: List[int] = []
-    phystart_sample = None
-    phy_select_sample = None
-    clock_highs: List[float] = []      # DP=1 per-cycle durations (Man_tClock1), µs
-    clock_lows: List[float] = []       # DP=0 per-cycle durations (Man_tClock0), µs
-    for j in range(burst_start, clk.size):
-        is_falling = invert ^ ((j % 2) == 1)      # level-before-edge high ⇒ falling
-        edge = int(clk[j])
-        low_after = (int(clk[j + 1]) - edge) if (j + 1) < clk.size else None
-        hold_us = (gaps[j] / spp) if j < gaps.size else None    # duration held after this edge
-        if is_falling:
-            # PhyStart? (burst-terminating falling edge with a long DP-low after).
-            if low_after is None or low_after > phystart_low_min:
-                phystart_sample = edge
-                break
-            if hold_us is not None:
-                clock_lows.append(hold_us)          # this falling edge starts a DP=0 half-cycle
-            # otherwise this falling edge clocks one PHY-number bit (MSb first)
-            if len(bits) < PHY_NUMBER_BITS:
-                if phy_select_sample is None:
-                    phy_select_sample = edge
-                bits.append(1 if _level_at(dat, initial_data, edge) else 0)
-        else:
-            if hold_us is not None:
-                clock_highs.append(hold_us)         # rising edge starts a DP=1 half-cycle
-            # rising edge — provisional draft extension bits (Ext4..Ext0/ExtEn)
-            ext_bits.append(1 if _level_at(dat, initial_data, edge) else 0)
-
-    phy_number = None
-    for b in bits[:PHY_NUMBER_BITS]:
-        phy_number = ((phy_number or 0) << 1) | b   # MSb first
-    if not bits:
-        phy_number = None
-
-    name_kind = PHY_NUMBER_MAP.get(phy_number) if phy_number is not None else None
-    phy_name, phy_kind = name_kind if name_kind else (None, None)
-    ext_val = None
-    if ext_bits:
-        ext_val = 0
-        for b in ext_bits:
-            ext_val = (ext_val << 1) | b
-
-    audio_start = (phystart_sample + int(round(MAN_TPHYSTART_US * spp))
-                   if phystart_sample is not None else None)
-    note = ""
-    if phy_number is not None and name_kind is None:
-        note = (f"PHY number 0x{phy_number:X} not in the (draft/TBD) PHY-number map "
-                f"— encoding is ###TBD in the spec.")
-
-    # ---- Named sections (timeline) + measured timing (§5.2.3) ----
-    lc00_start = int(clk[seq_idx - 1]) if seq_idx > 0 else rise_sample
-    reset_end = fall_sample                                  # end of the LC:10 pulse
-    cold_end = phystart_sample if phystart_sample is not None else int(clk[-1])
-    sections = []
-    if lc00_start > 0:
-        sections.append({"name": "Idle", "start": 0, "end": lc00_start})
-    sections.append({"name": "Bus Reset", "start": lc00_start, "end": reset_end})
-    if cold_end > reset_end:
-        sections.append({"name": "Cold Start", "start": reset_end, "end": cold_end})
-    if phystart_sample is not None and audio_start is not None:
-        sections.append({"name": "PhyStart", "start": phystart_sample, "end": audio_start})
-
-    timing = []
-    if seq_idx > 0:                                          # the LC:00 low before the reset high
-        timing.append(_timing_row("Man_tReset00", gaps[seq_idx - 1] / spp))
-    timing.append(_timing_row("Man_tReset10", (fall_sample - rise_sample) / spp))
-    # Recovery low: the DP=0 pulse immediately before the clock burst (falling-edge-led).
-    if 0 <= burst_start - 1 < gaps.size and (invert ^ ((burst_start - 1) % 2 == 1)):
-        timing.append(_timing_row("Man_tResetRecovery", gaps[burst_start - 1] / spp))
-    # PHY-number clock: report the worst-case (nearest a limit) high/low over the burst,
-    # pass/failed across every cycle; the range is in the description.
-    timing += _clock_timing_rows(clock_highs, clock_lows)
-    # PhyStart → audio mode. On PHY3 (DLV) the first edge after PhyStart is a Row Sync, not
-    # the start of a clock, so the span is not Man_tPhyStart there.
-    if phystart_sample is not None and phy_name != "PHY3":
-        timing += _phystart_row(phystart_sample, spp,
-                                np.asarray(clock_edges, dtype=np.uint64), dat)
-
-    return LinkControlResult(
-        sequence="cold",
-        phy_number=phy_number,
-        phy_name=phy_name,
-        phy_kind=phy_kind,
-        safe_lock_columns=PHY_SAFE_LOCK_COLUMNS.get(phy_name) if phy_name else None,
-        bus_reset_sample=bus_reset_sample,
-        phy_select_sample=phy_select_sample,
-        phystart_sample=phystart_sample,
-        audio_start_sample=audio_start,
-        ext_bits=ext_val,
-        note=note,
-        sections=sections,
-        timing=timing,
-    )
+    """The bring-up anchored at the capture's start, or 'none': the start sequence of the
+    first start pulse at most START_PULSE_MAX_EDGES edges into the capture. The line high
+    during its start pulse is DP (`lc_on_data_line` when that is the capture's data line).
+    The later bring-ups are not decoded."""
+    return _first_bringup(_Lines(capture), _start_pulses(capture))
 
 
 def _clock_timing_rows(highs: List[float], lows: List[float]) -> List[dict]:

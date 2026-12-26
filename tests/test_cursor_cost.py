@@ -35,6 +35,55 @@ def _win(rows=600):
 
 # --------------------------------------------------------------- the Samples pane
 
+def _marks_session(n):
+    """A Session holding only `n` decoded samples, two per bus row, alternately on DP1 and
+    DP2, the starts sorted with each repeated once (the Samples pane's inputs alone)."""
+    class _Rows:
+        def row_of(self, s, closing=False):
+            return np.asarray(s) // 1000
+
+    class _Marks(Session):
+        row_clock = _Rows()
+    s = Session.__new__(_Marks)
+    i = np.arange(n, dtype=np.int64)
+    s._audio_cols = {"start_sample": (i // 2) * 500, "end_sample": (i // 2) * 500 + 400,
+                     "device": np.zeros(n, np.int32), "dp": (i % 2 + 1).astype(np.int32),
+                     "channel": np.zeros(n, np.int32), "value": (i & 0xFFFF).astype(np.uint32),
+                     "sample_size": np.full(n, 16, np.int32), "index": i.astype(np.uint64)}
+    s._mark_cache = None
+    s._filtered_cache = None
+    return s
+
+
+def test_a_filtered_cursor_move_lands_where_a_search_of_the_filtered_starts_does():
+    s = _marks_session(4000)
+    ports = [(0, 1)]
+    m, base = s._filtered_positions(ports, None, None)
+    filtered = m["start"][base]
+    for sample in range(-1, int(m["start"][-1]) + 2, 125):
+        c = int(np.searchsorted(filtered, sample))
+        assert s.sample_position_of(sample, ports=ports) == c
+        got = [d["start_sample"] for d in s.samples_around(sample, 7, ports=ports)]
+        assert got == filtered[max(0, c - 7):c + 7].tolist()
+
+
+def test_a_filtered_cursor_move_copies_no_filtered_starts():
+    """With a port filter keeping half a million samples, a cursor move allocates a fixed
+    amount, not 8 bytes per filtered sample."""
+    import tracemalloc
+    s = _marks_session(1_000_000)
+    ports = [(0, 1)]
+    s.samples_around(0, 400, ports=ports)                   # the memoised filter is built
+    tracemalloc.start()
+    try:
+        s.sample_position_of(125_000_000, ports=ports)
+        s.samples_around(125_000_000, 400, ports=ports)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 2 ** 20, peak
+
+
 def test_a_cursor_move_inside_the_loaded_window_builds_no_rows():
     """Moving the cursor within the Samples pane's loaded window must be a SELECTION
     change and nothing more.
@@ -118,7 +167,8 @@ def _big_region_session(w, ui_count):
     ce = (np.arange(1, ui_count + 1, dtype=np.int64) * 4).astype(np.uint64)
     de = (np.arange(0, ui_count, 500, dtype=np.int64) * 4 + 2).astype(np.uint64)
     s.capture = type(s.capture)(clock_edges=ce, data_edges=de, initial_clock=False,
-                                initial_data=False, sample_rate_hz=500_000_000)
+                                initial_data=False, sample_rate_hz=500_000_000,
+                                source="test")
     s.segments = [{"start_ui": 1, "column_count": 8, "start_sample": int(ce[2]),
                    "end_sample": int(ce[-1]), "row_base": 0}]
     s._tx_persist_cache = {}

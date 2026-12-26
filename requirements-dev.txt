@@ -10,7 +10,8 @@
 
 # SPDX licence metadata in pyproject.toml needs setuptools 77 or later.
 setuptools>=77
-pytest>=8.0
+# tools/proctree.arg_file hands pytest its files as `@path`, which needs pytest 8.2 or later.
+pytest>=8.2
 # tests/test_tooling_config.py reads the requirement files with it.
 packaging>=23
 pytest-cov>=7.0      # the coverage floor CI enforces
@@ -26,5 +27,5 @@ mypy==2.3.0
 
 # The offline core build (native/build_local.sh) compiles against the pybind11 headers of this
 # interpreter. `pip install ./native` builds in an isolated environment and takes the version
-# from native/pyproject.toml; keep the floor equal to that one.
-pybind11>=2.12
+# from native/pyproject.toml; keep the two bounds equal.
+pybind11>=3.0,<4

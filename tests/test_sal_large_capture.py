@@ -18,6 +18,7 @@ import pytest
 
 from swi3s_studio.ingest import saleae_binary as sb
 from swi3s_studio.ingest import saleae_sal as ss
+from swi3s_studio.ingest import saleae_v3
 
 pytestmark = pytest.mark.platform
 
@@ -76,11 +77,11 @@ def test_windowed_v3_matches_full_decode(chunk, step):
         blob = sb.build_channel_v3(init, e, chunk_size=chunk)
         for a, b in [(0, last + 1), (5000, 20000), (20000, 60000), (1, 2),
                      (0, 1), (last - 10, last + 5), (last, last + 1)]:
-            w = sb.parse_channel_v3_window(blob, a, b)
+            w = saleae_v3.read_bytes(blob, window=(a, b))
             exp = e[(e > a) & (e < b)]
             exp_init = bool(init) ^ (int(np.count_nonzero(e <= a)) & 1)
-            assert np.array_equal(w.transition_samples, exp), f"[{a},{b}) samples"
-            assert w.initial_state == exp_init, f"[{a},{b}) initial level"
+            assert np.array_equal(w.samples, exp), f"[{a},{b}) samples"
+            assert w.level_at_start == exp_init, f"[{a},{b}) initial level"
 
 
 def test_windowed_decode_drops_the_phantom_end_delta():
@@ -89,28 +90,26 @@ def test_windowed_decode_drops_the_phantom_end_delta():
     grows an edge that was never on the wire."""
     e = _edges(n=50)
     blob = sb.build_channel_v3(False, e, chunk_size=10)
-    w = sb.parse_channel_v3_window(blob, 0, int(e[-1]) + 10_000)
-    assert np.array_equal(w.transition_samples, e)
+    w = saleae_v3.read_bytes(blob, window=(0, int(e[-1]) + 10_000))
+    assert np.array_equal(w.samples, e)
+
+
+def _streamed(blob, a, b):
+    return saleae_v3.read_stream(saleae_v3.StreamSource(io.BytesIO(blob), len(blob)),
+                                 window=(a, b), label="t")
 
 
 def test_streaming_window_matches_in_memory_window():
-    """The zip-streaming decoder (which never materialises the blob) must agree
-    exactly with the in-memory one.
-
-    Pinned to the PARITY path (`trust_levels=False`), because build_channel_v3 stamps 0
-    for every non-first block and the header-level fast path correctly refuses such a
-    blob — see test_unstamped_block_levels_are_refused_rather_than_guessed.
-    """
+    """The zip-streaming read (which never holds the blob) agrees exactly with the
+    in-memory one."""
     e = _edges()
     blob = sb.build_channel_v3(False, e, chunk_size=250)
     last = int(e[-1])
     for a, b in [(0, last + 1), (5000, 20000), (20000, 60000)]:
-        ref = sb.parse_channel_v3_window(blob, a, b)
-        got = ss._decode_v3_window_streaming(io.BytesIO(blob), len(blob), a, b, "t",
-                                             trust_levels=False)
-        assert got is not None, "streaming decoder bailed on a valid v3 blob"
-        assert np.array_equal(got[1], ref.transition_samples)
-        assert got[0] == ref.initial_state
+        ref = saleae_v3.read_bytes(blob, window=(a, b))
+        got = _streamed(blob, a, b)
+        assert np.array_equal(got.samples, ref.samples)
+        assert got.level_at_start == ref.level_at_start
 
 
 def _logic2_blob(e, initial=False, block_deltas=250):
@@ -121,58 +120,35 @@ def _logic2_blob(e, initial=False, block_deltas=250):
 
 
 @pytest.mark.parametrize("step", [40, 200, 5000])
-def test_streaming_window_reads_the_level_from_the_block_header(step, monkeypatch):
-    """On a Logic-2 blob the window's opening level comes from a block HEADER, and no
-    block before the window is decoded at all.
-
-    A skipped block contributes only the line level at the window's start — one bit — and
-    deriving it by counting transitions is O(START OFFSET). Each block header carries
-    `level`, the state at that block's start, and the block containing s0 is decoded ANYWAY
-    because it overlaps the window — so its own transitions give the level at s0 and
-    nothing earlier matters.
-
-    `_count_and_discard` is booby-trapped here: reaching it means a skipped block is being
-    decoded. The step sweep keeps multi-byte delta codes in play (see _edges).
-    """
+def test_a_streamed_window_of_a_logic2_blob_is_the_whole_read_restricted(step):
+    """On a Logic-2 blob a streamed window's opening level and transitions are the whole
+    read's, restricted to the window, whatever block the window starts in. The step sweep
+    keeps multi-byte delta codes in play (see _edges)."""
     e = _edges(step=step)
     blob = _logic2_blob(e)
+    whole = saleae_v3.read_bytes(blob)
     last = int(e[-1])
-
-    def boom(*a, **k):
-        raise AssertionError("a skipped block was decoded — the header level was not used")
-
-    monkeypatch.setattr(ss, "_count_and_discard", boom)
     for a, b in [(0, last + 1), (5000, 20000), (20000, 60000), (last // 2, last)]:
-        ref = sb.parse_channel_v3_window(blob, a, b)
-        got = ss._decode_v3_window_streaming(io.BytesIO(blob), len(blob), a, b, "t")
-        assert got is not None, "streaming decoder bailed on a Logic-2 v3 blob"
-        assert got[0] == ref.initial_state, f"window ({a},{b}) opened at the wrong level"
-        assert np.array_equal(got[1], ref.transition_samples), f"window ({a},{b}) samples"
+        got = _streamed(blob, a, b)
+        level = whole.level_at_start ^ bool(int(np.count_nonzero(whole.samples <= a)) & 1)
+        assert got.level_at_start == level, f"window ({a},{b}) opened at the wrong level"
+        assert np.array_equal(got.samples, e[(e > a) & (e < b)]), f"window ({a},{b})"
+        assert got.notes == []
 
 
-def test_unstamped_block_levels_are_refused_rather_than_guessed(tmp_path):
-    """A blob whose per-block levels aren't stamped must be DETECTED, not trusted.
-
-    build_channel_v3 writes `level` only on the first block and 0 on the rest, so reading
-    a later block's header would open the window at the wrong level — samples right,
-    polarity wrong, silently. The fast path therefore requires evidence of stamping (a
-    nonzero level on some skipped non-first block) and raises otherwise; load_capture
-    retries by parity, so the answer stays correct and only the speed is given up.
-    """
+def test_a_windowed_load_is_the_in_memory_window(tmp_path):
+    """load_capture's window of a build_channel_v3 blob is the in-memory window, rebased."""
     e = _edges()
-    blob = sb.build_channel_v3(False, e, chunk_size=250)
+    end = int(e[-1]) + 2
+    blob = sb.build_channel_v3(False, e, chunk_size=250, capture_end=end)
     a, b = 20000, 60000
-    with pytest.raises(ss._UnstampedBlockLevels):
-        ss._decode_v3_window_streaming(io.BytesIO(blob), len(blob), a, b, "t")
-
-    # ...and the loader still gets it right, via the retry.
-    path = _write_sal(tmp_path, blob, sb.build_channel_v3(False, e + 1, chunk_size=250))
+    path = _write_sal(tmp_path, blob,
+                      sb.build_channel_v3(False, e + 1, chunk_size=250, capture_end=end))
     cap = ss.load_capture(path, 0, 1, window=(a, b))
-    ref = sb.parse_channel_v3_window(blob, a, b)
+    ref = saleae_v3.read_bytes(blob, window=(a, b))
     assert np.array_equal(cap.clock_edges.astype(np.int64),
-                          ref.transition_samples.astype(np.int64) - a)
-    assert bool(cap.initial_clock) == bool(ref.initial_state), (
-        "the retry lost the line level the parity walk exists to get right")
+                          ref.samples.astype(np.int64) - a)
+    assert bool(cap.initial_clock) == bool(ref.level_at_start)
 
 
 def test_load_capture_window_is_rebased(tmp_path):
@@ -180,8 +156,9 @@ def test_load_capture_window_is_rebased(tmp_path):
     downstream sample number is window-relative."""
     e = _edges()
     path = _write_sal(tmp_path,
-                      sb.build_channel_v3(False, e, chunk_size=250),
-                      sb.build_channel_v3(False, e + 1, chunk_size=250))
+                      sb.build_channel_v3(False, e, chunk_size=250, capture_end=int(e[-1]) + 2),
+                      sb.build_channel_v3(False, e + 1, chunk_size=250,
+                                          capture_end=int(e[-1]) + 2))
     s0, s1 = 20000, 60000
     cap = ss.load_capture(path, 0, 1, window=(s0, s1))
     exp = e[(e > s0) & (e < s1)].astype(np.int64) - s0
@@ -202,9 +179,8 @@ def test_the_capture_span_streams_without_inflating(tmp_path, monkeypatch):
     def decoded(*args, **kwargs):
         raise AssertionError("the span walk decoded a delta run")
 
-    for mod, name in ((sb, "parse_channel_v3"), (sb, "parse_channel_v3_window"),
-                      (sb, "decode_v3_deltas"), (sb, "_v3_decode_deltas_np"),
-                      (sb, "_v3_decode_block_np"), (ss, "_stream_deltas"),
+    for mod, name in ((saleae_v3, "decode_deltas"), (saleae_v3, "_decode_run"),
+                      (saleae_v3, "read_bytes"), (saleae_v3, "read_stream"),
                       (ss, "_decode_channel")):
         monkeypatch.setattr(mod, name, decoded)
     tracemalloc.start()
@@ -335,13 +311,13 @@ def test_multibyte_varint_skip_block_keeps_the_line_level():
     for init in (False, True):
         blob = sb.build_channel_v3(init, e, chunk_size=5)   # 5 deltas/block -> odd
         for a, b in [(700, 900), (1200, 1400), (1700, 1900), (2200, 2400)]:
-            w = sb.parse_channel_v3_window(blob, a, b)
+            w = saleae_v3.read_bytes(blob, window=(a, b))
             exp = e[(e > a) & (e < b)]
             exp_init = bool(init) ^ (int(np.count_nonzero(e <= a)) & 1)
-            assert np.array_equal(w.transition_samples, exp), f"[{a},{b}) samples"
-            assert w.initial_state == exp_init, (
+            assert np.array_equal(w.samples, exp), f"[{a},{b}) samples"
+            assert w.level_at_start == exp_init, (
                 f"init={init} [{a},{b}): line level inverted "
-                f"(got {w.initial_state}, want {exp_init})")
+                f"(got {w.level_at_start}, want {exp_init})")
 
 
 def test_guard_fails_closed_when_memory_is_unknown(tmp_path, monkeypatch):
@@ -462,11 +438,11 @@ def test_a_whole_channel_decode_holds_the_output_and_one_block(chunk):
     blob = sb.build_channel_v3(True, edges, chunk_size=chunk)
     tracemalloc.start()
     try:
-        ch = sb.parse_channel_v3(blob)
+        ch = saleae_v3.read_bytes(blob)
         _now, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert np.array_equal(ch.transition_samples, edges) and ch.initial_state
+    assert np.array_equal(ch.samples, edges) and ch.level_at_start
     out = edges.nbytes
     limit = 2.1 * out if chunk == 0 else 1.25 * out
     assert peak <= limit, (
@@ -489,3 +465,24 @@ def test_the_budget_is_capacity_and_a_large_load_is_only_labelled(monkeypatch, t
     monkeypatch.setattr(ss, "_LARGE_LOAD", 1)
     assert ss.estimate_cost(path, [0, 1]).est_peak_bytes > ss.large_load_bytes()
     assert ss.load_capture(path, 0, 1).clock_edges.size == e.size
+
+
+def test_a_whole_load_holds_one_line_s_copy_at_a_time(tmp_path):
+    """load_capture holds each line as checked edges before the next, so a whole load peaks
+    at both lines plus one line's copy, within est_peak_bytes (tracemalloc)."""
+    import tracemalloc
+    n = 1_000_000
+    e = _edges(n=n, step=40)
+    end = int(e[-1]) + 2
+    path = _write_sal(tmp_path, sb.build_channel_v3(False, e, chunk_size=65536, capture_end=end),
+                      sb.build_channel_v3(False, e + 1, chunk_size=65536, capture_end=end))
+    tracemalloc.start()
+    try:
+        cap = ss.load_capture(path, 0, 1, max_bytes=0)
+        _now, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    line = e.nbytes
+    assert cap.clock_edges.size == cap.data_edges.size == n
+    assert peak <= 3 * line + (4 << 20), f"peak {peak / 1e6:.1f} MB, one line {line / 1e6:.1f} MB"
+    assert peak <= ss.estimate_cost(path, [0, 1]).est_peak_bytes

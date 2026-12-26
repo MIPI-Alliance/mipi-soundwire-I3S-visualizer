@@ -5,6 +5,7 @@ CSVHandler.save_csv writes unix line endings."""
 from pathlib import Path
 
 import pytest
+from config_text import text_of
 
 from swi3s_studio.swviz.io.csv_handler import CSVHandler
 from swi3s_studio.swviz.models.interface import Interface
@@ -285,7 +286,7 @@ def test_a_config_with_over_range_cds_values_builds_the_grid_of_the_carried_valu
     assert any("CDS_TailWidth_REG_PerSource" in n.message and "carried" in n.message
                for n in notes), [str(n) for n in notes]
     assert key(cells) == key(viz_engine.render_payload(low, 8)[0])
-    assert key(swi3score.grid_from_csv(raw, 8)) == key(swi3score.grid_from_csv(low, 8))
+    assert key(swi3score.grid_from_config(text_of(raw), 8)) == key(swi3score.grid_from_config(text_of(low), 8))
 
 
 # (scalar row, per-source row, Interface attribute, the attribute's default, a valid scalar
@@ -368,7 +369,7 @@ def _three_readings(tmp_path: Path, field: str, cell: str):
     res = CSVHandler.load_csv(str(path), iface)
     with import_notes.collect() as notes:
         cfg = BusConfig.from_csv_text(path.read_text(encoding="utf-8"), "t.csv")
-    return res, iface, cfg, [n.message for n in notes], list(swi3score.csv_warnings(str(path)))
+    return res, iface, cfg, [n.message for n in notes], list(swi3score.read_config(text_of(str(path))).warnings)
 
 
 @pytest.mark.parametrize("cell, want", [("yes", True), ("No", False), ("TRUE", True),
@@ -424,7 +425,7 @@ def test_a_flag_cell_that_is_not_a_flag_is_refused_by_the_engine_and_noted_elsew
 
 
 def test_a_refused_cell_is_quoted_cut_to_sixty_characters(tmp_path):
-    from swi3s_studio.ingest.timebase import quoted
+    from swi3s_studio.untrusted import quoted
     cell = "x" * 100_000
     res, _iface, _cfg, _notes, _native = _three_readings(tmp_path, "NumColumns_REG", cell)
     assert not res.success and len(res.error_message) < 200
@@ -462,7 +463,7 @@ def test_a_legacy_scalar_cds_tail_width_above_its_register_carries_its_low_bits(
                             f"register field (0..3); the low 2 bits are carried."]
     with import_notes.collect() as notes:
         cfg = BusConfig.from_csv_text(path.read_text(encoding="utf-8"), "t.csv")
-    assert cfg.cds_tail == [6] * 13 and any("does not fit its 2-bit" in n.message
+    assert cfg.cds_tail == [2] * 13 and any("2-bit register field" in n.message
                                             for n in notes)
 
 
@@ -535,3 +536,51 @@ def test_a_file_s_app_version_is_kept_as_written_and_changes_nothing(tmp_path, v
     res = _load(path)
     assert res.success and res.notes() == []
     assert res.file_app_version == version
+
+
+# ------------------------------------------------- the cell readers over a generated alphabet
+_PIECES = ["", " ", "0", "1", "7", "f", "x", "X", "b", "+", "-", ".", "e", "_", "٣", "n"]
+_CELLS = sorted({a + b + c for a in _PIECES for b in _PIECES for c in _PIECES})
+
+
+def _read(parse, cell):
+    try:
+        return parse(cell)
+    except ValueError as e:
+        assert str(e).startswith("Cannot parse"), e
+        return None
+
+
+def test_a_whole_number_cell_reads_only_ascii_digits_in_its_base():
+    """Every cell of three pieces: one that reads is ASCII with no underscore, and is the
+    number Python reads in the base its prefix names; the empty cell and a decimal run past
+    Python's digit limit are refused."""
+    for cell in _CELLS:
+        got = _read(CSVHandler.parse_int_value, cell)
+        if got is None:
+            continue
+        text = cell.strip()
+        assert text.isascii() and "_" not in text and " " not in text, cell
+        base = {"0x": 16, "0X": 16, "0b": 2, "0B": 2}.get(text[:2], 10)
+        assert got == int(text[2:] if base != 10 else text, base), cell
+    for cell in ("", "   ", "9" * 5000):
+        assert _read(CSVHandler.parse_int_value, cell) is None, cell[:8]
+
+
+def test_a_number_cell_reads_only_a_finite_ascii_number():
+    for cell in _CELLS + ["nan", "inf", "-inf", "1e999", "Infinity"]:
+        got = _read(CSVHandler.parse_float_value, cell)
+        if got is None:
+            continue
+        text = cell.strip()
+        assert text.isascii() and "_" not in text and " " not in text, cell
+        assert got == float(text) and got == got and abs(got) != float("inf"), cell
+    for cell in ("", "  ", "nan", "inf", "1e999", "1_0", "٣"):
+        assert _read(CSVHandler.parse_float_value, cell) is None, cell
+
+
+@pytest.mark.parametrize("cell,want", [(c, True) for c in ("true", " TRUE ", "1", "Yes")]
+                         + [(c, False) for c in ("false", "0", " no", "FALSE")]
+                         + [(c, None) for c in ("", "maybe", "2", "y", "t", "x" * 500)])
+def test_a_flag_cell_reads_its_six_spellings_and_refuses_the_rest(cell, want):
+    assert _read(CSVHandler.parse_bool_value, cell) is want

@@ -21,7 +21,9 @@ Unrecognized legacy fields are warned to stderr and skipped; a value changed to 
 (a count below 1, more channels than a port has, Rows to Draw or Row Rate out of range, a
 CDS/S0 Handover Width outside 0 to 3, a CDS Guard Polarity on a disabled guard, a flag that
 is not true or false) is warned too. Per-port register values are copied as read.
-A file with no field at all converts to the default config, with a warning. A file that
+A file with no field at all converts to the default config, with a warning, and so does a
+file of bytes that are not a config CSV: bytes that are not UTF-8 are read as
+Windows-1252, else Latin-1, with a warning naming the encoding. A file that
 cannot be converted (unreadable, too large, a cell that is not a whole number, a Row Rate
 that is not finite, or a Columns per Row, S0 Width, CDS Tail Width or Skipping Denominator
 the format cannot hold) is
@@ -41,12 +43,16 @@ from typing import List
 # levels up: tools/csv_converter/ -> repo root).
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from swi3s_studio import import_notes
 from swi3s_studio.ingest.visualizer_csv import convert, read_legacy_csv
 from swi3s_studio.swviz.io.csv_handler import CSVHandler
 
 
 def convert_file(in_path: Path, out_path: Path, verbose: bool) -> None:
-    old = read_legacy_csv(in_path)
+    with import_notes.collect() as read_notes:
+        old = read_legacy_csv(in_path)
+    for read_note in read_notes:
+        print(f"  warning: {in_path.name}: {read_note.message}", file=sys.stderr)
     if not old:
         print(f"  warning: {in_path.name}: holds no legacy field; the default config was written",
               file=sys.stderr)

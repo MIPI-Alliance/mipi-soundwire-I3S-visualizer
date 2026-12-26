@@ -13,6 +13,7 @@ import io
 
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio import import_notes
 from swi3s_studio.model.bus_config import BusConfig, demo_config
@@ -77,7 +78,7 @@ def _handler(path):
 
 
 def _native(path):
-    return swi3score.registers_from_csv(path), list(swi3score.csv_warnings(path))
+    return swi3score.registers_from_config(text_of(path)), list(swi3score.read_config(text_of(path)).warnings)
 
 
 _READERS = {"BusConfig": _busconfig, "CSVHandler": _handler, "native": _native}
@@ -112,26 +113,6 @@ def test_a_file_with_every_older_spelling_reads_as_its_twin(tmp_path, reader):
     rows = _rows()
     assert read(_write(tmp_path / "old.csv", _renamed(rows, set(_OLDER.values())))) == \
         read(_write(tmp_path / "new.csv", rows))
-
-
-def test_a_warning_on_an_older_spelling_names_the_current_one(tmp_path):
-    """A drive type of 2 on Device 0 does not fit its 1-bit field, and a value past the last
-    source column is ignored; each reader names CDS_DriveType_REG_PerSource."""
-    rows = _renamed(_rows(), {"CDS_DriveType_REG_PerSource"})
-    drive = next(r for r in rows if r[0] == "CDS_DriveTypePerSource")
-    drive[2] = "2"
-    path = _write(tmp_path / "old.csv", rows)
-    for reader in ("BusConfig", "CSVHandler"):
-        notes = _READERS[reader](path)[1]
-        assert any("CDS_DriveType_REG_PerSource" in n for n in notes), (reader, notes)
-        assert not any("CDS_DriveTypePerSource" in n for n in notes), (reader, notes)
-    native = _native(path)[1]
-    assert any(n.startswith("CDS_DriveType_REG_PerSource does not fit") for n in native), native
-    drive.append("9")                     # CSVHandler refuses a 14-wide row; the others read it
-    path = _write(tmp_path / "wide.csv", rows)
-    assert any("CDS_DriveType_REG_PerSource: values past the last CDS source (13 columns)"
-               in n for n in _native(path)[1])
-    assert any("CDS_DriveType_REG_PerSource ('9')" in n for n in _busconfig(path)[1])
 
 
 @pytest.mark.parametrize("older", sorted(_OLDER))

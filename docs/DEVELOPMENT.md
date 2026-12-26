@@ -20,7 +20,8 @@ design see [architecture.md](architecture.md).
   `main` and a pull request, so that whatever was merged meanwhile, outside contributions
   included, is kept. A publish branch built by `tools/publish_tree.py` replaces the whole
   tree, so the tool refuses to build while `main` has commits the release tree has not taken
-  in, or when the tree would undo a change `main` made (check 3b; see "Pre-flight before
+  in, or when the tree would undo a change the upstream branch made since the last release
+  published there (check 3b; see "Pre-flight before
   publishing a release").
 - **Release branches `vX.Y`** are created when a minor release `vX.Y.0` is tagged on
   `main` ([GOVERNANCE.md](../GOVERNANCE.md), Branching and Tags). Sub-minor releases of
@@ -90,11 +91,15 @@ Two rules:
 Jobs (on every push to `main` or a `vX.Y` release branch, and on every PR; a work branch
 without a pull request runs by hand, through the workflow's `workflow_dispatch`). Every job but `package` installs
 `requirements-dev.txt`, the one list of what testing needs; a job does not name packages of
-its own (`tests/test_release_gate.py` checks this).
+its own, but for the psutil the `package` job installs for the smoke tool's interpreter
+(`tests/test_release_gate.py` checks this).
 
 - **`core`** — builds the native core and runs the full pytest suite (goldens included)
-  once, on the reference configuration, ubuntu 3.14, under coverage; fails below 82 %.
-  Excludes perf. Coverage measures through `sys.monitoring` there (`COVERAGE_CORE=sysmon`).
+  once, on the reference configuration, ubuntu 3.14, under coverage, in three shards:
+  `tools/ci_shard.py` splits the test files by name, each shard runs its files, and together
+  they run every test once. Excludes perf. Coverage measures through `sys.monitoring` there
+  (`COVERAGE_CORE=sysmon`), and each shard keeps its coverage data as an artifact.
+- **`coverage`** — after the shards, combines their coverage data and fails below 82 %.
 - **`platform`** — the platform scope, `-m "(gui or platform or smoke) and not perf"`, the
   expression the guest gate runs (`tools/gate.py`, `_GUEST_SCOPE`), on every other
   configuration: ubuntu (3.11/3.12/3.13), windows (3.12 **and 3.14**) and macos (3.12). A `core`
@@ -107,9 +112,11 @@ its own (`tests/test_release_gate.py` checks this).
 - **`package`** — `tools/package_smoke.py`, on ubuntu and windows: a clean venv, `./native`
   and the app installed into it, `swi3s-studio-cli` run from outside the checkout, and the
   `share/swi3s-studio` data files checked. It installs through pip, not from
-  `requirements-dev.txt`. The job's check names are `installed package ubuntu-latest` and
-  `installed package windows-latest`; a branch-protection rule lists both full check names,
-  because a rule naming `installed package` matches neither.
+  `requirements-dev.txt`; the runner's interpreter first gets psutil alone, at
+  `requirements.txt`'s pin, because the tool runs its children through `tools/proctree.py`.
+  The job's check names are `installed package ubuntu-latest` and `installed package
+  windows-latest`; a branch-protection rule lists both full check names, because a rule
+  naming `installed package` matches neither.
 - **`lint`** — `ruff`, the structural leak scan (`tools/leak_scan.py`, without the site
   patterns) and the `mypy` non-regression gate, with mypy pinned in
   `requirements-dev.txt` to the version `tools/mypy_baseline.json` records so the ratchet
@@ -127,10 +134,11 @@ CI and the hand-run gate cover different things:
 | runs on every push and PR | ✅ | ❌ (by hand: each commit, each batch on the guests, each release) |
 | coverage floor (82 %, lines and branches) | ✅ | ❌ |
 | each test file in a process of its own | ❌ | ✅ |
-| single-process run | ❌ (`pytest -n auto --dist loadfile` spreads files over xdist workers) | ✅ (`--release`) |
+| single-process run: the `gui` tests in one process, under the stage's own cap | ❌ (`pytest -n auto --dist loadfile` spreads files over xdist workers) | ✅ (`--release`) |
 | leak scan | ✅ (structural patterns only; the local gate adds the site patterns) | ✅ |
 | installed package: `tools/package_smoke.py` builds a clean venv, installs `./native` and the app, runs `swi3s-studio-cli -c <config> -o <model>` from outside the checkout, checks the `share/swi3s-studio` data files and that the register map, demo workspaces and register-map library resolve under `share/swi3s-studio` and the UI icons are installed beside `swi3s_studio.ui` | ✅ | ❌ |
 | native core coverage | ❌ | ✅ (`--release`, where clang's tools are) |
+| exception paths: every `except` handler and `raise` in a function changed since the previous release tag is executed by a test (`tools/exception_paths.py`) | ❌ | ✅ (`--release`, on the development machine) |
 | diagram cover: the platform scope reaches every branch of `ui/timing_diagram.py` and `ui/inequality_diagram.py` the full sweep reaches (`tools/diagram_cover.py`) | ❌ | ✅ (`--release`, on the development machine) |
 | stale-ABI assertion | ❌ | ✅ |
 | the tests that read the release tags (the native-change-since-the-release ABI assertion, and the notes kept for every earlier release): CI's checkout is shallow and holds no tags, so they skip or check only 3.0.17 | ❌ | ✅ |
@@ -165,6 +173,11 @@ python3 -m pytest -m perf -q          # perf gate, in its own process
 bash tests/run_all.sh                 # per-suite pass/fail summary (--verbose: test counts)
 ```
 
+Every tool under `tools/` that runs as `outcome.tool_main` exits 0 when it passed, 1 when it
+found a problem, 2 when it could not run (a crash included, or an interpreter without psutil)
+and 3 when it has no result; the gate's own statuses are 0, 1 and 3, and 2 for a bad command
+line or an interpreter without psutil.
+
 The runner and CI run the same tests. `run_all.sh` is a wrapper over the gate's suite check
 (`tools/gate.py --only suite`): one process per file, several at once, so you get per-suite
 results and a teardown crash can't be masked by whichever suites shared a process.
@@ -189,11 +202,141 @@ Rebuild the one you import: `python3 -c 'import swi3score; print(swi3score.__fil
 the checkout's root names it. If the root module exists, rebuild it with `build_local.sh`,
 or delete it to use the installed one.
 
+## Writing code
+
+These rules apply to every change, however small.
+
+### Use the module that owns the idiom
+
+Each of the idioms below has exactly one implementation. Write a change through it, never around
+it. A structural test refuses, outside that module, the forms the row's last column names, as
+far as the row states; each test names today's remaining sites on its exemption list, and a new
+site fails it.
+
+| to do this | use | the structural test refuses |
+|---|---|---|
+| read a number or text from a file or a saved document | `swi3s_studio.untrusted` (`loads`, `whole`, `whole_text`, `flag`, `shown`) | `json.load`/`json.loads` on file text; a number read (`int()`, `float()`, `round()`, `math.floor()`, `operator.index()`) or a truth read (`bool()`, a test, `any()`) of a value of a JSON document read from a file, text narrowed by `isinstance(v, str)` included (a CSV cell and a settings store are not followed) |
+| write a file | `swi3s_studio.fsutil.write_whole` | a call that opens or creates a file for writing: `open`, `fdopen` or `Path.open` in a writing mode, `os.open` with a writing flag, `FileIO`, `ZipFile`, a writing `memmap`, `write_text`, `write_bytes`, `write_table`, `tofile`, `shutil.copy*`, a move or rename, a temporary file; a scratch file is listed as such until `fsutil.Scratch` owns it |
+| read a path a user saved, or find a moved file | `swi3s_studio.paths` (`writer_flavour`, `resolve_saved`, `relocate`) | `os.path`, `ntpath`, `posixpath`, a `pathlib` class or a path's `/` applied to a value of a JSON document read from a file |
+| start a child process from a tool | `tools/proctree.py` (`run`, `interruptible`) | a `subprocess` call, `os.system`, `os.spawn*` or `os.exec*` in a tool, but in the tools the test names as starting their children themselves |
+| end a tool or a gate check | `tools/outcome.py` (`from_exit`, `verdict`, `tool_main`) | a tool's `__main__` block that ends through neither `outcome.tool_main` nor `proctree.interruptible` |
+
+The structural tests are `tests/test_paved_roads.py` (`untrusted`, `write_whole`, `paths`) and
+`tests/test_proctree.py` (`proctree`, and each tool's `__main__` block ending through
+`outcome.tool_main` or `proctree.interruptible`). A step that adds a module of this kind adds
+its row here and its structural test.
+
+### Check at the boundary, trust inside
+
+- **Read each external value once, where it enters, into a typed value.** External values are
+  values from a file, a saved document, the command line, an environment variable or a child
+  process. A value that cannot be read is left out with an import note (see "Importers report what
+  they did not read") or refused with a named error.
+- **Inside, rely on the type.** Assert an invariant where breaking it would be a programming error.
+  Do not re-check a value the boundary already checked.
+- **Never swallow an error.** Do not write a bare `except` or an `except Exception` that continues
+  silently. A handler names what failed and either reports it or re-raises it.
+  `tests/test_broad_handlers.py` refuses a new silent broad handler.
+- **No in-band sentinels.** Represent "absent", "not yet known" or "the Manager" with a type or a
+  named constant, not with `-1`, `0` or `""` in a field that also holds real values.
+
+### Write the contract before the code, for anything over an open input
+
+A parser, a detector, a heuristic, or any function whose input is not a small closed set starts
+from a contract:
+- the input's dimensions, by name (for example: rate × timestamp format × lead-in × burst length);
+- what is in scope and what is not, stated in the module's docstring;
+- the oracle: a generated test over those dimensions, with its expected outcome. Where the input
+  cannot decide, the expected outcome is "ambiguous → warn".
+
+Prefer a design that closes the class over one that lists its members:
+- normalise, then match;
+- constrain the input the tree may use, and lint the rest;
+- an exact algorithm rather than a heuristic;
+- report the ambiguity rather than guess.
+
+A function that has needed two earlier fixes is not patched a third time. It gets a contract and a
+redesign, or an explicit descope in its docstring.
+
+### Test the family, not the case
+
+- **Every fix comes with a test that fails without it.** Revert the fix once and see the test fail.
+- **A test for a function over input generates its inputs** along the contract's dimensions,
+  either exhaustively over a small alphabet or randomly with a fixed seed. It does not list the
+  reported cases. Reuse the standing harnesses:
+  - `tests/hostile_values.py`: values a saved document can hold;
+  - `tests/fault_fs.py`: a file-system error at each step of a write it names (`FAULTS`);
+  - `tests/path_forms.py`: each system's path forms;
+  - `tests/roundtrip.py`: write, then read back, and compare;
+  - `tests/proc_shapes.py`: process trees a tool can leave;
+  - `tests/dep_graphs.py`: generated checkouts for test selection.
+- **Test the behaviour, not the implementation.** A test that walks the source for function names,
+  or compares a function's output with the same function, is not a test of the behaviour.
+- **Execute each exception path you write or change in a test.** A file error is driven with
+  `tests/fault_fs.py`; other failures by injecting the exception at the call that raises it. The release gate's `exception-paths` check
+  (`tools/exception_paths.py`) reports a handler or `raise` in a changed function that no test
+  executes, and an empty scope is no result; a review runs it by name over the change it
+  reviews (`tools/gate.py --only exception-paths --base REF`). A broad handler
+  (`except Exception`) names what it catches and reports it; `tests/test_broad_handlers.py`
+  refuses a new silent one.
+- **Test the bounds of each declared limit.** A limit table is the oracle: for every reader and
+  setter that uses a limit, generate the minimum, the maximum, one past each end, zero, empty, a
+  huge value and the wrong type.
+- **Prefer a relation to a hand-written expected value** where one exists:
+  - decoding a cut capture equals decoding the whole capture after the cut;
+  - save followed by load is the identity;
+  - export followed by import is the identity;
+  - scaling the rate scales the times.
+- **Give a reader of a user file a size limit, and a perf case at that limit.** The case reads
+  hostile shapes generated over the format's alphabet, and its ceiling bounds the time to linear in
+  the size (see "Performance").
+
+### Keep the change small and the code smaller
+
+- Prefer extending a shared module to writing a local helper. A second copy of a rule is a defect.
+- An interface lands with its first caller. Do not add code for a later change.
+- Do not add a new special case to a function that already enumerates cases. That function takes
+  the contract path above.
+- A change states its net product, tooling and test line counts, and what any growth buys:
+  correctness, maintainability or performance.
+
 ## Performance
 
 - Hot paths are guarded by **wall-clock ceilings** in `tests/test_perf.py` (marked
-  `perf`). They are *cliff detectors*, not micro-benchmarks — ceilings are generous
-  (several x observed) so they catch order-of-magnitude regressions, not runner jitter.
+  `perf`). They are *cliff detectors*, not micro-benchmarks: they catch a change in
+  complexity, not a constant-factor difference between machines.
+- **Each ceiling is written for the reference machine** (the one `tests/perf_reference.json`
+  names) **and names its workload kind**: `ceiling(seconds, kind=...)` multiplies it by this
+  machine's speed factor for that kind, `max(1, measured / reference)`. The kinds are
+  `perf_scale.KINDS`: `compute` (Python and NumPy work over existing data, the native core,
+  Qt) and `allocation` (building and freeing millions of small Python objects). Each kind
+  has a calibration workload of its own, under 0.5 s on the reference machine and importing
+  no application code; `measured` is its median of 5 runs, taken once per perf session, and
+  `reference` that median recorded on the reference machine.
+- Give a new ceiling the kind its timed code spends its time on, and list the case under
+  that kind in `test_perf.py`'s docstring. A ceiling with no kind, or one `KINDS` does not
+  define, is an error, and a test checks the docstring's list against the code. No platform
+  name decides a ceiling; the machine reaches it only as a measured factor.
+- The structural scans of `test_perf.py` and `perf_scale.py` (a literal ceiling, a platform
+  name or probe) see the forms their docstrings list and state the forms they do not see.
+  The guest gate's perf stage, which runs each ceiling on Windows and Linux, is the
+  authority on a ceiling that does not scale.
+- A factor is never below 1, so no ceiling is tightened on a faster machine. The floor does
+  not stop a ceiling from loosening: the factor varies between sessions on one machine, the
+  reference machine included, by more than the code under test moves with it. A ceiling
+  therefore has headroom for that variation. `perf margins` prints each kind's factor, and a reference
+  recorded under another interpreter series is reported there and as a warning.
+- The ceilings stay cliff detectors. They do not catch a uniform constant-factor slowdown of
+  a workload on a machine that is slow at that kind: the factor absorbs it there, and only
+  the reference machine sees it.
+- A shared CI runner's ceilings are values of their own (`shared_runner_s`), taken unscaled
+  through the same function.
+- Re-record the reference on a quiet reference machine after changing a calibration
+  workload (and its version in `KINDS`): `python tests/perf_scale.py --record`; on a new
+  reference machine, add `--new-machine`. `--record` tells machines apart by operating system
+  and architecture alone, so another machine of the same operating system and architecture
+  records without being refused: record on the reference machine itself.
+  `python tests/perf_scale.py` prints this machine's factors.
 - When you optimize (or touch) a hot path, add/adjust a ceiling so the win is defended.
   For a **per-interaction** op (cursor move / toggle / re-decode), drive the ceiling with
   a large synthetic capture (`_big_capture()`), not the demo — the demo is too small to
@@ -215,29 +358,45 @@ or delete it to use the installed one.
 | Re-decode (SSP / override / CSV / scrambler) | progress, off the GUI thread | never block the GUI thread |
 | Open capture | progress, off the GUI thread | the async load worker |
 
-## Code review (per release cycle)
+## Code review
 
-The review that gates a release runs on the release branch/PR, not post-hoc on `main`:
+Every change is reviewed before it lands, by a reviewer who did not write it and does not see the
+author's reasoning. The depth of review follows the risk of what the change touches.
 
-1. **Parallel subsystem reviews** — decode/ingest, swviz-engine/model, and UI/rendering,
-   each with a correctness-first + performance lens. Reviewers read the actual code and verify claims by running it.
-2. **A cross-subsystem "coupling / architecture" lens.** Per-subsystem reviews miss bugs
-   that span layers. Explicitly review the contracts *between* subsystems.
-3. **Feed prior findings forward** — hand the last cycle's findings (and the open `tech-debt`
-   issues) to the reviewers so a fixed class of bug can't quietly return.
-4. **Adversarially verify** high-impact findings before acting; rank most-severe first.
-5. **Report the declared gates' state, first.** Every lens states whether
-   `bash tests/gate.sh` passes at the reviewed commit, before reporting findings. A red
-   declared gate blocks the review regardless of what else was found.
-6. **Trace every writer of the state a change touches.** For each field the change reads
-   or writes, list everything that writes it, and check each writer keeps what is derived
-   from it current: a range computed from it, a memo keyed on it, a model built from it.
-   Reading the changed lines finds what they do wrong, not what a path that skips them
-   leaves stale. `tests/window_checks.py` recomputes that derived state for any test to
-   compare.
-7. **Make each stage fail.** For a pipeline with callbacks (the load queue), the question
-   is not whether the happy path works but whether every request still ends, once, when
-   any stage raises. `tests/test_load_queue_settles.py` is the pattern.
+| a change that touches… | review |
+|---|---|
+| input from a file or a user, a file write, a path, a child process, threads or object lifetimes, native code, a documented claim, or a shared module from "Writing code" | a **gate review** of the diff and a separate **cousin hunt** that tries to break the changed functions on neighbouring inputs; both run their findings as probes |
+| any other code | a **diff review** with a probe for each finding |
+| docs only | a **claims and prose read**: every number, list, "every" or "any" is backed by a named test, and the text follows "Write the RULE, not the story" |
+
+For every review:
+1. **Report the declared gates' state first.** State whether `bash tests/gate.sh` and the
+   exception-paths check (`python3 tools/gate.py --only exception-paths`) pass at the reviewed
+   commit. A red declared gate blocks the review.
+2. **Apply the probe methods for the code touched:**
+   - round trips of every field at its edge values;
+   - failure injection on every write;
+   - hostile input at the size limit;
+   - render rather than compute;
+   - focus and order of user actions;
+   - mutation of our own checkers;
+   - the platforms the code names.
+3. **A finding needs a probe or a precise code citation.** Without one, it is a question.
+4. **Trace every writer of the state a change touches.** For each field the change reads or
+   writes, list everything that writes it. Check that each writer keeps whatever is derived from it
+   current: a range computed from it, a memo keyed on it, a model built from it.
+   `tests/window_checks.py` recomputes that derived state for any test to compare.
+5. **Make each stage fail.** For a pipeline with callbacks, check that every request still ends,
+   once, when any stage raises. `tests/test_load_queue_settles.py` is the pattern.
+6. **Name the correct side** of any disagreement (spec, guide or code), and why.
+
+**A change lands when its review finds no high or medium in the diff.** Lows are fixed or entered
+in the backlog by name. A finding goes back to the change's author, who fixes its class, not its
+case.
+
+Before a release, the release candidate gets an **audit**: a blind, probe-mode review of every
+area, run by fresh reviewers. Its highs block the tag. Its mediums and lows enter the backlog by
+severity.
 
 ## Mechanical sweeps (auto-fixers, formatters, bulk renames)
 
@@ -295,9 +454,8 @@ defaulted, truncated, reinterpreted or ignored, through `swi3s_studio.import_not
 - **Warn in the load path, not the probe.** The Open Capture dialog's probe estimates; the
   load reports, so a condition is reported once.
 - **Native code returns its warnings as strings**: `SwI3sConfig::warnings`, filled by
-  `LoadCsv` and reached through `swi3score.csv_warnings(path)` (additive; Python reaches it
-  with `getattr`), re-raised through `import_notes` by
-  `visualizer_csv.report_csv_warnings`.
+  `LoadCsvText` and reached through `swi3score.read_config(text).warnings`, re-raised
+  through `import_notes` by `visualizer_csv.report_csv_warnings`.
 - **A hard failure is still an exception.** A condition the format documents as normal (an
   optional column absent, an earlier workspace without a later key) is not a warning.
 - **A new importer, or a new silent case in an existing one, comes with a test** in
@@ -364,7 +522,7 @@ file.** It is the release's changelog entry: write it during the cycle as
 
 | consumer | how |
 |---|---|
-| GitHub release | `gh release create vX.Y.Z --verify-tag --latest --notes-file docs/releases/vX.Y.Z.md` |
+| GitHub release | `gh release create vX.Y.Z --verify-tag --latest --notes-file docs/releases/vX.Y.Z.md`, with the bundle archives and `SHA256SUMS` attached (Release checklist, step 6) |
 | publish branch commit message | `tools/publish_tree.py <sha> --message-out=<f>` (derived preamble + the file verbatim) |
 | pull request body | the same file |
 | annotated tag | a one-paragraph summary, a pointer at the file and the signing line — nothing else in it to drift |
@@ -410,13 +568,13 @@ for a fact, so it generates that preamble. The notes file is about the software.
    Both are thin wrappers around **`tools/gate.py`** — one implementation, so the two
    platforms cannot diverge. It rebuilds the native core and **asserts** `score_abi` against
    `session.py::_REQUIRED_SCORE_ABI`, then runs the suite (each file in its own process,
-   several at once), the perf gate, the diagrams' cover check, the single-process run,
-   ruff, the mypy ratchet, the leak scan, the screenshots check and the native core's
-   coverage — aggregating failures so you
+   several at once), the perf gate, the diagrams' cover check, the single-process run (the `gui`
+   tests in one process, under its own cap), the exception-paths check, ruff, the mypy ratchet, the leak scan, the screenshots check and the
+   native core's coverage — aggregating failures so you
    see all of them, not just the first, and printing each check's time. Exit 0 is the gate.
    Without `--release` it is the commit gate, which leaves out the diagram cover check, the
-   single-process run and the native coverage; the stages, their budgets and the time limit on
-   a test file are `docs/TESTING.md` §1.1.
+   single-process run, the exception-paths check and the native coverage; the stages, their
+   budgets and the time limit on a test file are `docs/TESTING.md` §1.1.
    `tools/test_report.py` reruns the suite with per-test coverage and writes the coverage,
    redundancy, fragility and durations report; read it before tagging.
 
@@ -524,9 +682,30 @@ for a fact, so it generates that preamble. The notes file is about the software.
    **Keep the annotation to a one-paragraph summary, a pointer at `docs/releases/vX.Y.Z.md` and the signing line.** It is the
    one description no tool can regenerate, and the tag is never moved or replaced, so the
    annotation cannot be corrected at all. A pointer has nothing in it to drift.
-6. Publish the release: `gh release create vX.Y.Z --verify-tag --latest --notes-file docs/releases/vX.Y.Z.md`
-   (`--verify-tag` stops the release object creating a lightweight tag on the branch head).
-   Never a hand-written body — see "One release, one description".
+6. Build each platform's bundle from the release commit by [PACKAGING.md](PACKAGING.md) §3 and
+   archive it, on each platform from the folder holding `dist/`:
+
+   ```bash
+   ditto -c -k --norsrc --keepParent "dist/SWI3S Studio.app" SWI3S-Studio-X.Y.Z-macos-arm64.zip  # macOS
+   tar -C dist -czf SWI3S-Studio-X.Y.Z-linux-arm64.tar.gz "SWI3S Studio"                         # Linux
+   ```
+   ```powershell
+   Compress-Archive "dist\SWI3S Studio" SWI3S-Studio-X.Y.Z-windows-arm64.zip                     # Windows
+   ```
+
+   With the three archives in one folder, write their checksums and publish the release with
+   the archives and `SHA256SUMS` attached:
+
+   ```bash
+   shasum -a 256 SWI3S-Studio-X.Y.Z-macos-arm64.zip SWI3S-Studio-X.Y.Z-windows-arm64.zip \
+       SWI3S-Studio-X.Y.Z-linux-arm64.tar.gz > SHA256SUMS
+   gh release create vX.Y.Z --verify-tag --latest --notes-file docs/releases/vX.Y.Z.md \
+       SWI3S-Studio-X.Y.Z-macos-arm64.zip SWI3S-Studio-X.Y.Z-windows-arm64.zip \
+       SWI3S-Studio-X.Y.Z-linux-arm64.tar.gz SHA256SUMS
+   ```
+
+   `--verify-tag` stops the release object creating a lightweight tag on the branch head. The
+   bundles are unsigned. Never a hand-written body — see "One release, one description".
 7. **Open a fresh `docs/releases/next.md`** with the `(in development)` marker. Nothing
    else changes: the version stays at the release just made until the next release commit.
 
@@ -539,14 +718,28 @@ sense inside the project's development environment.
 2. **Scan the exact tree you will publish for leakage:**
 
    ```bash
-   python3 tools/leak_scan.py            # the working tree: tracked files, and untracked ones .gitignore does not exclude
+   python3 tools/leak_scan.py            # the working tree: the index's content of every tracked path, its working copy where that differs, and untracked files .gitignore does not exclude
    python3 tools/leak_scan.py <sha>      # a specific commit's tree
    python3 tools/leak_scan.py --tree=<dir>   # a directory that is not a checkout (an exported tree), walked whole
    ```
 
    It exits 2 for a usage error or an input it cannot read: an unknown option, more than one
    `<sha>`, `--tree=` or `--text=` combined with a `<sha>` (or `--tree=` with `--text=`), a
-   directory or file that does not exist, a `<sha>` git cannot resolve (or git missing where a `<sha>` is given), or a tree with no files. `tools/name_review.py` exits 2
+   directory or file that does not exist, a `<sha>` git cannot resolve (or git missing where a
+   `<sha>` is given), any git read that git refuses inside a checkout (the index, the untracked
+   files, a blob), a tree with no files, a listed file or a member of one it cannot read
+   (a gzip or zip member over 64 MB, encrypted or corrupt), and a `--text=` file holding no
+   text. Every file is read in each of its readings: UTF-8, UTF-16 and UTF-32 by byte-order
+   mark or by structure, the members of a gzip or zip file, and a binary's strings (runs of
+   printable ASCII, and of UTF-16); the summary names each binary read as strings only, and
+   each gzip or zip member read so after its container (a member that is itself a gzip or zip
+   is not opened and is read as strings). A file whose first 8 KB hold no NUL is read as UTF-8
+   and, when a NUL follows, as strings from the byte before it. An escaped byte (`%E9`, `\xe9`) that is no part of a UTF-8 character is
+   read as Latin-1, and the scanned tree's path is matched as given and as its real path. Not
+   read whole: a name in a script other than ASCII inside a binary's UTF-8 strings, which is
+   read up to its first letter outside ASCII, so a home path whose name starts with one is not
+   seen at all; or one making up over a quarter of a UTF-16 string inside a binary.
+   `tools/name_review.py` exits 2
    for an unknown or malformed option, a `--tree` that is not a directory or holds no files, a
    baseline (`--baseline`) it cannot read, and a file or directory of the tree it cannot read.
 
@@ -554,9 +747,19 @@ sense inside the project's development environment.
    environment is one, because a reader here cannot verify it and should not have to:
 
    - **Machine and account identifiers** — user names, absolute home paths, host names, lab
-     or VM addresses, key file names. The home-path patterns cover `/Users/<name>`,
-     `C:\Users\<name>` with any number of backslashes (as JSON stores it), and
-     `/home/<name>` other than CI's `/home/runner`.
+     or VM addresses, key file names. A home path is each operating system's home root
+     (`/Users/`, `/home/`, a drive's `Users`, `home` or `Documents and Settings`, a network
+     share's `<drive>$/Users/`, a WSL distribution's `home/`, and `/usr/home/`, `/var/home/` and
+     `/export/home/`) at the start of a path or after what mounts it (`/System/Volumes/Data`, a
+     drive as Git Bash, WSL and Cygwin mount it: `/c`, `/mnt/c`, `/cygdrive/c`; a `file:///` URL
+     or a `\\?\` long path before a drive), or a `Users`, `home` or `Documents and Settings`
+     component of any absolute path (after any mount, a drive's folder or a network share's),
+     or a Linux desktop's removable-media root (`/media/`, `/run/media/`), followed by any name
+     that is not a placeholder (`$USER`, `${USER}`, `%USERNAME%`, `{user}`); the hosted CI
+     account is exempt only as itself, `/home/runner`. Every pattern reads each line as written and decoded (HTML
+     references ending in `;`, %-escapes, backslash escapes, invisible characters removed) with
+     its separators normalised (`\` as `/`, repeated separators, `/./` and `seg/../`), so a
+     spelling cannot hide a match; text built by code is not read.
    - **Infrastructure names** — git hosts, repository names, CI hosts, internal tooling.
    - **Process detail that assumes a second repository** — wording that refers to a release,
      tag or review that happened somewhere the reader cannot see, or branch and tag names
@@ -591,9 +794,12 @@ sense inside the project's development environment.
    outside the tree — a pull request comment, a mail — `python3 tools/leak_scan.py --text=<f>`
    scans it.
 
-   The scanner's built-in patterns are structural (private IP addresses, home-directory
-   paths, macOS volume, iCloud Drive and container paths, the absolute path of the scanned tree
-   and, with --tree, of the scanner's checkout, key file names, private-key headers) so they are safe to publish. Site-specific
+   The scanner's built-in patterns are structural (private IP addresses of exactly four
+   parts, bounded by any character but a letter or digit, so one joined to a word by `_` is
+   found; home-directory paths, macOS volume, iCloud Drive and container paths, the absolute path of the scanned tree
+   and, with --tree, of the scanner's checkout, OpenSSH's key file names with any suffix and
+   a key file named to ssh, scp or sftp by their own option grammar, private-key armour of any
+   type and PuTTY key files) so they are safe to publish. Site-specific
    names go in a file named by `$SWI3S_LEAK_PATTERNS`, kept **outside** the repository — a
    published list of the strings you are trying not to publish is itself the leak. An
    exported tree with no `.git` is walked whole, except what its own `.gitignore` excludes;
@@ -609,30 +815,75 @@ sense inside the project's development environment.
    python3 tools/publish_tree.py <sha>        # prune, graft, scan, and run the suite on it
    ```
 
-   **Take in what the publish branch merged first.** Check 3b reads the upstream commits the
-   release tree has taken in from `tools/publish_sync.txt`, which is published with the tree.
-   It refuses to build while the upstream branch has commits after the last one, when a
-   recorded commit is not on the upstream branch, or when the assembled tree undoes a commit
-   contributed between two recorded points: a file it added or changed is absent, a file it
-   deleted is present with any of its deleted text, a change whose removed text is back
-   while its added text is not, a change that only adds whose added lines are all missing or
-   whose missing run has its neighbours adjacent again (deleted, not edited), a binary or
-   empty file whose content is its parent's again, or an executable bit the commit changed
-   that is its parent's again. Whitespace and line ends do not count, so re-wrapping is not a
-   change; a line under 20 characters is compared as a whole line, and one under 8 not at all;
-   a later edit of the contributed text, which brings back neither side, passes. The check
-   reads the local upstream ref, which the tool does not fetch, and prints the commit and date
-   it compared against.
-   Publish commits are this tree's own and are not checked. Carry the changes into the release
-   tree and run `python3 tools/publish_tree.py --record-sync`: it appends the upstream commit
-   only when every contributed commit since the last point is in the working tree, and the
-   first point must be a publish commit. Commit the file with the change.
+   **Take in what the publish branch merged first.** Check 3b holds the release tree to
+   everything the upstream branch changed since the last release published there. Its base is
+   the published tree: the tree of the tag `v<version>` of the newest publish commit reachable
+   from the upstream head that is no preview, less the internal tier; the checkout must hold
+   that tag. For each path upstream changed since then, the upstream-owned files aside:
+   - text is compared word by word; then, where that undoes nothing, the whitespace upstream
+     changed between two words the published tree and upstream hold side by side (indentation,
+     spacing, a tab, a paragraph split, line ends, the end of the file) is held, whatever else
+     the path or the place holds: one the tree left as published is undone, the published
+     whitespace back between the same two words beside other changes is a revert, and
+     whitespace of the tree's own there is an edit. A word of the tree's own written into or
+     beside such a gap makes it an edit unless the tree holds upstream's whitespace beside its
+     word. Re-wrapping text upstream did not reformat, and the whitespace beside a word
+     upstream wrote or deleted, does not count. Aligning the words of one path takes time
+     quadratic in them where the sides differ densely, the stated bound;
+   - a place upstream changed that the tree left as published is undone (refused);
+   - a place both changed is a conflict: with no word of the tree's own there it is a revert
+     (refused); otherwise an edit, listed with the base's, upstream's and the tree's words and
+     refused until the tool is re-run with the `--approve-conflicts=<digest>` it prints. The
+     digest stands for every word of every side of each place, whatever is printed: a side
+     longer than 160 characters is cut on screen, where the listing says so, and upstream's
+     words there that the tree does not hold are printed in full. A path holding any undone or
+     reverted place is refused whatever else it holds;
+   - an upstream change and an edit of the tree's own with no untouched word between them are
+     one place of the word comparison, an edit, even where the tree reverts upstream's words
+     there (the whitespace comparison can find a loss beside it): a person reads
+     upstream's words the tree drops in the listing before approving it. With one untouched
+     word or more between them they are two places, and an upstream change the tree left as
+     published is undone;
+   - a file upstream added or changed in any way, its executable bit alone included, must be
+     present: one the tree deleted is a revert. A
+     path is present when the release tree's own listing names it letter for letter, whatever
+     the file system's case rules answer;
+   - a path of the internal tier, or an internal file beside it, that upstream holds is one it
+     added, since the published tree has none, and the publish deletes it: it is undone
+     (refused), whatever the release's own tier holds at that path;
+   - a binary or symlink whose bytes are the published ones again is undone, one the tree
+     deleted is a revert, and one holding bytes of its own is an edit;
+   - an executable bit upstream set or cleared, or set on a file it added, that the tree holds
+     as published again is undone, whatever the content's verdict (not on Windows);
+   - a git read the check needs that git refuses (a listing, a blob, the merge), and a file or
+     folder of the release tree it cannot read, refuse the check, naming the read.
+   A publish whose message lost its mark is not seen, so the base is the release before it: a
+   word that publish wrote, rewritten upstream and put back by the tree, is then an edit to
+   approve rather than undone. Text a preview landed counts as upstream's until the next
+   release's tag; deleting it is undone. The check reads the local upstream ref, which the
+   tool does not fetch, and prints the commit and date it compared against.
 
    With no <sha> the tree is built from HEAD: uncommitted changes are not in it, and the tool
    prints a warning when tracked files have any. Check 5 runs this checkout's
    tools/leak_scan.py on the assembled tree (`--tree=`), so a tree from an older commit is
-   scanned with the current patterns. Check 2 also resolves relative links and symlinks into
-   the internal tier.
+   scanned with the current patterns. Check 2 finds a path into the internal tier in any
+   syntax, spelling and case — the tier's path or an internal file's name, a path that
+   resolves into it, a pruned file named below the tier's directory name from anywhere, the
+   tier's bare name as a link's whole target, a `file:` URL's path — followed by prose
+   punctuation or enclosed in emphasis, and a symlink into it. It reads each line, and the
+   whole file as one line three times: with every line break and the blanks around it
+   removed, with each replaced by one space, and with each removed but the one before a line
+   an attribute's name (`href`, `src`, `action`, `data`, `poster`) opens, which is a space. So a path or link target split over lines, in any markup
+   or in prose, is read joined, wherever the breaks fall, when the target opens on the line
+   after its link and when a title follows on the next line. A split target that starts or
+   ends a line (a Markdown definition's, a reST directive's) is read joined to the text
+   before or after it.
+   Reading more never hides a reference, so a split path in prose can only add a refusal.
+   Check 2's time at most triples when a run of a hostile piece of `_CHECK_2_RUNS` in
+   `tests/test_perf.py` doubles in each place of `_CHECK_2_PLACES`. It refuses a file over 4 MiB
+   (`CHECK_2_LIMIT`, at least four times the largest tracked file), naming the file, its size
+   and the limit, and a gzip or zip file with a member that decodes to more, naming the file
+   and the member.
 
    Set `$SWI3S_LEAK_PATTERNS` first: the tool's leak check fails when the scan ran no
    site-specific patterns, because host, repository and third-party names are only in that
@@ -656,8 +907,9 @@ sense inside the project's development environment.
    and fails until a person has read the list and re-run with the `--approve-names=<digest>`
    it prints. The digest stands for that exact list, so an approval cannot cover a word added
    after it was read. It stands for words, not occurrences: a new use of a word already in the
-   approved list does not change it. The review reads file paths, UTF-16 files and the
-   printable text of binary files, and keeps a letter+digit token whole, so a part number is
+   approved list does not change it. The review reads file paths and every file as
+   tools/leak_scan.py reads it, each line as written and decoded (so a name holding an
+   invisible character or an escape is one word), and keeps a letter+digit token whole, so a part number is
    listed as itself, including one made only of hex letters and digits (two or more letters,
    then two or more digits, ten characters at most). A plural, past or -ing form of a
    published word is not listed; -er, -ers, -al and -ly derivations are. A file over 4 MB is

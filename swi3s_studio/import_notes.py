@@ -20,14 +20,13 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import ntpath
 import os
-import posixpath
 import warnings
 from dataclasses import dataclass
 from typing import Iterable, Iterator, List, Optional, Sequence
 
-from .ingest.timebase import clipped
+from .paths import display_name
+from .untrusted import clipped
 
 
 class ImportIssueWarning(UserWarning):
@@ -94,24 +93,20 @@ def listed(items: Iterable[str], shown: int = NAMES_SHOWN) -> str:
 
 
 def names_listed(names: Iterable[object], shown: int = NAMES_SHOWN) -> str:
-    """`listed` for names taken from a file: each one is cut as `ingest.timebase.clipped`
-    cuts a quoted cell."""
+    """`listed` for names taken from a file: each one is cut as `untrusted.clipped`
+    cuts a saved text."""
     return listed((clipped(str(n)) for n in names), shown)
 
 
 def source_name(path) -> str:
-    """The base name `warn` expects for a file path (a path-like or a string). On Windows
-    both `/` and `\\` separate; elsewhere `\\` separates only in a Windows-shaped path (one
-    with a drive or UNC prefix, or with no `/`), so a path saved on Windows is named by its
-    file on every platform and a POSIX file name holding `\\` keeps it."""
+    """The base name `warn` expects for a file path (a path-like or a string): its last name
+    by the rules of the system that wrote it (`paths.display_name`), so a path saved on
+    Windows is named by its file on every system and a POSIX file name holding `\\` keeps
+    it."""
     if not path:
         return ""
     p = os.fspath(path)
-    if isinstance(p, bytes):
-        p = os.fsdecode(p)
-    if os.sep == "\\" or ntpath.splitdrive(p)[0] or "/" not in p:
-        return ntpath.basename(p)
-    return posixpath.basename(p)
+    return display_name(os.fsdecode(p) if isinstance(p, bytes) else p)
 
 
 @contextlib.contextmanager

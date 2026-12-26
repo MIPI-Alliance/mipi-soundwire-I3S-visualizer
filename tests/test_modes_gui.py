@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from swi3s_studio.model.bus_config import Device, Manager
 from swi3s_studio.ui.main_window import MainWindow
 from swi3s_studio.ui.mode_controller import ANALYSIS, MODES, TIMING, VISUALIZATION
 from swi3s_studio.workspace import Workspace, session_from_source
@@ -161,7 +162,7 @@ def test_authoring_places_and_checks():
 
     # Edit the config into a bus clash → the Notifications panel flags an error.
     dp1 = ap.config().dataports[1]
-    dp1.enabled = True; dp1.device_number = 1; dp1.enable_ch = 0b1
+    dp1.enabled = True; dp1.device = Device(1); dp1.enable_ch = 0b1
     dp1.sample_size = 1; dp1.interval = 7
     dp1.horizontal_start = 1; dp1.horizontal_count = 1
     ap._populate()
@@ -238,8 +239,8 @@ def test_dp_dialogs_apply():
     gd = D.GuardSelectorDialog(None, False, 0, 0); gd._enable.setChecked(True); gd._pick(1)
     gd.accept()
     assert gd.guard_enabled and gd.guard_polarity == 1
-    dv = D.DeviceSelectorDialog(None, 0, 0); dv._select(D.MANAGER); dv.accept()
-    assert dv.device == D.MANAGER
+    dv = D.DeviceSelectorDialog(None, Device(0), 0); dv._select(Manager()); dv.accept()
+    assert dv.device == Manager()
 
     # Panel wiring: a Flow Control click applies mode + FCP params to the DP.
     win = _win()

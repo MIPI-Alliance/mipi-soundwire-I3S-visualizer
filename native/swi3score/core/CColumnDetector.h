@@ -7,7 +7,9 @@
 // phase offset, reconstructs the Column-0 CDS bit stream by NRZS decoding, runs
 // it through the command parser, and scores how many CRC-valid command phases
 // result. The (count, offset) with the most valid phases wins -- a wrong guess
-// almost never yields valid CRCs.
+// almost never yields valid CRCs -- except that the window frames at its start: a
+// candidate with at least minValidPhases valid phases completed before the winner's
+// first wins over it (the window spans a column-count commit).
 //
 // The phase offset matters because, with >2 columns, several columns of a row
 // fall on a rising clock edge, so "first rising edge" does not by itself locate
@@ -16,6 +18,7 @@
 #ifndef SWI3S_CCOLUMNDETECTOR_H
 #define SWI3S_CCOLUMNDETECTOR_H
 
+#include <cstddef>
 #include <vector>
 #include <LogicPublicTypes.h>
 
@@ -33,6 +36,10 @@ public:
     // Column 0 at indices where (i - offset) % columnCount == 0.
     static int Score(const std::vector<bool>& levels, int columnCount,
                      int offset = 0);
+
+    // The index of the Column-0 UI that completes each of those phases, ascending.
+    static std::vector<size_t> ValidEnds(const std::vector<bool>& levels, int columnCount,
+                                         int offset = 0);
 
     // Best Column-0 phase offset for a KNOWN column count (e.g. supplied by a
     // config CSV or forced), scored like Detect over even offsets. The count

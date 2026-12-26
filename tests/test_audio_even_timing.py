@@ -52,7 +52,7 @@ def test_evenly_spaced_is_the_average_rate_and_as_transported_comes_back(demo):
 def test_a_real_transport_gap_still_breaks_the_run():
     """Respacing is per run between gaps: a dropout is not smoothed into the audio."""
     sat = np.array([0, 10, 21, 30, 40, 1000, 1010, 1021, 1030], dtype=np.int64)
-    out = _even_runs(sat, np.array([4]))
+    out = np.concatenate([b for _, b in _even_runs(sat, np.array([4]))])
     assert list(out[:5]) == [0, 10, 20, 30, 40] and list(out[5:]) == [1000, 1010, 1020, 1030]
 
 
@@ -83,7 +83,8 @@ def test_it_is_the_links_choice_and_survives_a_re_decode(win):
     win.set_stream_even_timing(*_SKIPPING, True)
     assert win._links[0].view.even_timing == {_SKIPPING}
     old = win._audio_store
-    win.load_session(win._session)                      # what an SSP step or an override does
+    win._session._redecode()                            # what an SSP step or an override does
+    win.load_session(win._session)
     assert win._audio_store is not old and win._audio_store.evenly_spaced(*_SKIPPING)
     win.set_stream_even_timing(*_SKIPPING, False)
     assert win._links[0].view.even_timing == set()

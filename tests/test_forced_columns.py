@@ -1,11 +1,10 @@
 """Config-CSV import geometry, and the region-scoped forced column count.
 
-1. **Config CSV import and the Safe-Lock seed.** `_configure_source_for_phy` seeds
-   `forced_column_count` from the cold-start Safe-Lock width and stores it on the
-   session; `forcedColumnCount` outranks the CSV in `Decoder::run`. Importing a config
-   CSV onto an open cold-start capture must CLEAR that stored seed, so the decode runs at
-   the CSV width and the grid (sized `max(column_count, furthest placed cell + 1)`)
-   spans the CSV's columns.
+1. **Config CSV import geometry.** The capture frames its rows under an imported config
+   CSV as without one: the cold-start Safe-Lock seed `_configure_phy` stores,
+   the column detector, and the commits. The CSV's count frames only a leading window that
+   holds no CRC-valid command at any count, and the grid of a section running the CSV's
+   ports (sized `max(column_count, furthest placed cell + 1)`) spans the CSV's columns.
 
 2. **Region-scoped pin.** `Session.force_column_count_at` overrides the width of one
    config region (for geometry the wire never carried, or a mis-locked blind detection),
@@ -14,6 +13,8 @@
 import json
 
 import pytest
+import swi3score
+from config_text import text_of
 
 from swi3s_studio.session import Session
 
@@ -80,28 +81,57 @@ def _grid_width(session, sample):
 # 1. Config CSV import and the Safe-Lock seed
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("phy,cold_start", [(2, True), (2, False), (1, False)])
-def test_config_csv_import_decodes_at_the_csv_width(tmp_path, phy, cold_start):
-    """Importing a config CSV must decode at the CSV's column count.
-
-    Parametrized over the cold start: only that path recovers a Safe-Lock width.
-    """
+def test_config_csv_import_decodes_at_the_csv_width(tmp_path):
+    """A capture with no bring-up whose first rows hold no CRC-valid command at any count
+    decodes at an imported config CSV's column count."""
+    from test_session_guessed_framing_warning import _noise_capture
     csv = _write_config_csv(tmp_path / "cfg.csv")
-    s = Session.from_demo(48, phy=phy, cold_start=cold_start)
+    s = Session(_noise_capture(), source={"type": "test"})
+    assert [seg["column_count"] for seg in s.segments] != [CSV_COLUMNS]
     s.apply_config_csv(csv)
     assert s.column_count == CSV_COLUMNS
     assert [seg["column_count"] for seg in s.segments] == [CSV_COLUMNS]
 
 
-def test_config_csv_import_clears_a_stale_safe_lock_seed(tmp_path):
-    """Importing a CSV clears the Safe-Lock seed an earlier decode stored on the session,
-    rather than merely skipping it.
-    """
+@pytest.mark.parametrize("phy", [2, 1])
+def test_a_capture_framed_at_another_count_keeps_its_frames_and_names_both(tmp_path, phy):
+    """A capture with no bring-up whose commands frame its first rows at another count than
+    an imported config CSV's is framed as without the CSV, and a `csv-geometry` guess names
+    both counts."""
+    csv = _write_config_csv(tmp_path / "cfg.csv")
+    s = Session.from_demo(48, phy=phy, cold_start=False)
+    before = [seg["column_count"] for seg in s.segments]
+    assert before[0] != CSV_COLUMNS
+    s.apply_config_csv(csv)
+    assert [seg["column_count"] for seg in s.segments] == before
+    [g] = [g for g in s.decoder.guesses() if g["site"] == "csv-geometry"]
+    assert g["what"] == str(before[0]) and f"{CSV_COLUMNS}-column rows" in g["basis"]
+
+
+@pytest.mark.parametrize("decode_audio", [True, False])
+def test_csv_geometry_is_recorded_only_by_a_decode_of_the_ports(tmp_path, decode_audio):
+    """`csv-geometry` names the count a config CSV's ports are decoded at, so a decode with
+    decode_audio off, which decodes no port, does not record it."""
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
+    st.config_text = text_of(str(_write_config_csv(tmp_path / "cfg.csv")))
+    st.decode_audio = decode_audio
+    d = swi3score.Decoder(swi3score.MemorySampleSource(swi3score.make_demo_levels(48),
+                                                       98_304_000, 4), st)
+    d.run()
+    assert d.segments()[0]["column_count"] != CSV_COLUMNS
+    assert ("csv-geometry" in {g["site"] for g in d.guesses()}) == decode_audio
+
+
+def test_config_csv_import_keeps_the_safe_lock_seed(tmp_path):
+    """The Safe-Lock count a Cold Start selected frames its rows under an imported config
+    CSV as without one, and the wire's NumColumns commits frame the rows after them."""
     csv = _write_config_csv(tmp_path / "cfg.csv")
     s = Session.from_demo(48, phy=2, cold_start=True)
-    assert s._forced_column_count == 2, "cold start should seed the Safe-Lock width"
+    before = [seg["column_count"] for seg in s.segments]
+    assert s._forced_column_count == 2 and before == [2, 8, 16]
     s.apply_config_csv(csv)
-    assert s._forced_column_count == 0, "an imported CSV must clear the stale seed"
+    assert s._forced_column_count == 2
+    assert [seg["column_count"] for seg in s.segments] == before
 
 
 def test_config_csv_import_does_not_collapse_the_grid(tmp_path):
@@ -111,9 +141,10 @@ def test_config_csv_import_does_not_collapse_the_grid(tmp_path):
     by the CSV's 16, not that cell (7).
     """
     csv = _write_config_csv(tmp_path / "cfg.csv", second_port=False)
-    s = Session.from_demo(48, phy=2, cold_start=True)
+    s = Session.from_demo(48, phy=2, cold_start=False)
     s.apply_config_csv(csv)
-    sample = int(s.segments[0]["start_sample"]) + 1000
+    [section] = [g for g in s.segments if g["config_source"] == "whole"]
+    sample = int(section["start_sample"]) + 1000
     assert _grid_width(s, sample) == CSV_COLUMNS
 
 
@@ -121,8 +152,7 @@ def test_config_csv_import_keeps_commands_decodable(tmp_path):
     """After a CSV import, every command the wire sends at the CSV's width decodes
     CRC-valid and unchanged: pins the parse, not just the geometry.
 
-    A CSV sets the geometry of the whole capture, so the regions the wire runs at another
-    width are misframed and report garbled phases; only the matching region is compared.
+    The wire's geometry frames every region; the CSV's ports run in the region at its width.
     """
     s = Session.from_demo(48, phy=2, cold_start=True)
     lo, hi = (int(s.segments[i]["start_sample"]) for i in (1, 2))
@@ -141,7 +171,7 @@ def test_config_csv_import_keeps_commands_decodable(tmp_path):
 
 def test_cold_start_without_csv_still_seeds_safe_lock():
     """Without a CSV the cold start still seeds the Safe-Lock width, so the blind
-    detector cannot mis-lock on a tightly-packed layout. Only the CSV path clears it."""
+    detector cannot mis-lock on a tightly-packed layout."""
     s = Session.from_demo(48, phy=2, cold_start=True)
     assert s._forced_column_count == 2
     assert [seg["column_count"] for seg in s.segments][0] == 2
@@ -352,8 +382,9 @@ def test_pin_applies_to_an_imported_csv_region(tmp_path):
 
 @pytest.mark.parametrize("with_csv", [False, True], ids=["safe-lock seed", "config csv"])
 def test_a_callers_forced_count_outranks_the_safe_lock_seed_and_a_config_csv(tmp_path, with_csv):
-    """decode_capture and api.decode agree: the caller's count is the decode's, whether the
-    capture's bring-up recovered a Safe-Lock width or a config CSV pins another."""
+    """decode_capture and api.decode agree: the caller's count is the decode's, over the
+    Safe-Lock width the capture's bring-up recovered, with a config CSV of another width or
+    without; without the caller's count the Safe-Lock width seeds the decode either way."""
     from swi3s_studio import api
     cap = Session.from_demo(48, phy=2, cold_start=True).capture
     csv = _write_config_csv(tmp_path / "cfg.csv") if with_csv else ""
@@ -363,4 +394,4 @@ def test_a_callers_forced_count_outranks_the_safe_lock_seed_and_a_config_csv(tmp
     assert api.decode_capture(cap, forced_column_count=8, config_csv=csv).commands == s.commands
     s.apply_config_csv(_write_config_csv(tmp_path / "again.csv", columns=12))
     assert s._forced_column_count == 8 and s.segments[0]["column_count"] == 8
-    assert Session(cap, config_csv=csv)._forced_column_count == (0 if with_csv else 2)
+    assert Session(cap, config_csv=csv)._forced_column_count == 2

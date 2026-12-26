@@ -42,12 +42,14 @@ python3 tools/csv_converter/convert_174.py old_configs/ -v
   Horizontal Count, Tail Width, Bit Width, Channel Grouping, Channel Group Spacing, Interval
   Numerator, Device Number, and a Sample Width, Sample Grouping or Interval above its field) are
   copied as read, with no warning; the application range-checks them when the file is opened.
-- A file that cannot be converted (unreadable, not UTF-8 text, over the
-  config size limit, a cell that is not a number, or a `Columns per Row`, `S0 Width`,
+- A file that cannot be converted (unreadable, over the config size limit, a cell that is not a
+  number, or a `Columns per Row`, `S0 Width`,
   `CDS Tail Width` or `Skipping Denominator` the format cannot hold) is named on stderr as
   `error: <file>: <reason>`. In directory mode the remaining files are
   still converted. The exit status is 1 when any file failed.
 - An input with no field at all converts to the default config with a warning on stderr.
+- A file that is not UTF-8 is read as Windows-1252, else Latin-1, with a warning on stderr
+  naming the encoding.
 - When a directory is converted, a `.csv` extension in any case (`.CSV`) is picked up.
 
 ## Field mapping

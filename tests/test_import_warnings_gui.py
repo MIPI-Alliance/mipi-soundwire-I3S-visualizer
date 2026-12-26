@@ -77,3 +77,41 @@ def test_a_failed_import_shows_its_error_not_a_warnings_window():
             import_notes.warn("bad.csv", "x")
             raise ValueError("unreadable")
     assert win.import_warning_dialogs() == []
+
+
+@pytest.mark.parametrize("thread", ["gui", "worker"])
+def test_a_move_to_memory_after_the_load_opens_a_warnings_window(monkeypatch, thread):
+    """A large capture's audio that moves to memory after the load, its temporary folder
+    refusing a file, opens an Import warnings window naming the capture and the reason and
+    counts it in the status bar, whether the move ran on the window's thread or another."""
+    import errno
+    import threading
+
+    import fault_fs
+    from PySide6.QtCore import QCoreApplication
+
+    from swi3s_studio.session import Session
+    from swi3s_studio.store.audio_store import StreamProcessing
+    monkeypatch.setattr(Session, "LARGE_CAPTURE_AUDIO_BYTES", -1)
+    win = _window()
+    win._load_async(lambda: _demo(win))
+    pump_loads(win)
+    assert win.import_warning_dialogs() == []
+    store = win._audio_store
+    dev, dp = store.streams()[0]
+    fault_fs.refuse_scratch(monkeypatch, "first file", errno.ENOSPC)
+
+    def move():
+        store.set_processing(dev, dp, StreamProcessing(gain_db=3.0))
+    if thread == "gui":
+        move()
+    else:
+        t = threading.Thread(target=move)
+        t.start()
+        t.join()
+    QCoreApplication.processEvents()
+    dlgs = win.import_warning_dialogs()
+    label = win._session.source_label()
+    assert len(dlgs) == 1 and len(dlgs[0].lines()) == 1
+    assert dlgs[0].lines()[0].startswith(f"{label}: the audio is held in memory")
+    assert "1 import warning in" in win._status.text()

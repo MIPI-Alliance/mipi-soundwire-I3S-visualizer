@@ -18,9 +18,10 @@ import tempfile
 
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.model import viz_engine
-from swi3s_studio.model.bus_config import BusConfig, demo_config
+from swi3s_studio.model.bus_config import BusConfig, Device, Manager, demo_config
 
 pytestmark = pytest.mark.gui
 
@@ -34,7 +35,7 @@ def test_notifications_use_renamed_data_port():
     dp = cfg.dataports[3]
     dp.enabled = True                     # drawn on the grid...
     dp.enable_ch = 0                      # ...but no channel enabled -> the notification
-    dp.device_number = 0
+    dp.device = Device(0)
     dp.name = "LeftMic"
     with tempfile.TemporaryDirectory() as d:
         path = cfg.to_csv_file(os.path.join(d, "renamed.csv"))
@@ -58,7 +59,7 @@ def test_notification_names_the_dataport_number_not_the_slot_index():
     dp = cfg.dataports[5]                 # slot 5 ...
     dp.enabled = True
     dp.enable_ch = 0                      # -> emits the 'no channel enabled' notification
-    dp.device_number = 1
+    dp.device = Device(1)
     dp.dp_number = 0                      # ... carrying DataPortNumber 0 on device 1
     dp.name = ""                          # no rename, so the label is device + number only
     with tempfile.TemporaryDirectory() as d:
@@ -75,14 +76,14 @@ def test_csv_and_dict_roundtrip():
     cfg = demo_config()
     cfg.dataports[2].enabled = True
     cfg.dataports[2].enable_ch = 0b1111
-    cfg.dataports[2].device_number = 3
+    cfg.dataports[2].device = Device(3)
     with tempfile.TemporaryDirectory() as d:
         path = cfg.to_csv_file(os.path.join(d, "c.csv"))
         back = BusConfig.from_csv(path)
     assert back.num_columns == cfg.num_columns
     assert back.column_count() == cfg.column_count()
     assert back.dataports[0].enable_ch == cfg.dataports[0].enable_ch
-    assert back.dataports[2].device_number == 3
+    assert back.dataports[2].device == Device(3)
     assert back.dataports[2].enable_ch == 0b1111
     # dict round-trip (workspace persistence)
     back2 = BusConfig.from_dict(cfg.to_dict())
@@ -94,8 +95,8 @@ def test_authored_config_places_via_core():
     cfg = demo_config()
     with tempfile.TemporaryDirectory() as d:
         path = cfg.to_csv_file(os.path.join(d, "c.csv"))
-        cells = swi3score.grid_from_csv(path, 48)
-        writes = swi3score.registers_from_csv(path)
+        cells = swi3score.grid_from_config(text_of(path), 48)
+        writes = swi3score.registers_from_config(text_of(path))
     data = [c for c in cells if c["slot"] == 1 and c["dp"] == 0]
     assert data, "DP0 should place data cells"
     # stereo: both channels present; data in columns 2-9 (CDS col 0, handover col 1).
@@ -114,7 +115,7 @@ def test_wide_bit_held_columns_carry_identity():
     dp.horizontal_start = 2; dp.horizontal_count = 15
     with tempfile.TemporaryDirectory() as d:
         path = cfg.to_csv_file(os.path.join(d, "c.csv"))
-        cells = swi3score.grid_from_csv(path, 2)
+        cells = swi3score.grid_from_config(text_of(path), 2)
     data = sorted((c for c in cells if c["slot"] == 1 and c["dp"] == 0),
                   key=lambda c: c["col"])
     assert data and all(c["channel"] == 0 for c in data), [c["channel"] for c in data]
@@ -150,13 +151,13 @@ def test_export_decoder_config_as_visualizer_csv():
     assert n == 2
     assert cfg.row_rate_khz == 781.25
     # Enabled ports packed into the first columns, device/DP-number preserved.
-    assert (cfg.dataports[0].device_number, cfg.dataports[0].number(0)) == (4, 0)
-    assert (cfg.dataports[1].device_number, cfg.dataports[1].number(1)) == (6, 0)
+    assert (cfg.dataports[0].device, cfg.dataports[0].number(0)) == (Device(4), 0)
+    assert (cfg.dataports[1].device, cfg.dataports[1].number(1)) == (Device(6), 0)
     # Writes a visualizer CSV the C++ cascade can place.
     p = os.path.join(tempfile.mkdtemp(), "exported.csv")
     cfg.to_csv_file(p)
     assert "RowRate,781.25" in pathlib.Path(p).read_text()
-    assert len(swi3score.grid_from_csv(p, 32)) > 0
+    assert len(swi3score.grid_from_config(text_of(p), 32)) > 0
 
 
 def test_cds_settings_dialog_owns_every_cds_field(monkeypatch):
@@ -603,7 +604,7 @@ def test_per_source_cds_handover_placement_and_clash():
             cfg.cds_tail[i] = t
         dp = cfg.dataports[0]
         dp.enabled = True
-        dp.device_number = dp_dev
+        dp.device = Device(dp_dev)
         dp.enable_ch = 0b1
         dp.sample_size = 0
         dp.horizontal_start = dp_col
@@ -895,6 +896,7 @@ def test_manager_dataport_beats_device_number_in_either_row_order_in_both_engine
 
     Asserted in BOTH orders and BOTH engines: the two must decode the same file the same way.
     """
+    from swi3s_studio.swviz.config.constants import SpecialDevices
     from swi3s_studio.swviz.io.csv_handler import CSVHandler
     from swi3s_studio.swviz.models.interface import Interface
     from swi3s_studio.swviz.viz import VizConfig
@@ -910,7 +912,7 @@ def test_manager_dataport_beats_device_number_in_either_row_order_in_both_engine
             text = "\n".join(base + rows) + "\n"
 
             cfg = BusConfig.from_csv_text(text)
-            assert cfg.dataports[0].device_number == -1, (
+            assert cfg.dataports[0].device == Manager(), (
                 f"{name}: BusConfig lost the Manager flag — device number won")
 
             path = os.path.join(d, f"{name}.csv")
@@ -920,13 +922,13 @@ def test_manager_dataport_beats_device_number_in_either_row_order_in_both_engine
             assert CSVHandler.load_csv(path, iface, viz).success
             assert iface.is_dp_in_manager(0), f"{name}: swviz lost the Manager flag"
             # The two engines must agree, which is the actual invariant.
-            assert iface.get_dp_device(0) == cfg.dataports[0].device_number, name
+            assert iface.get_dp_device(0) == SpecialDevices.MANAGER, name
 
     # And a device number still applies where the flag is FALSE.
     mixed = "ManagerDataport,True," + ",".join(["False"] * 11)
     cfg = BusConfig.from_csv_text("\n".join(base + [dev_row, mixed]) + "\n")
-    assert cfg.dataports[0].device_number == -1
-    assert cfg.dataports[1].device_number == 7, cfg.dataports[1].device_number
+    assert cfg.dataports[0].device == Manager()
+    assert cfg.dataports[1].device == Device(7), cfg.dataports[1].device
 
 
 def _cds_write(dev, addr, val):
@@ -967,7 +969,7 @@ def test_cds_crosses_the_csv_register_boundary_in_both_directions():
     cfg.cds_guard_polarity[1] = 1
     cfg.cds_tail[1] = 2
     with tempfile.TemporaryDirectory() as d:
-        regs = swi3score.registers_from_csv(cfg.to_csv_file(os.path.join(d, "c.csv")))
+        regs = swi3score.registers_from_config(text_of(cfg.to_csv_file(os.path.join(d, "c.csv"))))
     cds = {(dev, addr): val for dev, addr, val in regs if 0x1100 <= addr < 0x1200}
     assert cds, "no CDS register reached the Analyzer — the whole block is missing again"
     assert cds[(0, 0x1186)] == 0x00, "drive type Special is bit 7 = 0"
@@ -978,7 +980,7 @@ def test_cds_crosses_the_csv_register_boundary_in_both_directions():
     # Normal drive type sets bit 7, so the two encodings cannot be confused.
     cfg.cds_drive_type[1] = CDS_DRIVE_NORMAL
     with tempfile.TemporaryDirectory() as d:
-        regs = swi3score.registers_from_csv(cfg.to_csv_file(os.path.join(d, "n.csv")))
+        regs = swi3score.registers_from_config(text_of(cfg.to_csv_file(os.path.join(d, "n.csv"))))
     assert dict(((dv, a), v) for dv, a, v in regs)[(0, 0x1186)] == 0x80
 
     # ---- direction 2: replayed register writes -> config ----
@@ -1014,7 +1016,7 @@ def test_cds_crosses_the_csv_register_boundary_in_both_directions():
 
 
 def test_the_cds_csv_round_trips_through_the_cpp_loader_too():
-    """A third CSV reader, `SwI3sConfig::LoadCsv`, parses the CDS rows, and must agree with
+    """A third CSV reader, `SwI3sConfig::LoadCsvText`, parses the CDS rows, and must agree with
     BusConfig and swviz. Checked through the register emission, which is the only window onto
     the C++ struct from Python.
 
@@ -1028,7 +1030,7 @@ def test_the_cds_csv_round_trips_through_the_cpp_loader_too():
     cfg.cds_guard_enable = [True] * 13
     with tempfile.TemporaryDirectory() as d:
         text = cfg.to_csv()
-        regs = swi3score.registers_from_csv(cfg.to_csv_file(os.path.join(d, "a.csv")))
+        regs = swi3score.registers_from_config(text_of(cfg.to_csv_file(os.path.join(d, "a.csv"))))
         by = {(dev, a): v for dev, a, v in regs}
         # guard enabled (bit3) + G0 (bit2 clear) + tail 1
         assert by[(0, 0x1187)] & 0x0F == 0x09, hex(by[(0, 0x1187)])
@@ -1040,7 +1042,7 @@ def test_the_cds_csv_round_trips_through_the_cpp_loader_too():
         lp = os.path.join(d, "legacy.csv")
         with open(lp, "w") as f:
             f.write("\n".join(legacy) + "\n")
-        lregs = {(dev, a): v for dev, a, v in swi3score.registers_from_csv(lp)}
+        lregs = {(dev, a): v for dev, a, v in swi3score.registers_from_config(text_of(lp))}
         # broadcast to device 0: guard enable + G1 polarity + tail 3
         assert lregs[(0, 0x1187)] & 0x0F == 0x0F, hex(lregs[(0, 0x1187)])
         # ...and the Python loader agrees on the same file.

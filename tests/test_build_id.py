@@ -68,7 +68,7 @@ def test_a_checkout_without_the_release_tag_shows_the_release_number(
 def test_the_docs_say_what_the_build_id_shows_at_the_tag():
     import os
 
-    from conftest import current_notes, current_notes_paths
+    from conftest import current_notes_paths, release_notes
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     doc = " ".join(build_id.__doc__.split())
     assert "no git, no checkout, no release tag in the checkout or a slow git" in doc
@@ -76,7 +76,7 @@ def test_the_docs_say_what_the_build_id_shows_at_the_tag():
         with open(name, encoding="utf-8") as f:
             text = " ".join(f.read().split())
         assert "while files differ" not in text, name
-    assert "while tracked files differ from it" in current_notes()
+    assert "while tracked files differ from it" in release_notes("3.3.0")
 
 
 def test_display_version_in_a_real_repository(isolated_git, monkeypatch, tmp_path):

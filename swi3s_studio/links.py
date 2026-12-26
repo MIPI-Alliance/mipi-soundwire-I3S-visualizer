@@ -6,7 +6,9 @@ which one the per-Link panels show. It is not Link-Control (the Cold/Warm Start 
 `analysis.link_control`) — nothing here decodes.
 
 A Link's IDENTITY is its position in the set. The name is display only, so renaming a Link
-never has to touch anything that refers to it.
+never has to touch anything that refers to it. Every method that takes a position reads it
+through `untrusted.checked_index`: a negative position, a bool, a float or one past the end is
+refused and the set is left unchanged.
 
 TIME. Each Link counts time in its own capture's samples. The global time the Links share is
 int64 picoseconds, and `LinkEntry.to_ps` / `to_sample` are the conversion of a sample number
@@ -32,6 +34,8 @@ import re
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Iterator, List, Optional
+
+from .untrusted import checked_index
 
 _DEFAULT_PREFIX = "Link "
 _DEFAULT_NUMBER_RE = re.compile(r"[0-9]{1,9}")
@@ -80,7 +84,11 @@ class LinkSet:
         return iter(self._entries)
 
     def __getitem__(self, index: int) -> LinkEntry:
-        return self._entries[index]
+        return self._entries[self._at(index)]
+
+    def _at(self, index) -> int:
+        """`index` as a position in the set (`untrusted.checked_index`)."""
+        return checked_index(index, len(self._entries), "Link")
 
     @property
     def active(self) -> Optional[LinkEntry]:
@@ -119,6 +127,7 @@ class LinkSet:
     def remove(self, index: int) -> None:
         """Remove a Link. The active Link stays active if it survives; if it was the one
         removed, its successor (or the new last Link) becomes active."""
+        index = self._at(index)
         del self._entries[index]
         if not self._entries:
             self._active = -1
@@ -130,11 +139,10 @@ class LinkSet:
         self._active = -1
 
     def set_active(self, index: int) -> None:
-        if not 0 <= index < len(self._entries):
-            raise IndexError(f"no Link at index {index} (have {len(self._entries)})")
-        self._active = index
+        self._active = self._at(index)
 
     def rename(self, index: int, name: str) -> None:
+        index = self._at(index)
         name = name.strip()
         if not name:
             raise ValueError("a Link name cannot be empty")
@@ -143,6 +151,7 @@ class LinkSet:
     def convert(self, sample: int, src: int, dst: int) -> int:
         """A sample number of Link `src` expressed in Link `dst`'s samples. Within one Link
         it is returned untouched, so nothing single-Link ever goes through the rounding."""
+        src, dst = self._at(src), self._at(dst)
         if src == dst:
             return int(sample)
         return self._entries[dst].to_sample(self._entries[src].to_ps(sample))

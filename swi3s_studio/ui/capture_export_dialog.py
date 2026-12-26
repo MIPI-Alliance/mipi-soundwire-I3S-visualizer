@@ -26,7 +26,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..ingest.raw_export import bin_paths
-from .save_path import suffixed_save_path
+from ..paths import resolve_typed
+from . import plain
+from .save_path import Format, export_target
 from .theme import analyzer_stylesheet
 
 # The channels Export Capture writes the clock and the data line to.
@@ -67,7 +69,7 @@ class CaptureExportDialog(QDialog):
         self._data_name = data_name or "SW_DATA"
         self._default_dir = default_dir or ""
         self._default_name = default_name or "capture"   # e.g. "capture_Amp_bus" per Link
-        self._confirmed: set = set()      # paths Browse's save dialog confirmed replacing
+        self._confirmed: set = set()      # resolved paths Browse's save dialog confirmed replacing
 
         lay = QVBoxLayout(self)
 
@@ -106,9 +108,8 @@ class CaptureExportDialog(QDialog):
         self._start = QDoubleSpinBox()
         self._end = QDoubleSpinBox()
         for sp in (self._start, self._end):
-            sp.setKeyboardTracking(False)
             sp.setGroupSeparatorShown(True)
-        self._end_label = QLabel("To:")
+        self._end_label = plain.label("To:")
         rform.addRow("From:", self._start)
         rform.addRow(self._end_label, self._end)
         lay.addWidget(rbox)
@@ -181,23 +182,23 @@ class CaptureExportDialog(QDialog):
 
     def _browse(self) -> None:
         _key, _ext, filt = self._format.currentData()
-        start = self._path.text().strip() or self._default_dir
+        start = self.output_path() or self._default_dir
         path, _ = QFileDialog.getSaveFileName(self, "Export Capture", start, filt)
         if path:
-            path = self._suffixed(path)
-        if path:
-            self._confirmed.add(path)   # the save dialog confirmed replacing this name
-            self._path.setText(path)
+            target = self._target(path)
+            if target == path:              # the save dialog confirmed replacing this name
+                self._confirmed.add(resolve_typed(path, self._base()))
+            self._path.setText(target)
 
-    def _suffixed(self, path: str) -> Optional[str]:
-        """`path` with the format's extension, None when the user declines replacing it.
-        A .bin export never writes `<name>.bin` itself (it writes one file per signal), so
-        that name is added with no replace prompt; `output_files` confirms the files
-        written."""
-        ext = self._format.currentData()[1]
-        if self.fmt() == "bin":
-            return path if path.lower().endswith(ext) else path + ext
-        return suffixed_save_path(self, path, ext, "Export Capture")
+    def _target(self, typed: str) -> str:
+        """`typed` as the file the export writes (`save_path.export_target`): a typed .sal,
+        .bin or .csv, in any case, selects that format; any other name takes the chosen
+        format's extension."""
+        formats = [Format(ext) for _l, _k, ext, _f in _FORMATS]
+        chosen = formats[self._format.currentIndex()]
+        path, fmt = export_target(typed, formats, chosen)
+        self._format.setCurrentIndex(formats.index(fmt))
+        return path
 
     # ---- results ----
     def fmt(self) -> str:
@@ -211,7 +212,13 @@ class CaptureExportDialog(QDialog):
         return self._clk_on.isChecked(), self._dat_on.isChecked()
 
     def output_path(self) -> str:
-        return self._path.text().strip()
+        """The file named in the field (`paths.resolve_typed`): a name with no folder, or a
+        relative one, is in the folder the dialog started in, else the home folder."""
+        return resolve_typed(self._path.text().strip(), self._base())
+
+    def _base(self) -> str:
+        """The folder a typed name is resolved under (`output_path`)."""
+        return self._default_dir or os.path.expanduser("~")
 
     def output_files(self) -> list:
         """Every file the export writes: the output path, or for a .bin export one file
@@ -245,9 +252,12 @@ class CaptureExportDialog(QDialog):
 
     # ---- validation ----
     def accept(self) -> None:
-        if not self.output_path():
+        typed = self.output_path()
+        if not typed:
             QMessageBox.information(self, "Export Capture", "Choose an output file.")
             return
+        if typed not in self._confirmed:
+            self._path.setText(self._target(typed))
         clk_on, dat_on = self.include()
         if not (clk_on or dat_on):
             QMessageBox.information(self, "Export Capture", "Select at least one signal.")
@@ -262,20 +272,11 @@ class CaptureExportDialog(QDialog):
             QMessageBox.information(self, "Export Capture",
                                     "The range's end must be after its start.")
             return
-        # A typed path takes the format's extension as a Browse choice does.
-        typed = self.output_path()
-        if typed not in self._confirmed:
-            path = self._suffixed(typed)
-            if path is None:
-                return
-            if path != typed:
-                self._confirmed.add(path)      # suffixed_save_path confirmed a replacement
-                self._path.setText(path)
-        # A file the export replaces is confirmed once here, unless the save dialog or the
-        # suffix check already confirmed that name.
+        # A file the export replaces is confirmed once here, unless the save dialog already
+        # confirmed that name.
         existing = [os.path.basename(p) for p in self.output_files()
                     if os.path.exists(p) and p not in self._confirmed]
-        if existing and QMessageBox.question(
+        if existing and plain.question(
                 self, "Export Capture",
                 "These files exist and will be replaced:\n" + "\n".join(existing)
                 + "\n\nReplace them?",

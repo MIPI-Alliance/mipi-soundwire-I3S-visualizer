@@ -12,7 +12,7 @@ import zipfile
 import numpy as np
 import swi3score
 
-from swi3s_studio.ingest import sal_export, saleae_binary, saleae_sal
+from swi3s_studio.ingest import sal_export, saleae_binary, saleae_sal, saleae_v3
 from swi3s_studio.ingest.transitions import build_capture_from_levels
 
 
@@ -135,9 +135,9 @@ def test_sal_export_is_logic2_v3():
         assert o == len(blob) and seen == nblocks         # blocks tile the blob exactly
         ends.append(last_b)
         # blob decodes back to the exact edges (v3 stores integer deltas -> lossless)
-        got = saleae_binary.parse_channel_v3(blob)
-        np.testing.assert_array_equal(got.transition_samples.astype(np.int64),
+        got = saleae_v3.read_bytes(blob)
+        np.testing.assert_array_equal(got.samples.astype(np.int64),
                                       np.asarray(edges, dtype=np.int64))
-        assert bool(got.initial_state) == bool(init)
+        assert bool(got.level_at_start) == bool(init)
     # both channels share one capture-end sample (last block B_end)
     assert ends[0] == ends[1]

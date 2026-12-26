@@ -1,5 +1,6 @@
 """The suite's own fixtures in tests/conftest.py: the per-test teardown of the windows a test
 built, and the guards that outlive it. The SNR helpers are tests/test_tooling_snr.py."""
+import re
 import sys
 
 import pytest
@@ -81,6 +82,8 @@ def pytest_sessionfinish(session):
 
 _SCRATCH_TESTS = '''
 import sys
+
+import pytest
 import scratch_plugin
 from PySide6.QtWidgets import QApplication, QFileDialog
 from swi3s_studio.ui.main_window import MainWindow
@@ -90,6 +93,7 @@ def test_patches_a_guarded_entry_point(monkeypatch):
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: ("mine", ""))
 
 
+@pytest.mark.gui
 def test_sees_the_guards_from_the_window_teardown(monkeypatch):
     QApplication.instance() or QApplication([])
     close = MainWindow.close
@@ -348,6 +352,7 @@ def _record_who_lists_the_top_level_widgets():
     print("SCRATCH listed by", sorted(set(LISTED_BY)))
 
 
+@pytest.mark.gui
 def test_a_dialog_is_left_behind():
     QApplication.instance() or QApplication([])
     QDialog().show()
@@ -386,3 +391,24 @@ def test_an_isolated_git_commits_where_git_cannot_make_up_an_identity(tmp_path, 
     git_in(tmp_path, "add", "f.txt")
     git_in(tmp_path, "-c", "user.useConfigOnly=true", "commit", "-qm", "one")
     assert git_in(tmp_path, "log", "--format=%an <%ae>") == "t <t@t>"
+
+
+def test_a_wider_scoped_fixture_that_builds_a_main_window_deletes_it():
+    """The per-test teardown leaves a module-, class- or session-scoped fixture's MainWindow
+    to that fixture, so the fixture deletes it after the yield: a window only closed stays
+    alive, with every dialog it cached, under every later test in the process."""
+    import ast
+    from pathlib import Path
+
+    scoped = re.compile(r"""scope\s*=\s*["'](module|class|session)["']""")
+    missing = []
+    for path in sorted(Path(__file__).parent.glob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef) or not any(
+                    scoped.search(ast.unparse(d)) for d in fn.decorator_list):
+                continue
+            body = ast.unparse(fn)
+            if "MainWindow(" in body and "deleteLater" not in body:
+                missing.append(f"{path.name}::{fn.name}")
+    assert not missing, missing

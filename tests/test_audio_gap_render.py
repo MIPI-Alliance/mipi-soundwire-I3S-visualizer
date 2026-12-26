@@ -10,6 +10,7 @@ two regions land far apart on the time axis, and the curve is broken between the
 """
 import numpy as np
 import pytest
+from audio_streams import one_row_each
 
 from swi3s_studio.store.audio_store import AudioStore
 
@@ -43,7 +44,7 @@ def _store_with_gap(n_per_region: int = 2000, gap: bool = True) -> AudioStore:
         "value": value, "index": np.arange(n, dtype=np.uint64),
         "start_sample": sat, "flow_mode": np.zeros(n, np.int32),
     }
-    return AudioStore.from_audio_columns(cols, {(0, 0): _AUDIO_RATE},
+    return AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): _AUDIO_RATE},
                                          capture_rate_hz=_CAP_RATE)
 
 
@@ -79,7 +80,7 @@ def test_transport_gaps_tolerates_flow_control_jitter():
         "value": np.zeros(n, np.uint32), "index": np.arange(n, dtype=np.uint64),
         "start_sample": sat, "flow_mode": np.full(n, 1, np.int32),
     }
-    st = AudioStore.from_audio_columns(cols, {(0, 0): _AUDIO_RATE},
+    st = AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): _AUDIO_RATE},
                                        capture_rate_hz=_CAP_RATE)
     assert st.transport_gaps(0, 0, 0).size == 0, "flow-control jitter misread as a dropout"
 
@@ -191,7 +192,7 @@ def _silent_then_loud(n1: int = 1990, n2: int = 2000, quiet: int = 0, loud: int 
         "value": val.astype(np.uint32), "index": np.arange(n, dtype=np.uint64),
         "start_sample": sat, "flow_mode": np.zeros(n, np.int32),
     }
-    return AudioStore.from_audio_columns(cols, {(0, 0): _AUDIO_RATE},
+    return AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): _AUDIO_RATE},
                                          capture_rate_hz=_CAP_RATE), n1
 
 
@@ -259,7 +260,7 @@ def test_gaps_are_found_on_flow_controlled_ports_too(flow_mode):
         "value": np.zeros(N, np.uint32), "index": np.arange(N, dtype=np.uint64),
         "start_sample": sat, "flow_mode": np.full(N, flow_mode, np.int32),
     }
-    st = AudioStore.from_audio_columns(cols, {(0, 0): _AUDIO_RATE},
+    st = AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): _AUDIO_RATE},
                                        capture_rate_hz=_CAP_RATE)
     gaps = st.transport_gaps(0, 0, 0)
     assert gaps.size == 1, (
@@ -286,7 +287,7 @@ def test_gaps_survive_a_mostly_gapped_channel():
         "value": np.zeros(n, np.uint32), "index": np.arange(n, dtype=np.uint64),
         "start_sample": sat, "flow_mode": np.zeros(n, np.int32),
     }
-    st = AudioStore.from_audio_columns(cols, {(0, 0): _AUDIO_RATE},
+    st = AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): _AUDIO_RATE},
                                        capture_rate_hz=_CAP_RATE)
     assert st.transport_gaps(0, 0, 0).size == 100, (
         "a channel that is ~half dropouts reported none — the nominal step inverted")

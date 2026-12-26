@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Type-check gate: mypy must not get WORSE, per file.
+"""Type-check gate: mypy must not get WORSE, per file. Every module of the package is checked:
+the gate names the package as mypy's target and pyproject excludes nothing. A `.pyi` stub
+beside a `.py` module would make mypy read the stub instead of the module, so the gate (and
+`--update`) refuses one, naming it, exit 1, before running mypy.
 
 The codebase carries pre-existing mypy debt, so this gates on NON-REGRESSION against a
 checked-in per-file baseline:
@@ -38,8 +41,11 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import outcome  # noqa: E402,I001 — tools/ is not a package; loaded from beside this file
+import proctree  # noqa: E402
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _BASELINE = os.path.join(_ROOT, "tools", "mypy_baseline.json")
@@ -74,8 +80,8 @@ def _env_fingerprint() -> dict[str, str]:
     """What mypy's output depends on besides the source: mypy's version, and what it reads
     from site-packages (nothing, by `--no-site-packages`). The baseline records it, and the
     gate refuses to call a count from a different environment a regression."""
-    mypy_ver = subprocess.run([*_mypy_cmd(), "--version"], capture_output=True, encoding="utf-8", errors="replace")
-    return {"mypy": mypy_ver.stdout.split()[1] if mypy_ver.stdout.split() else "?",
+    mypy_ver = proctree.run([*_mypy_cmd(), "--version"], cwd=_ROOT, capture=True)
+    return {"mypy": mypy_ver.out.split()[1] if mypy_ver.out.split() else "?",
             "site_packages": "not read"}
 
 
@@ -113,10 +119,10 @@ def _run_mypy_on(platform: str) -> tuple[dict[str, int], str]:
     env = {k: v for k, v in os.environ.items()
            if k not in ("FORCE_COLOR", "MYPY_FORCE_COLOR", "CLICOLOR_FORCE")}
     env["PYTHONUTF8"] = "1"     # mypy writes UTF-8, which is how its output is read
-    proc = subprocess.run([*_mypy_cmd(), "--no-incremental", "--no-color-output",
-                           "--no-site-packages", "--platform", platform, _TARGET],
-                          cwd=_ROOT, capture_output=True, encoding="utf-8", errors="replace", env=env)
-    if "No module named" in proc.stderr or "usage:" in proc.stderr:
+    proc = proctree.run([*_mypy_cmd(), "--no-incremental", "--no-color-output",
+                         "--no-site-packages", "--platform", platform, _TARGET],
+                        cwd=_ROOT, capture=True, env=env)
+    if "No module named" in proc.err or "usage:" in proc.err:
         print(f"mypy is not installed. Install the baseline's version ({_baseline_mypy()}), "
               "which requirements-dev.txt pins:\n"
               "  python3 -m pip install -r requirements-dev.txt\n"
@@ -124,7 +130,7 @@ def _run_mypy_on(platform: str) -> tuple[dict[str, int], str]:
         raise SystemExit(2)
     counts: dict[str, int] = {}
     foreign: dict[str, int] = {}
-    for line in proc.stdout.splitlines():
+    for line in proc.out.splitlines():
         m = _LINE.match(line)
         if not m:
             continue
@@ -140,10 +146,10 @@ def _run_mypy_on(platform: str) -> tuple[dict[str, int], str]:
               "below would be meaningless.\nCheck that [tool.mypy] python_version is not "
               "OLDER than the syntax your installed stubs use.", file=sys.stderr)
         raise SystemExit(2)
-    if proc.returncode == 2 or "prevented further checking" in proc.stdout:
+    if proc.returncode == 2 or "prevented further checking" in proc.out:
         # A blocking error (a syntax error, an unreadable module): mypy stopped before
         # checking the rest, so the lines it printed are not a count of the tree.
-        head = "\n".join(proc.stdout.splitlines()[-5:] or proc.stderr.splitlines()[-5:])
+        head = "\n".join(proc.out.splitlines()[-5:] or proc.err.splitlines()[-5:])
         print(f"mypy exited {proc.returncode} and stopped before checking the whole tree "
               f"(--platform {platform}), so its counts cover only what it reached. Last "
               f"lines:\n{head}", file=sys.stderr)
@@ -152,15 +158,27 @@ def _run_mypy_on(platform: str) -> tuple[dict[str, int], str]:
         # mypy says it found errors (exit 1) or broke (2), and not one line was read: the
         # output is in a shape this does not parse, so a count of 0 would be a pass about
         # nothing. Refuse rather than report a clean tree.
-        head = "\n".join((proc.stdout or proc.stderr).splitlines()[:5])
+        head = "\n".join((proc.out or proc.err).splitlines()[:5])
         print(f"mypy exited {proc.returncode} but no error line could be read from its "
               f"output, so there is no count to compare. First lines:\n{head}",
               file=sys.stderr)
         raise SystemExit(2)
-    return counts, proc.stdout
+    return counts, proc.out
 
 
 _OPTIONS = ("--update", "--allow-incomparable")
+
+
+def _stubs_beside_modules() -> list[str]:
+    """The `.pyi` files under the target package that sit beside a `.py` of the same name,
+    as forward-slash paths from the checkout, sorted."""
+    found = []
+    for folder, _dirs, files in os.walk(os.path.join(_ROOT, _TARGET)):
+        for name in files:
+            if name.endswith(".pyi") and name[:-1] in files:
+                found.append(os.path.relpath(os.path.join(folder, name), _ROOT)
+                             .replace(os.sep, "/"))
+    return sorted(found)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -171,6 +189,11 @@ def main(argv: list[str] | None = None) -> int:
               "usage: python3 tools/mypy_gate.py [--update] [--allow-incomparable]",
               file=sys.stderr)
         return 2
+    shadowed = _stubs_beside_modules()
+    if shadowed:
+        print("mypy_gate: a .pyi stub beside a module hides the module from mypy; remove it:\n"
+              + "".join(f"  {p}\n" for p in shadowed), end="")
+        return 1
     counts, raw = _run_mypy()
     total = sum(counts.values())
     env = _env_fingerprint()
@@ -269,4 +292,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    outcome.tool_main(main)

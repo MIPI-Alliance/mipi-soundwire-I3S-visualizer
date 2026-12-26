@@ -34,6 +34,7 @@ from collections import defaultdict
 
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.model.bus_config import BusConfig, demo_config
 from swi3s_studio.model.grid_slots import GridSlot
@@ -78,7 +79,7 @@ def _studio_placement(cfg: BusConfig, rows: int):
                 if j != i:
                     other.enabled = False
             path = solo.to_csv_file(os.path.join(td, f"solo{i}.csv"))
-            for c in swi3score.grid_from_csv(path, rows):
+            for c in swi3score.grid_from_config(text_of(path), rows):
                 if c["is_cds"] or c["dp"] < 0 or c["col"] == _CDS_COL:
                     continue
                 name = _SLOT[c["slot"]]

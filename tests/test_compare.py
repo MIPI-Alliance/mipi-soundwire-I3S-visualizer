@@ -8,6 +8,8 @@ Run: python3 -m pytest tests/test_compare.py
 import os
 
 import swi3score
+from config_files import current_file
+from config_text import text_of
 
 from swi3s_studio.analysis import register_diff
 from swi3s_studio.analysis.compare import register_diff_report
@@ -20,15 +22,14 @@ def test_registers_from_csv_roundtrip():
     feeding its writes through grid_from_registers reproduces grid_from_csv."""
     import tempfile
 
-    from swi3s_studio.ingest import visualizer_csv as vc
     with tempfile.TemporaryDirectory() as d:
         old = os.path.join(d, "old.csv")
         with open(old, "w") as f:
             f.write(_OLD_CSV)
-        cfg = vc.normalized_path(old)
-        writes = swi3score.registers_from_csv(cfg)
+        cfg = current_file(old)
+        writes = swi3score.registers_from_config(text_of(cfg))
         assert writes and all(len(t) == 3 for t in writes)
-        g_csv = swi3score.grid_from_csv(cfg, 32)
+        g_csv = swi3score.grid_from_config(text_of(cfg), 32)
         g_reg = swi3score.grid_from_registers(writes, 8, 32)
         key = lambda c: (c["row"], c["col"], c["dp"], c["channel"], c["slot"])
         a = sorted(key(c) for c in g_csv if not c["is_cds"])
@@ -42,12 +43,11 @@ def test_grid_from_commands_next_staging():
     the instant the write is seen, and never on an unconfirmed commit."""
     import tempfile
 
-    from swi3s_studio.ingest import visualizer_csv as vc
     with tempfile.TemporaryDirectory() as d:
         old = os.path.join(d, "old.csv")
         with open(old, "w") as f:
             f.write(_OLD_CSV)
-        writes = swi3score.registers_from_csv(vc.normalized_path(old))
+        writes = swi3score.registers_from_config(text_of(current_file(old)))
     ndata = lambda cells: sum(1 for c in cells if not c.get("is_cds"))
     wcmds = [{"is_write": True, "device_mask": 1 << dev, "address": addr,
               "data": bytes([val & 0xFF])} for dev, addr, val in writes]
@@ -68,7 +68,7 @@ def test_grid_from_commands_next_staging():
 
 def test_register_diff_finds_mismatch():
     from swi3s_studio.model import RegisterMap
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     baseline = [(0, 0x2009, 0x17)]                          # effective config baseline
     expected = [(0, 0x2009, 0x17), (0, 0x200B, 0x00)]       # 0x200B absent -> reset 0x08
     diffs = register_diff(expected, baseline, rmap)
@@ -140,11 +140,11 @@ def test_register_diff_report_never_ends_on_a_device_header_with_nothing_under_i
         "  0x2001 R2001: decoded 0x00  →  expected 0x01", "  … (+4 more)"]
 
 
-def test_grid_from_csv_places_data_ports_for_a_directed_example():
+def test_grid_from_config_places_data_ports_for_a_directed_example():
     """The bundled directed-test CSV exists and places at least one non-CDS cell."""
     path = os.path.join(_VIZ, "Contrived_PDM_sample_grouping_with_channel_grouping.csv")
     assert os.path.isfile(path), path
-    cells = swi3score.grid_from_csv(path, 16)
+    cells = swi3score.grid_from_config(text_of(path), 16)
     assert isinstance(cells, list) and sum(1 for c in cells if not c.get("is_cds")) > 0
 
 
@@ -213,9 +213,9 @@ def test_visualizer_csv_legacy_grid_placement(tmp=None):
         old = os.path.join(d, "old.csv")
         with open(old, "w") as f:
             f.write(_OLD_CSV)
-        curpath = vc.normalized_path(old)
+        curpath = current_file(old)
         assert curpath != old                                 # converted
-        grid = swi3score.grid_from_csv(curpath, 8)
+        grid = swi3score.grid_from_config(text_of(curpath), 8)
         cols = {}
         for c in grid:
             if not c.get("is_cds") and c.get("dp", -1) >= 0:
@@ -223,12 +223,13 @@ def test_visualizer_csv_legacy_grid_placement(tmp=None):
         placed = {frozenset(v) for v in cols.values()}
         # HStart 5 -> cols {5,6}; HStart 2 -> cols {2,3} (HCount excess-one = 2 wide).
         assert frozenset({5, 6}) in placed and frozenset({2, 3}) in placed
-    # An already-current file is returned unchanged by normalized_path.
+    # An already-current file reads as its text, unchanged.
     with tempfile.TemporaryDirectory() as d:
         cur = os.path.join(d, "cur.csv")
         with open(cur, "w") as f:
             f.write(vc.to_current_text(_OLD_CSV))
-        assert vc.normalized_path(cur) == cur
+        with open(cur, encoding="utf-8", newline="") as f:
+            assert vc.current_text(cur) == f.read()
 
 
 def test_grid_from_registers_force_columns():
@@ -239,12 +240,11 @@ def test_grid_from_registers_force_columns():
     layout so only columns 0..1 exist (the off-grid data ports drop out)."""
     import tempfile
 
-    from swi3s_studio.ingest import visualizer_csv as vc
     with tempfile.TemporaryDirectory() as d:
         old = os.path.join(d, "old.csv")
         with open(old, "w") as f:
             f.write(_OLD_CSV)                       # an 8-column config
-        writes = swi3score.registers_from_csv(vc.normalized_path(old))
+        writes = swi3score.registers_from_config(text_of(current_file(old)))
     g_auto = swi3score.grid_from_registers(writes, 8, 16)
     g2 = swi3score.grid_from_registers(writes, 8, 16, force_columns=2)
     cols = lambda cells: set(c["col"] for c in cells)

@@ -5,10 +5,12 @@ is 1 s of audio (~24.6M UIs, ~2.5 s to decode) by default. Force a short demo fo
 test process so loading one stays near-instant. Tests that need specific audio lengths
 call Session.from_demo(N) with an explicit N, which this does not affect.
 """
+import contextlib
 import os
 import sys
 
 import perf_retry
+import perf_scale
 import pytest
 from perf_retry import pytest_runtest_call  # noqa: F401  (a hook: pytest registers it)
 
@@ -52,6 +54,130 @@ from PySide6.QtCore import QSettings  # noqa: E402
 _SETTINGS_DIR = tempfile.mkdtemp(prefix="swi3s_test_settings_")
 QSettings.setDefaultFormat(QSettings.IniFormat)
 QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, _SETTINGS_DIR)
+
+
+# ---------------------------------------------------------------- the gui mark is observed
+# A test with neither the gui nor the perf mark fails when a widget is built in its call (of
+# any kind of test, a unittest TestCase's setUp included) or by the setup of any fixture in
+# its closure or that it requests while running (getfixturevalue) (its setup is its
+# fixtures' setups, xunit-style setup included), whichever test that setup ran for, or by the
+# teardown of a fixture an unmarked test used, in the teardown of the test it ran in
+# (docs/TESTING.md §1.1). A widget is
+# seen by its QEvent.Create, which Qt sends once, synchronously, from every QWidget
+# constructor. The filter that counts them sits on the application only while a count is
+# open, and a QApplication made inside one gets it as it is made. Making the QApplication
+# is not itself counted.
+from PySide6.QtCore import QEvent, QObject  # noqa: E402
+from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
+
+
+class _WidgetCreates(QObject):
+    built = 0
+    open = 0
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt's name)
+        if event.type() == QEvent.Type.Create and isinstance(obj, QWidget):
+            _WidgetCreates.built += 1
+        return False
+
+
+_CREATES = _WidgetCreates()
+_BUILDS_WIDGETS: set = set()        # the FixtureDefs whose setup built a widget
+_USED_UNMARKED: set = set()         # the FixtureDefs an unmarked test used
+_TEARDOWNS: dict = {}               # FixtureDef -> (its open count, the count's list)
+_TORE_DOWN_BUILDING: list = []      # the FixtureDefs whose teardown built a widget, this test
+_GUI_MARK_GUARD = "builds widgets but is not marked gui (docs/TESTING.md §1.1)"
+_qapplication_init = QApplication.__init__
+
+
+def _qapplication_init_counting(self, *args, **kwargs):
+    _qapplication_init(self, *args, **kwargs)
+    if _WidgetCreates.open:
+        self.installEventFilter(_CREATES)
+
+
+QApplication.__init__ = _qapplication_init_counting
+
+
+@contextlib.contextmanager
+def _counting_widgets():
+    """Count, into the list it yields, the widgets built inside the block."""
+    app = QCoreApplication.instance()
+    if app is not None:
+        app.installEventFilter(_CREATES)
+    _WidgetCreates.open += 1
+    before, built = _WidgetCreates.built, [0]
+    try:
+        yield built
+    finally:
+        _WidgetCreates.open -= 1
+        built[0] = _WidgetCreates.built - before
+        app = QCoreApplication.instance()
+        if not _WidgetCreates.open and app is not None:
+            app.removeEventFilter(_CREATES)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_fixture_setup(fixturedef, request):  # noqa: ARG001
+    with _counting_widgets() as built:
+        result = yield
+    if built[0]:
+        _BUILDS_WIDGETS.add(fixturedef)
+    # Finalizers run last-added first: this one opens a count just before the fixture's own
+    # teardown, and pytest_fixture_post_finalizer, which runs after it, closes it.
+    fixturedef.addfinalizer(lambda: _open_teardown_count(fixturedef))
+    return result
+
+
+def _open_teardown_count(fixturedef) -> None:
+    count = _counting_widgets()
+    _TEARDOWNS[fixturedef] = (count, count.__enter__())
+
+
+def pytest_fixture_post_finalizer(fixturedef, request):  # noqa: ARG001
+    count, built = _TEARDOWNS.pop(fixturedef, (None, None))
+    if count is not None:
+        count.__exit__(None, None, None)
+        if built[0]:
+            _TORE_DOWN_BUILDING.append(fixturedef)
+
+
+def _closure(item) -> list:
+    """The FixtureDefs `item` uses: its closure and those it requested while running."""
+    info, request = getattr(item, "_fixtureinfo", None), getattr(item, "_request", None)
+    closure = [d for defs in (info.name2fixturedefs.values() if info else ()) for d in defs]
+    return closure + list(getattr(request, "_fixture_defs", {}).values())
+
+
+class _GuiMarkGuard:
+    """The guard's call hook, registered as a plugin of its own: this module's
+    pytest_runtest_call is perf_retry's."""
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_call(self, item):
+        if item.get_closest_marker("gui") or item.get_closest_marker("perf"):
+            return (yield)
+        with _counting_widgets() as built:
+            result = yield
+        closure = _closure(item)
+        if built[0] or _BUILDS_WIDGETS.intersection(closure):
+            pytest.fail(_GUI_MARK_GUARD, pytrace=False)
+        return result
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_teardown(self, item, nextitem):  # noqa: ARG002
+        if not (item.get_closest_marker("gui") or item.get_closest_marker("perf")):
+            _USED_UNMARKED.update(_closure(item))
+        _TORE_DOWN_BUILDING.clear()
+        result = yield
+        if _USED_UNMARKED.intersection(_TORE_DOWN_BUILDING):
+            pytest.fail(_GUI_MARK_GUARD, pytrace=False)
+        return result
+
+
+def pytest_configure(config):
+    if not config.pluginmanager.has_plugin("gui-mark-guard"):
+        config.pluginmanager.register(_GuiMarkGuard(), "gui-mark-guard")
 
 
 # ---------------------------------------------------------------- no test may block on a modal
@@ -390,18 +516,25 @@ def _shared_compute_per_test(request):
 
 
 def pump_loads(win, seconds: float = 120.0) -> None:
-    """Run the event loop until `win` has no decode running or queued, failing if that
-    takes longer than `seconds` (a load that never finishes is reported as itself, not as
-    the assertion after it)."""
+    """Run the event loop until `win` has no decode running or queued and no action waiting
+    for one, failing if that takes longer than `seconds` (a load that never finishes is
+    reported as itself, not as the assertion after it)."""
     import time
 
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance()
     deadline = time.time() + seconds
-    while getattr(win, "_load_thread", None) is not None or win._load_pending:
-        assert time.time() < deadline, f"the loads did not finish in {seconds:.0f} s"
-        app.processEvents()
-        time.sleep(0.005)
+    def busy():
+        return (getattr(win, "_load_thread", None) is not None or win._load_pending
+                or getattr(win, "_waiting", None))
+    while True:
+        while busy():
+            assert time.time() < deadline, f"the loads did not finish in {seconds:.0f} s"
+            app.processEvents()
+            time.sleep(0.005)
+        app.processEvents()                  # a posted drain may queue one more load
+        if not busy():
+            return
 
 
 # ---------------------------------------------------------------- perf margins, pass or fail
@@ -419,7 +552,10 @@ def record_perf(name: str, median: float, ceiling: float,
 
 
 def _perf_margins_summary(terminalreporter):
-    if not _PERF_MARGINS:
+    """The `perf margins` section: the machine, the session's speed factor for each
+    workload kind (tests/perf_scale.py) and each recorded ceiling's margins. Printed when
+    the session calibrated or recorded a margin."""
+    if not _PERF_MARGINS and perf_scale.CALIBRATION is None:
         return
     import platform
     import sys
@@ -427,6 +563,8 @@ def _perf_margins_summary(terminalreporter):
     tr.section("perf margins")
     tr.write_line(f"{sys.platform} {platform.machine()}, Python {platform.python_version()}, "
                   f"GITHUB_ACTIONS={os.environ.get('GITHUB_ACTIONS', '-')}")
+    for line in (perf_scale.CALIBRATION.summary_lines() if perf_scale.CALIBRATION else []):
+        tr.write_line(line)
     for name, median, ceiling, worst, worst_ceiling in _PERF_MARGINS:
         tr.write_line(f"{name}: median {median * 1000:.0f} / {ceiling * 1000:.0f} ms "
                       f"({median / ceiling:.0%}), worst {worst * 1000:.0f} / "
@@ -560,6 +698,15 @@ def export_sal_links(captures, path: str) -> None:
     _write_sal(path, rates.pop(), channels)
 
 
+DIVISOR_NOTE = "read as the sample rate; the rate may also be any whole multiple of"
+
+
+def without_divisor(notes) -> list:
+    """`notes` (import warnings, or their texts) without the note of a rate read from times at
+    the coarsest grid they sit on (`timebase._divisor_note`), which every such reading has."""
+    return [n for n in notes if DIVISOR_NOTE not in str(n)]
+
+
 def open_via_dialog(monkeypatch, paths, edit=None) -> list:
     """Drive File ▸ Open Capture: the file picker answers `paths`, and the Open Capture
     dialog is shown to `edit(dlg)` (set names, channels, a window, Add…) and then accepted
@@ -589,6 +736,31 @@ def symlink_or_skip(target, link) -> None:
         os.symlink(target, link)
     except (OSError, NotImplementedError) as exc:
         pytest.skip(f"symlinks are not available here: {exc}")
+
+
+# The platforms where a CI run must load QtMultimedia: its playback tests fail there rather than
+# skip when it does not load.
+PLAYBACK_REQUIRED_ON_CI = ("linux",)
+
+
+def require_qt_multimedia() -> None:
+    """Skip the calling test when QtMultimedia does not load; on CI (GITHUB_ACTIONS=true) on a
+    platform of `PLAYBACK_REQUIRED_ON_CI`, fail it, naming the import error."""
+    from swi3s_studio.ui import audio_view
+    if audio_view._HAVE_AUDIO:
+        return
+    if (os.environ.get("GITHUB_ACTIONS") == "true"
+            and sys.platform.startswith(PLAYBACK_REQUIRED_ON_CI)):
+        pytest.fail(f"QtMultimedia does not load on CI: {audio_view._AUDIO_IMPORT_ERROR}")
+    pytest.skip(f"no QtMultimedia: {audio_view._AUDIO_IMPORT_ERROR}")
+
+
+def write_junit_report(argv, tests: int = 1) -> None:
+    """For a stub of a pytest child: the JUnit XML report its `argv` asks for with
+    `--junitxml PATH`, counting `tests` tests; nothing when `argv` asks for none."""
+    if "--junitxml" in argv:
+        with open(argv[list(argv).index("--junitxml") + 1], "w", encoding="utf-8") as f:
+            f.write(f'<testsuites><testsuite tests="{tests}"/></testsuites>')
 
 
 def load_tool(name: str):
@@ -622,6 +794,15 @@ def current_notes() -> str:
         with open(path, encoding="utf-8") as f:
             text.append(f.read())
     return " ".join("\n".join(text).split())
+
+
+def release_notes(version: str) -> str:
+    """docs/releases/v<version>.md's text, its whitespace runs read as one space: for a claim
+    the notes of an earlier release made, which current_notes() stops reading at a new minor."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "docs", "releases", f"v{version}.md")
+    with open(path, encoding="utf-8") as f:
+        return " ".join(f.read().split())
 
 
 # ---------------------------------------------------------------- throwaway git repositories
@@ -658,6 +839,38 @@ def isolated_git_env() -> dict:
     env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARS}
     env.update(ISOLATED_GIT_ENV)
     return env
+
+
+def in_checkout(root: str) -> bool:
+    """Whether `root` is the top of a git work tree: `git rev-parse --show-toplevel`, run in
+    it with no repository variable set, succeeds and names `root`. A tree exported without
+    git, one inside another repository, a dangling worktree link and a machine without git
+    are not."""
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARS}
+    try:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, env=env,
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    top = r.stdout.strip()
+    return r.returncode == 0 and bool(top) and \
+        os.path.normcase(os.path.realpath(top)) == os.path.normcase(os.path.realpath(root))
+
+
+# A test that runs git in this tree runs in a git checkout only: a test guest gates the tree
+# exported without git. Such a test carries `needs_checkout`, or calls
+# `skip_outside_checkout()` (in itself or in a fixture), or reads `IN_CHECKOUT`; this is the
+# only place that decides it (tests/test_checkout_rule.py).
+IN_CHECKOUT = in_checkout(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_OUTSIDE_CHECKOUT = "runs git in this tree, which is not a git checkout"
+needs_checkout = pytest.mark.skipif(not IN_CHECKOUT, reason=_OUTSIDE_CHECKOUT)
+
+
+def skip_outside_checkout() -> None:
+    """Skip the test, stating the rule, outside a git checkout."""
+    if not IN_CHECKOUT:
+        pytest.skip(_OUTSIDE_CHECKOUT)
 
 
 def git_in(repo, *args) -> str:
@@ -725,8 +938,9 @@ MAX_TEST_ID = 1000
 
 def pytest_collection_modifyitems(config, items):
     """A test marked none of gui, platform or perf is core (docs/TESTING.md §1.1), so
-    `-m core` selects it, and a test in a `CORE_SMOKE` file is smoke. A test id longer than `MAX_TEST_ID` stops the run at collection,
-    naming the test."""
+    `-m core` selects it, and a test in a `CORE_SMOKE` file is smoke. A test marked `slow` is
+    skipped unless SWI3S_SLOW is set. A test id longer than `MAX_TEST_ID` stops the run at
+    collection, naming the test."""
     long_ids = [item.nodeid for item in items if len(item.nodeid) > MAX_TEST_ID]
     if long_ids:
         raise pytest.UsageError(
@@ -737,6 +951,8 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.core)
         if item.nodeid.split("::", 1)[0] in CORE_SMOKE:
             item.add_marker(pytest.mark.smoke)
+        if item.get_closest_marker("slow") is not None and not os.environ.get("SWI3S_SLOW"):
+            item.add_marker(pytest.mark.skip(reason="a slow tier: set SWI3S_SLOW=1 to run it"))
 
 
 _SNR_WINDOW = 4096

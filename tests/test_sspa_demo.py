@@ -211,7 +211,7 @@ def test_flow_control_handshake_stays_clean_across_an_sspa():
     from swi3s_studio.ingest import transitions
 
     cap = transitions.demo_capture(200, variant="flow_control")
-    dec = swi3score.Decoder(cap.sample_source(), swi3score.DecoderSettings())
+    dec = swi3score.Decoder(cap.sample_source(), swi3score.DecoderSettings(starts_at_cold_start=True))
     dec.run()
     fc = dec.flow_control_stats()
     assert fc["checked"] > 0 and fc["drq_bits"] > 0

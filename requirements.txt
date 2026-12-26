@@ -5,14 +5,10 @@
 #
 #     python3 -m pip install -r requirements.txt
 #
-# Then build the native decode core and run the app (see README ▸ Running):
-#
-#     python3 -m pip install ./native      # builds the swi3score C++ module
-#     PYTHONPATH=. python3 -m swi3s_studio.app
+# Then build the native decode core and run the app: see README ▸ Running.
 
 # Runtime — data + model
 numpy>=1.24
-pyarrow>=14.0
 
 # Runtime — memory headroom for the large-capture open guard (ingest/saleae_sal.py).
 # Without it the guard falls back to a conservative fixed budget instead of reading

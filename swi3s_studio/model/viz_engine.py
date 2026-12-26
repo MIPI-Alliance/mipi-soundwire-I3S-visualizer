@@ -22,7 +22,7 @@ import tempfile
 logging.getLogger("swi3s_visualizer").setLevel(logging.ERROR)
 
 # The most rows an authored model builds: the UI's Bus Grid and JSON export
-# (ui.authoring_controller.authored_rows) and the headless `--config` export (cli) both clamp
+# (authored_rows) and the headless `--config` export (cli) both clamp
 # RowsToDraw to 1..MAX_AUTHORED_ROWS and report the clamp.
 MAX_AUTHORED_ROWS = 1024
 
@@ -70,11 +70,28 @@ def model_json(csv_path: str, num_rows: int | None = None) -> dict:
         os.remove(tmp)
 
 
+def authored_rows(wanted: int) -> tuple:
+    """(rows to build, the Issue naming the limit or None) for a Rows To Draw value. The
+    authored Bus Grid and the JSON export build at most `viz_engine.MAX_AUTHORED_ROWS` rows,
+    the headless export's limit too; the Rows To Draw field accepts more, and a larger value
+    is drawn to that limit with an Issue saying so."""
+    from ..analysis.issues import WARNING, Issue
+    rows = max(1, min(int(wanted), MAX_AUTHORED_ROWS))
+    if int(wanted) <= MAX_AUTHORED_ROWS:
+        return rows, None
+    return rows, Issue(WARNING, "Rows To Draw",
+                       f"Rows To Draw is {int(wanted)}; the Bus Grid and the JSON export "
+                       f"build the first {rows} rows.")
+
+
 def authored_model_json(cfg, num_rows: int | None = None) -> dict:
-    """`model_json` of an authored `BusConfig`: the config is written to a CSV and built from
-    that file, as the Visualizer's Export Bus Model (JSON) does."""
+    """`model_json` of an authored `BusConfig`: the config is written to a Visualizer-bound
+    CSV (`Target.VISUALIZER`) and built from that file, as the Visualizer's Export Bus Model
+    (JSON) does."""
+    from .bus_config import Target
     with tempfile.TemporaryDirectory() as d:
-        return model_json(cfg.to_csv_file(os.path.join(d, "authored.csv")), num_rows)
+        return model_json(cfg.to_csv_file(os.path.join(d, "authored.csv"), Target.VISUALIZER),
+                          num_rows)
 
 
 # Visualizer authoring SlotType (swviz.models.enums) -> the shared GridSlot ints the

@@ -32,6 +32,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Callable, ClassVar, Literal, Mapping, Sequence, TypedDict
 
+from .. import untrusted
 from .delta_tpd import (
     CrossingCorner,
     DataWindow,
@@ -150,7 +151,7 @@ INEQUALITIES: tuple[Inequality, ...] = ("MP_setup", "MP_setup_ho",
 #      the underscore before a token is the marker.
 #        * <pair> names a single crossing's direction, driver then receiver: a Peripheral's
 #          detection of the Manager's clock is `X_MP` whatever envelope its coefficient comes
-#          from (`clock_detection_symbol`); `X_PM` is a Peripheral's data crossing at the
+#          from (`clock_detection`); `X_PM` is a Peripheral's data crossing at the
 #          Manager and a Sigma_cross,PM sum's addend; `X_PP` is A's data crossing at B on a
 #          P->P data leg, on `Per_t_RF,DATA` only; `X_K` is the data's crossing of the
 #          keeper's threshold.
@@ -830,6 +831,19 @@ def _envelope(Man_shape: RampShape, Per_shape: RampShape, V_OH: float, V_OL: flo
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class Crossing:
+    """One crossing a term prices, as made: `name` its symbol (`X_MP,A,rise,late`), `lane`
+    the t_RF row it multiplies (`Man_t_RF,CLK`), `device` the peripheral on a P->P leg
+    ("A", "B"; "" elsewhere), `corner` "late" or "early", and `sign` "+" or "−", its sign
+    inside a gathered term's bracket (`_gather_lane_terms`), "+" on a term of its own."""
+    name: str
+    lane: str
+    device: str
+    corner: str
+    sign: str = "+"
+
+
+@dataclass(frozen=True)
 class Term:
     """One term in a margin breakdown.  ``value_ns`` is signed (positive
     adds to the margin, negative subtracts) and feeds margin sums.
@@ -876,6 +890,10 @@ class Term:
     # `_gather_lane_terms`), whose coefficients are signed relative to the term's own hoisted
     # operator. Everything that asks "which row does this term read?" uses `factors[-1]`.
     factors: tuple[float, ...] | None = None
+    # The crossing a crossing product prices (`coefficient · t_RF`); None on any other term.
+    crossing: Crossing | None = None
+    # A gathered term's crossings, in bracket order (`_gather_lane_terms`); () on any other.
+    parts: tuple[Crossing, ...] = ()
 
 
 def _inp_cached(fn):
@@ -1345,10 +1363,12 @@ def _fast_role(inp: CalcInputs, lane: str, role: str) -> str:
 
 
 def _cross_terms(inp: CalcInputs, base_sym: str,
-                 lanes: tuple[CrossLane, ...], *, clk_pair: str | None = None) -> list[Term]:
+                 lanes: tuple[CrossLane, ...], *, clk_pair: str | None = None,
+                 device: str = "") -> list[Term]:
     """A crossing envelope as one `coefficient · t_RF` term PER LANE, each named
     `<base_sym>,<role>`, the clock lane `<clk_pair>,<role>` where `clk_pair` is given (a lone
-    clock detection inside an envelope, `X_MP` or `X_MP,B`). Each role names its edge first,
+    clock detection inside an envelope, `X_MP`), with `<device>,` after the base on a P->P
+    leg's peripheral (`X_PP,B,…`, `X_MP,B,…`). Each role names its edge first,
     `rise,` / `fall,` on a single crossing and the case letters `rr,` / `rf,` / `fr,` / `ff,`
     on a Sigma_cross,PM sum's two addends.
 
@@ -1392,11 +1412,19 @@ def _cross_terms(inp: CalcInputs, base_sym: str,
         trf = lane_ns(inp, lane)
         role = _fast_role(inp, lane, role)
         pair = clk_pair if clk_pair and lane.endswith("CLK") else base_sym
-        out.append(Term(f"{pair},{role} · {_trf_sym(lane)}",
-                        _cross_value(coeff, trf, lane_op), op=lane_op,
-                        note=f"{abs(coeff):.2f} (dimensionless) · {trf:.2f} ns",
-                        factors=(coeff, trf)))
+        name = f"{pair},{device},{role}" if device else f"{pair},{role}"
+        c = Crossing(name, _trf_sym(lane), device, role.rpartition(",")[2])
+        out.append(_crossing_term(c, _cross_value(coeff, trf, lane_op), op=lane_op,
+                                  note=f"{abs(coeff):.2f} (dimensionless) · {trf:.2f} ns",
+                                  factors=(coeff, trf)))
     return out
+
+
+def _crossing_term(c: Crossing, value_ns: float, *, op: Literal["+", "-"], note: str,
+                   factors: tuple[float, ...]) -> Term:
+    """The product term `<name> · <lane>` of crossing `c`."""
+    return Term(f"{c.name} · {c.lane}", value_ns, op=op, note=note, factors=factors,
+                crossing=c)
 
 
 def _cross_value(coeff: float, trf: float, lane_op: str) -> float:
@@ -1526,19 +1554,15 @@ def _gather_lane_terms(terms: list["Term"]) -> list["Term"]:
     read as a lane nobody looked at.
     """
     out: list[Term] = list(terms)
-    # (lane -> the indices of the terms multiplying it, with their (coeff, t_RF) pair). Only
-    # terms that HAVE factors qualify: a term without them is not a `coefficient x row`
-    # product and there is nothing to gather.
+    # (lane -> the indices of the crossing products multiplying it, with their (coeff, t_RF)
+    # pair). ALREADY GATHERED TERMS ARE LEFT ALONE: `__post_init__` runs again on a
+    # re-constructed breakdown.
     by_lane: dict[str, list[tuple[int, tuple[float, ...]]]] = {}
     for i, term in enumerate(terms):
-        if " · " not in term.symbol or term.factors is None:
+        if term.parts or term.factors is None or " · " not in term.symbol:
             continue
-        # ALREADY GATHERED TERMS ARE LEFT ALONE. Their factors carry more than one coefficient,
-        # so folding one again would treat a coefficient as a t_RF -- which happens when
-        # `__post_init__` runs on a re-constructed breakdown.
-        if len(term.factors) != 2:
-            continue
-        by_lane.setdefault(term.symbol.split(" · ")[1], []).append((i, term.factors))
+        assert term.crossing is not None, f"a product term with no crossing: {term.symbol}"
+        by_lane.setdefault(term.crossing.lane, []).append((i, term.factors))
 
     drop: set[int] = set()
     for lane, entries in by_lane.items():
@@ -1553,7 +1577,7 @@ def _gather_lane_terms(terms: list["Term"]) -> list["Term"]:
         # Signed coefficients: the term's own operator says whether it adds or subtracts.
         signed = [(-f[0] if g.op == "-" else f[0]) for g, f in zip(group, facs)]
         total = sum(signed)
-        heads = [g.symbol.split(" · ")[0] for g in group]
+        crossings = [g.crossing for g in group if g.crossing is not None]   # each has one
 
         # THE INNER SIGNS ARE RELATIVE TO THE FACTORED-OUT ONE. The term shows |total| under
         # an operator, so each contribution has to be divided by the overall sign or the
@@ -1583,15 +1607,13 @@ def _gather_lane_terms(terms: list["Term"]) -> list["Term"]:
         # term reads".
         # Each contribution is named by its role, to three places so the stated sum adds up at
         # the shown precision.
-        def _label(h: str) -> str:
-            return h.split(",")[-1]
-
         note = (f"{abs(total):.3f} = "
-                f"{_joined([f'{abs(s):.3f} ' + _label(h) for h, s in zip(heads, rel)])}"
+                f"{_joined([f'{abs(s):.3f} {c.corner}' for c, s in zip(crossings, rel)])}"
                 f", at t_RF {trf:.2f} ns")
-        merged = Term(f"({_joined(heads)}) · {lane}", total * trf,
+        parts = tuple(replace(crossings[i], sign="−" if rel[i] < 0 else "+") for i in order)
+        merged = Term(f"({_joined([c.name for c in crossings])}) · {lane}", total * trf,
                       op="+" if total >= 0 else "-", note=note,
-                      factors=(*[rel[i] for i in order], trf))
+                      factors=(*[rel[i] for i in order], trf), parts=parts)
         out[idxs[0]] = merged
         drop.update(idxs[1:])
     return [term for i, term in enumerate(out) if i not in drop]
@@ -1612,7 +1634,7 @@ def _per_clk_cross_parts(inp: CalcInputs, env: DeltaTpdEnvelope, *,
     falling one (`rising` False) is at V_IL: `mp_late_fall` late, `mp_early_fall` early. B's
     are the `_b` fields, at B's input and supply.
 
-    THE SYMBOL NAMES THE CROSSING'S DIRECTION AND ITS EDGE (`clock_detection_symbol`): the
+    THE SYMBOL NAMES THE CROSSING'S DIRECTION AND ITS EDGE (`clock_detection`): the
     Manager drives the clock and a Peripheral receives it, so every detection is `X_MP`,
     whichever envelope field carries its coefficient, and names its edge's polarity:
 
@@ -1691,16 +1713,17 @@ def _per_clk_cross_parts(inp: CalcInputs, env: DeltaTpdEnvelope, *,
     return (coeff * inp.tRF_Man_CLK_ns, coeff, inp.tRF_Man_CLK_ns)
 
 
-def clock_detection_symbol(corner: str, *, rising: bool, device: str = "",
-                           edge: str | None = None) -> str:
-    """The crossing symbol of a Peripheral's detection of the Manager's clock, for the same
-    `corner`, `rising` and `edge` `_per_clk_cross_parts` prices: `X_MP`, then the device letter
-    on a P->P leg (`device` "A" or "B"; "" for the single Peripheral of any other leg), then
-    the edge's polarity, `rise` or `fall`, then the edge qualifier and the role
+def clock_detection(corner: str, *, rising: bool, device: str = "",
+                    edge: str | None = None) -> Crossing:
+    """A Peripheral's detection of the Manager's clock, for the same `corner`, `rising` and
+    `edge` `_per_clk_cross_parts` prices. Its symbol is `X_MP`, then the device letter on a
+    P->P leg (`device` "A" or "B"; "" for the single Peripheral of any other leg), then the
+    edge's polarity, `rise` or `fall`, then the edge qualifier and the role
     (`_role_on_edge`)."""
     device_q = f"{device}," if device else ""
     polarity = "rise," if rising else "fall,"
-    return f"X_MP,{device_q}{polarity}{_role_on_edge(corner, edge or corner)}"
+    return Crossing(f"X_MP,{device_q}{polarity}{_role_on_edge(corner, edge or corner)}",
+                    "Man_t_RF,CLK", device, corner)
 
 
 def ede_release_rising(inp: CalcInputs, side: str, *, clk_rising: bool = True) -> bool:
@@ -2714,8 +2737,10 @@ def _check_inputs(inp: CalcInputs) -> None:
     keeper response (`_NON_NEGATIVE_INPUTS`)."""
     for f in dataclasses.fields(inp):
         v = getattr(inp, f.name)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(v):
-            raise ValueError(f"{f.name} is {v}; every timing input must be a finite number")
+        if (isinstance(v, (int, float)) and not isinstance(v, bool)
+                and untrusted.finite(v) is None):
+            raise ValueError(f"{f.name} is {untrusted.shown(v)}; every timing input must be "
+                             "a finite number")
     tau = inp.tRF_tolerance_frac
     if not 0.0 <= tau < 1.0:
         raise ValueError(f"the per-edge slew tolerance τ is {100 * tau:g} %; it must be at "
@@ -2964,7 +2989,7 @@ def _crossing_lanes(inp: CalcInputs, env: DeltaTpdEnvelope, *,
         # Sigma_cross,PM,hold's two cases carry different coefficients on both lanes, so the
         # same-polarity case is named for itself on both lanes, `X_PM,rr,early` on a rising
         # launching edge and `X_PM,ff,early` on a falling one. The other case's clock lane is
-        # the lone early detection, named for its direction (`clock_detection_symbol`), and its
+        # the lone early detection, named for its direction (`clock_detection`), and its
         # data lane the lone data crossing: `X_MP,rise,early` with the falling data crossing
         # `X_PM,fall,early`, and `X_MP,fall,early` with the rising data crossing
         # `X_PM,rise,early` (`SIGMA_HOLD_CLK_PAIR`).
@@ -3369,12 +3394,13 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
         detection, with B sampling on a rising edge or not."""
         launch_ns = _launch_anchor_ns(inp, "Per", which, "max", rising=not b_rising)
         a_p = _per_clk_cross_parts(inp, env, corner="late", rising=not b_rising)
-        a_sym = clock_detection_symbol("late", rising=not b_rising, device="A")
+        a_det = clock_detection("late", rising=not b_rising, device="A")
         required = (launch_ns + receive_ns(inp, "Per", "IS", clk_rising=b_rising)
                     + pp_setup_pd_ns + pp_mis_ns + a_p[0] + delta_PP["setup", b_rising])
         _pd = _pp_pd_terms(is_setup=True)
         _b_clk, _b_data = _split_cross_terms(
-            _cross_terms(inp, "X_PP,B", DELTA_PP["setup", b_rising], clk_pair="X_MP,B"))
+            _cross_terms(inp, "X_PP", DELTA_PP["setup", b_rising], clk_pair="X_MP",
+                         device="B"))
         # THE TWO CLOCK CROSSINGS STAY ADJACENT, which is what lets
         # `_gather_lane_terms` fold them into one product: they read the same lane, so
         # `(X_MP,A,rise,late − X_MP,B,fall,early) · Man_t_RF,CLK` is exact. That one term
@@ -3383,10 +3409,10 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
         return required, [
             Term("UI", +UI, op="+"),
             *_pd[:1],
-            Term(f"{a_sym} · Man_t_RF,CLK", -a_p[0], op="-",
-                 note="A's own clock detection, charged in full: an unrelated part — "
-                      + _coeff_note(a_p),
-                 factors=a_p[1:]),
+            _crossing_term(a_det, -a_p[0], op="-",
+                           note="A's own clock detection, charged in full: an unrelated "
+                                "part — " + _coeff_note(a_p),
+                           factors=a_p[1:]),
             *_b_clk,
             *_launch_terms(inp, "Per", which, "max", credit=False,
                            note=_pp_device_note("A, the driver", "its launch"),
@@ -3465,8 +3491,7 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
                                                   rising=_a_rising)
             _b_clk_p = _per_clk_cross_parts(inp, env, corner="late", device="B",
                                             edge=_b_edge, rising=_b_rising)
-            _a_sym = clock_detection_symbol("early", rising=_a_rising, device="A",
-                                            edge=_a_edge)
+            _a_det = clock_detection("early", rising=_a_rising, device="A", edge=_a_edge)
             _b_pol = "rise," if _b_rising else "fall,"
             _b_data_lane = DELTA_PP["hold", _b_rising][1]
             assert _b_data_lane[1] == "Per DATA", _b_data_lane
@@ -3474,12 +3499,12 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
                 (f"{_b_pol}{_role_on_edge('late', _b_edge)}", "Man CLK", _b_clk_p[1], "-"),
                 _b_data_lane)
             _b_clk, _b_dat = _split_cross_terms(
-                _cross_terms(inp, "X_PP,B", _hold_pp, clk_pair="X_MP,B"))
+                _cross_terms(inp, "X_PP", _hold_pp, clk_pair="X_MP", device="B"))
             _cases.append((_b_rising, [
                 *(_handover_ui_terms(inp, UI) if _ho else []),
                 *_pd[:1],
-                Term(f"{_a_sym} · Man_t_RF,CLK",
-                     +pp_clk_early_p[0], op="+",
+                _crossing_term(
+                     _a_det, +pp_clk_early_p[0], op="+",
                      note=("A's own clock detection, of a "
                            + ("rising edge at V_IH" if _a_rising else "falling edge at V_IL")
                            + ", and it enters as a CREDIT because A's "
@@ -3614,7 +3639,7 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
     # opens its UI, of the other polarity, late: `X_MP,rise,late` at V_IH when rising and
     # `X_MP,fall,late` at V_IL when falling. The acquirer turns on N_HO UIs after the closing
     # edge, on the polarity that count gives (`handover_flips_edge`), and detects it early:
-    # `X_MP,rise,early` rising and `X_MP,fall,early` falling (`clock_detection_symbol`).
+    # `X_MP,rise,early` rising and `X_MP,fall,early` falling (`clock_detection`).
     #
     # P->P has two unrelated peripherals on it, so each takes its own corner of the
     # crossing: the acquirer's credit early, the releaser's charge late. See
@@ -3746,7 +3771,7 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
         # Symbols only, in the grammar the rest of the file uses -- the releaser's late
         # clock detection is `X_MP,rise,late` / `X_MP,fall,late` and the acquirer's early one
         # `X_MP,rise,early` / `X_MP,fall,early`, the names whose coefficients they carry
-        # (`clock_detection_symbol`); on P->P the releaser is A, `X_MP,A,...`, and the acquirer
+        # (`clock_detection`); on P->P the releaser is A, `X_MP,A,...`, and the acquirer
         # B, `X_MP,B,...`. The bus is a count of traversals.
         #
         # IN TIME ORDER: the releaser first (a peripheral's detection of the closing edge, or
@@ -3792,19 +3817,19 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
                     inp, acquiring, "ZD", "min", credit=True, clk_rising=acq_clk,
                     rising=turn_on_rising(inp, acquiring, clk_rising=acq_clk))
             acq_terms = acq_by_clk[acq_clk]
-            rel_sym = (clock_detection_symbol("late", rising=c.rel_rising, device="A",
-                                              edge=c.rel_edge) if pp
-                       else clock_detection_symbol("late", rising=c.rel_rising))
-            acq_sym = (clock_detection_symbol("early", rising=c.acq_rising, device="B",
-                                              edge=c.acq_edge) if pp
-                       else clock_detection_symbol("early", rising=c.acq_rising))
+            rel_det = (clock_detection("late", rising=c.rel_rising, device="A",
+                                       edge=c.rel_edge) if pp
+                       else clock_detection("late", rising=c.rel_rising))
+            acq_det = (clock_detection("early", rising=c.acq_rising, device="B",
+                                       edge=c.acq_edge) if pp
+                       else clock_detection("early", rising=c.acq_rising))
             rel_p: CrossParts | None = getattr(c, rel_key) if rel_key else None
             acq_p: CrossParts | None = getattr(c, acq_key) if acq_key else None
-            rel_detect = ([Term(f"{rel_sym} · Man_t_RF,CLK", -rel_p[0], op="-",
-                                note=_coeff_note(rel_p), factors=rel_p[1:])]
+            rel_detect = ([_crossing_term(rel_det, -rel_p[0], op="-",
+                                          note=_coeff_note(rel_p), factors=rel_p[1:])]
                           if rel_p is not None else [])
-            acq_detect = ([Term(f"{acq_sym} · Man_t_RF,CLK", +acq_p[0], op="+",
-                                note=_coeff_note(acq_p), factors=acq_p[1:])]
+            acq_detect = ([_crossing_term(acq_det, +acq_p[0], op="+",
+                                          note=_coeff_note(acq_p), factors=acq_p[1:])]
                           if acq_p is not None else [])
             if pp:                                     # P->P: one gathered detection
                 return [*rel_detect, *acq_detect, *release, *_handover_ui_terms(inp, UI),
@@ -3904,8 +3929,8 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
         rising = corner.rising
         k = lane_ns(inp, lane)
         role = _fast_role(inp, lane, f"{'rise' if rising else 'fall'},late")
-        return rising, Term(f"X_K,{role} · {dev}_t_RF,DATA",
-                            -coef * k, op="-", note=note, factors=(coef, k))
+        c = Crossing(f"X_K,{role}", f"{dev}_t_RF,DATA", "", "late")
+        return rising, _crossing_term(c, -coef * k, op="-", note=note, factors=(coef, k))
 
     def ede_held(lane: str, dev: str, t_ede_ns: float) -> list[Term]:
         """An EndDriveEarly release's leg, from the anchor: the release is the ramp to V_OH /
@@ -4019,10 +4044,10 @@ def _compute_at(inp: CalcInputs, supplies: Supplies,
                     *_launch_terms(inp, "Per", "DD", "max", credit=False, rising=_k_rising),
                     _crossing,
                     Term("1·UI", +UI, op="+"),
-                    Term(f"{clock_detection_symbol('late', rising=opening)} · Man_t_RF,CLK",
-                         -late[0], op="-", note=_coeff_note(late), factors=late[1:]),
-                    Term(f"{clock_detection_symbol('early', rising=closing)} · Man_t_RF,CLK",
-                         +early[0], op="+", note=_coeff_note(early), factors=early[1:]),
+                    _crossing_term(clock_detection("late", rising=opening), -late[0], op="-",
+                                   note=_coeff_note(late), factors=late[1:]),
+                    _crossing_term(clock_detection("early", rising=closing), +early[0],
+                                   op="+", note=_coeff_note(early), factors=early[1:]),
                     # Same release point as the Manager's conventional leg: the peripheral
                     # drives its UI and goes on driving into the next one until t_DZ. The
                     # corner search reads the low end of the Per_t_DZ row here, which is what

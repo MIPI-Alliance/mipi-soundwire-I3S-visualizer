@@ -39,6 +39,7 @@ from ..model.regmap_import import (
     library_dir,
     read_text,
 )
+from . import plain
 from .theme import VizTheme, analyzer_stylesheet
 
 _PREVIEW_LIMIT = 50          # registers shown in the preview tree
@@ -65,7 +66,7 @@ class RegisterMapImportDialog(QDialog):
 
         # Source row: a path label + Browse.
         src = QHBoxLayout()
-        self._path_label = QLabel("No file selected")
+        self._path_label = plain.label("No file selected")
         self._path_label.setStyleSheet(f"color: {VizTheme.TEXT_DIM};")
         browse = QPushButton("Browse…")
         browse.clicked.connect(self._browse)
@@ -152,9 +153,9 @@ class RegisterMapImportDialog(QDialog):
     def _show(self, report: ImportReport) -> None:
         rng = ("—" if report.address_min is None
                else f"0x{report.address_min:08X} – 0x{report.address_max:08X}")
-        self._summary.setText(
-            f"<b>{report.format}</b> · {report.register_count} registers · "
-            f"{report.raw_bit_count} {report.raw_unit} → {report.field_count} fields · {rng}")
+        rest = (f"{report.register_count} registers · "
+                f"{report.raw_bit_count} {report.raw_unit} → {report.field_count} fields · {rng}")
+        self._summary.setText(f"<b>{html.escape(report.format)}</b> · {html.escape(rest)}")
         self._warnings.setPlainText(
             "\n".join(f"• {w}" for w in report.warnings) or "No warnings.")
         self._preview.clear()

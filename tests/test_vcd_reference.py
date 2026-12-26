@@ -1,11 +1,10 @@
-"""Both VCD value-change readers give what the token-at-a-time reader gives, on a corpus.
+"""The VCD value-change reader gives what the token-at-a-time reader gives, on a corpus.
 
 The reference below (`ref_load_capture`, `ref_transition_counts_until` and the
 `_value_changes` token loop they share) is the per-token reader, kept here as the
 definition of the value-change grammar; the module's header readers (`read_info`,
-`_tokens`, `_declaration`) and its warning text (`_report`) are shared. Every test runs
-twice, once on the native reader (`swi3score.VcdScanner`) and once on the NumPy reader the
-module falls back to without it (the `reader` fixture). For every VCD the reader under test
+`_tokens`, `_declaration`) and its warning text (`_report`) are shared. The value changes
+are read by the native reader (`swi3score.VcdScanner`). For every VCD the reader
 and the reference are compared on the edges, initial levels, rate, import warnings and any
 error (type and message), for `load_capture` with and without an edge budget and for
 `transition_counts_until` with and without an ident list and a change limit, at several
@@ -25,6 +24,7 @@ from swi3s_studio import import_notes
 from swi3s_studio.ingest import vcd
 from swi3s_studio.ingest.capture import Capture
 from swi3s_studio.ingest.timebase import repeats, require_distinct, same_sample_note
+from swi3s_studio.untrusted import quoted
 
 # ---- the reference reader -----------------------------------------------------------------
 
@@ -75,8 +75,7 @@ def _time_stamp(path: str, tok: str) -> int:
         t = int(digits or "0")
         if t < (1 << 63):
             return t
-    shown = tok if len(tok) <= 40 else tok[:40] + "…"
-    raise ValueError(f"{path}: {shown!r} is not a time stamp (a '#' followed by a whole, "
+    raise ValueError(f"{path}: {quoted(tok)} is not a time stamp (a '#' followed by a whole, "
                      f"non-negative number of ticks below 2**63)")
 
 
@@ -268,6 +267,12 @@ def ref_load_capture(path: str, clock_ident: str, data_ident: str,
             if held > budget:
                 raise vcd.VcdTooLargeError(path, edges, held, budget, t)
 
+    edges = len(clk_edges) + len(dat_edges)
+    if budget and edges * vcd.BYTES_PER_EDGE > budget:
+        raise vcd.VcdTooLargeError(path, edges, edges * vcd.BYTES_PER_EDGE, budget,
+                                   max([*clk_edges, *dat_edges]))
+    if notes.back[0]:
+        raise vcd._time_back_error(path, notes.back[1])
     # Zero-copy views of the buffers (the arrays stay alive through the views).
     clk = np.frombuffer(clk_edges, dtype=np.uint64) if len(clk_edges) else \
         np.zeros(0, dtype=np.uint64)
@@ -278,32 +283,15 @@ def ref_load_capture(path: str, clock_ident: str, data_ident: str,
     if auto_clock and dat.size > clk.size:
         clk, dat = dat, clk
         init_clk, init_dat = init_dat, init_clk
-    # The decoder assumes ascending edges; VCD is time-ordered, but sort defensively
-    # so a non-monotonic dump can't feed the decoder out-of-order samples.
-    clk.sort()
-    dat.sort()
     vcd._report(path, info, notes, clock_ident, data_ident, clk_last is None, dat_last is None)
-    same = repeats(clk) + repeats(dat)          # edges the sort put on one sample
+    same = repeats(clk) + repeats(dat)
     if same:
         import_notes.warn(import_notes.source_name(path), same_sample_note(same, rate))
     return Capture(clock_edges=clk, data_edges=dat,
-                   initial_clock=init_clk, initial_data=init_dat, sample_rate_hz=rate)
+                   initial_clock=init_clk, initial_data=init_dat, sample_rate_hz=rate, source="test")
 
 
 # ---- comparing a reader with the reference ------------------------------------------------
-
-_NATIVE = vcd._NATIVE
-
-
-@pytest.fixture(autouse=True, params=["native", "array"])
-def reader(request, monkeypatch):
-    """The value-change reader under test: the native scanner, or the NumPy fallback."""
-    if request.param == "native":
-        assert _NATIVE is not None, "the swi3score module has no VcdScanner; rebuild it"
-    else:
-        monkeypatch.setattr(vcd, "_NATIVE", None)
-    return request.param
-
 
 def _outcome(fn):
     """What a reader returns or raises, with the import warnings it gave."""
@@ -334,7 +322,7 @@ _STEPS = (1, 2, 3, 7, 64, 1000)
 
 def _compare(path, pairs, monkeypatch, steps=_STEPS, limits=(None, 0, 1, 2, 5, 40),
              budgets=((0, None), (None, None), (30, 3), (200, 7)), autos=(False, True)):
-    """Compare both readers on `path` for each (clock, data) pair, step size, change limit
+    """Compare the reader with the reference on `path` for each (clock, data) pair, step size, change limit
     and (max_bytes, _CHECK_EVERY) budget."""
     info_idents = None
     try:
@@ -342,7 +330,6 @@ def _compare(path, pairs, monkeypatch, steps=_STEPS, limits=(None, 0, 1, 2, 5, 4
     except ValueError:
         pass
     for step in steps:
-        monkeypatch.setattr(vcd, "_READ_BYTES", step)
         monkeypatch.setattr(vcd, "_NATIVE_READ_BYTES", step)
         for clock, data in pairs:
             for max_bytes, every in budgets:
@@ -470,12 +457,6 @@ def test_every_cut_of_a_case_reads_as_the_reference_reads_it(tmp_path, monkeypat
                  budgets=((0, None),), autos=(False,))
 
 
-
-def test_the_wide_space_table_is_every_non_ascii_space_str_split_splits_on():
-    every = {c for c in range(0x80, sys.maxunicode + 1) if chr(c).isspace()}
-    assert set(vcd._WIDE_SPACE) == every
-    assert set(np.flatnonzero(vcd._WS_LUT).tolist()) == {c for c in range(256)
-                                                          if c < 0x80 and chr(c).isspace()}
 
 # ---- random dumps --------------------------------------------------------------------------
 
@@ -653,9 +634,7 @@ def _split_cases():
 
 @pytest.mark.parametrize("name, mark", list(_split_cases()))
 def test_the_native_reader_fed_two_pieces_split_anywhere_reads_as_the_reference(
-        tmp_path, monkeypatch, reader, name, mark):
-    if reader != "native":
-        pytest.skip("the native reader's read steps")
+        tmp_path, monkeypatch, name, mark):
     text, pairs = _CASES[name]
     raw = text if isinstance(text, bytes) else text.encode("utf-8")
     path = _write(tmp_path, name, raw)

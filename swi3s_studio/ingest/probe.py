@@ -38,6 +38,10 @@ class CaptureProbe:
     format_label: str
     channels: List[ProbedChannel] = field(default_factory=list)
     sample_rate_hz: Optional[float] = None
+    rate_guessed: bool = False   # the rate is a guess (`timebase.infer_rate`'s "guessed")
+    rate_noted: bool = False     # a note on the rate read sends the user to type one
+    times_only: bool = False     # the files store times and no rate (a .bin pair, a CSV)
+    rate_required: bool = False  # the file declares rates that give none (a .sal)
     duration_s: Optional[float] = None
     windowed: bool = False       # a window is read without the rest of the file
     analog: bool = False         # volts, thresholded on load (per-channel hi/lo)
@@ -51,6 +55,18 @@ class CaptureProbe:
     cost_by_channel: Dict[Any, int] = field(default_factory=dict)
     # The two channels cost_all_bytes and window_model price when no Link names its own.
     priced_pair: Tuple[Any, ...] = ()
+    # What the file's headers show the loader will warn about (a .sal's chain notes,
+    # saleae_sal.SalWindowModel.notes), as import warning texts.
+    notes: List[str] = field(default_factory=list)
+
+    @property
+    def asks_rate(self) -> bool:
+        """Whether Open Capture asks for the sample rate: the files store times and no rate,
+        and the times gave no rate or a reading whose note sends the user to type one
+        (`timebase.RateReading.asks_rate`); or the file declares rates that give none
+        (`rate_required`, `saleae_sal.rate_undecided`)."""
+        return (self.times_only and (not self.sample_rate_hz or self.rate_noted)
+                or self.rate_required)
 
     @property
     def name(self) -> str:
@@ -147,28 +163,49 @@ def _last_line(path: str, max_tail: int = 1 << 16) -> str:
 
 
 def _probe_sal(path: str) -> CaptureProbe:
-    from . import saleae_sal
+    from . import saleae_binary, saleae_sal
     info = saleae_sal.read_info(path)
     pr = CaptureProbe("sal", [path], "Logic 2 project (.sal)",
-                      sample_rate_hz=float(info.sample_rate_hz) or None, windowed=True)
+                      sample_rate_hz=float(info.sample_rate_hz) or None, windowed=True,
+                      notes=info.notes + info.rate_notes + info.decided,
+                      rate_required=saleae_sal.rate_undecided(info))
     try:
         cost = saleae_sal.estimate_cost(path)
         per = cost.per_channel
-    except Exception:  # noqa: BLE001 - a hint; the dialog works without
+    except (OSError, ValueError) as e:            # a hint; the dialog works without
         cost, per = None, {}
+        pr.notes.append(f"the memory a load takes cannot be estimated ({e})")
     pr.channels = [ProbedChannel(c, f"Channel {c}", per.get(c), approx=True)
                    for c in info.channels]
     # Two channels are loaded per Link, each Link priced by its own two (cost_bytes); with
-    # none named, the busiest two, as a first Link would load.
-    two = sorted(info.channels, key=lambda c: per.get(c, 0), reverse=True)[:2]
+    # none named, the pair the Open Capture dialog offers first (busiest_pair).
+    two = ([pr.channels[i].value for i in pr.busiest_pair()] if len(pr.channels) >= 2
+           else list(info.channels))
     pr.priced_pair = tuple(two)
     model = None
     try:
         model = saleae_sal.window_model(path)
+        pr.notes.extend(model.notes)
         if model.span_samples and info.sample_rate_hz:
             pr.duration_s = model.span_samples / float(info.sample_rate_hz)
-    except Exception:  # noqa: BLE001
-        pass
+    except (OSError, ValueError) as e:
+        pr.notes.append(f"the capture's length and windows cannot be read ({e})")
+    try:
+        spans = saleae_sal.v0_spans(path, info)
+    except (OSError, ValueError, saleae_binary.UnsupportedSaleaeVersion) as e:
+        spans = {}
+        pr.notes.append(f"the version-0 channels' times cannot be read ({e})")
+    pr.notes.extend(f"digital ch{ch}: {t}" for ch, s in spans.items() for t in s[3])
+    loaded = {ch: spans[ch] for ch in two if ch in spans}      # in the order a load names them
+    if loaded:
+        # The span a load of the priced pair reads: from the earliest start to the latest
+        # end, v3 chains' from sample 0.
+        v0 = (max(s[1] for s in loaded.values()) - min(s[0] for s in loaded.values()))
+        pr.duration_s = max(v0, pr.duration_s or 0.0)
+        note = saleae_binary.v0_ends_note([(f"digital ch{ch}", s[2])
+                                           for ch, s in loaded.items()])
+        if note:
+            pr.notes.append(note)
     if cost is not None:
         def share(c):
             frac = (per.get(c, 0) * _EDGE_BYTES / cost.est_edge_bytes
@@ -183,23 +220,46 @@ def _probe_sal(path: str) -> CaptureProbe:
     return pr
 
 
+# The times of each file of a .bin pair the probe reads its rate from (the load reads every
+# time): the pair's rows, at most, that the digital CSV probe reads.
+PROBE_TIMES = 1_000_000
+
+
 def _probe_bin(paths: List[str]) -> CaptureProbe:
+    from .. import import_notes
     from . import saleae_binary
     pr = CaptureProbe("saleae_binary", list(paths), "Saleae binary (.bin pair)",
-                      two_file=True)
-    pr.sample_rate_hz = float(saleae_binary.infer_sample_rate(paths)) or None
-    ends = []
+                      two_file=True, times_only=True)
+    try:
+        saleae_binary.check_budget(paths[0], paths[1])
+        chans, _ = saleae_binary.rate_channels(paths, PROBE_TIMES)
+        reading = saleae_binary.rate_reading(
+            {name: ch.times_s for name, ch in chans}, [ch.begin_time for _, ch in chans], [],
+            " + ".join(import_notes.source_name(p) for p in paths))
+    except (OSError, ValueError, saleae_binary.UnsupportedSaleaeVersion,
+            saleae_binary.BinTooLargeError) as e:
+        reading = None
+        pr.notes.append(f"the sample rate cannot be read from the times ({e})")
+    pr.sample_rate_hz = float(reading.rate_hz) if reading is not None else None
+    pr.rate_guessed = reading is not None and reading.how == "guessed"
+    pr.rate_noted = reading is not None and reading.asks_rate
+    starts, ends, stated = [], [], []
     for p in paths:
         n = saleae_binary.transition_count(p)
         pr.channels.append(ProbedChannel(p, os.path.basename(p), n if n >= 0 else None))
         try:
-            with open(p, "rb") as f:
-                head = f.read(saleae_binary.V0_HEADER.size)
-            _m, _v, _t, _i, begin, end, _n = saleae_binary.V0_HEADER.unpack(head)
-            ends.append(float(end) - float(begin))
-        except Exception:  # noqa: BLE001
-            pass
-    pr.duration_s = max(ends) if ends else None
+            start, end, header_end, notes = saleae_binary.time_span(p)
+        except (OSError, ValueError, saleae_binary.UnsupportedSaleaeVersion) as e:
+            pr.notes.append(f"{os.path.basename(p)}: {e}")
+            continue
+        starts.append(start)
+        ends.append(end)
+        stated.append((os.path.basename(p), header_end))
+        pr.notes.extend(f"{os.path.basename(p)}: {t}" for t in notes)
+    note = saleae_binary.v0_ends_note(stated)
+    if note:
+        pr.notes.append(note)
+    pr.duration_s = max(ends) - min(starts) if ends else None
     # The loader's own pre-flight figure, so "fits" here is what its guard admits.
     try:
         pr.cost_all_bytes = saleae_binary.predict_peak_bytes(paths[0], paths[1])
@@ -212,19 +272,24 @@ def _probe_digital_csv(path: str) -> CaptureProbe:
     from . import digital_csv
     header = digital_csv.read_header(path)   # ValueError: empty, over-long, over-wide, non-text
     cols = list(range(1, len(header)))
+    notes = []
     try:
-        counts, rate = digital_csv.scan(path)          # one bounded pass: counts and rate
-    except Exception:  # noqa: BLE001
-        counts, rate = [], 0
+        counts, reading = digital_csv.scan_reading(path)   # one bounded pass: counts and rate
+    except (OSError, ValueError) as e:
+        counts, reading = [], None
+        notes.append(f"the transitions and the sample rate cannot be read ({e})")
     with open(path, "rb") as fb:
         sample = fb.read(64 << 10)
     rows = digital_csv.predict_rows(path, sample)
-    pr = CaptureProbe("digital_csv", [path], "Digital CSV (.csv)")
+    pr = CaptureProbe("digital_csv", [path], "Digital CSV (.csv)", times_only=True,
+                      notes=notes)
     # The counts read the first 2,000,000 rows: exact for a file that short, else a prefix.
     approx = rows > 2_000_000
     pr.channels = [ProbedChannel(c, header[c], counts[i] if i < len(counts) else None,
                                  approx=approx) for i, c in enumerate(cols)]
-    pr.sample_rate_hz = float(rate) or None
+    pr.sample_rate_hz = float(reading.rate_hz) if reading is not None else None
+    pr.rate_guessed = reading is not None and reading.how == "guessed"
+    pr.rate_noted = reading is not None and reading.asks_rate
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             f.readline(MAX_LINE_CHARS)
@@ -232,8 +297,8 @@ def _probe_digital_csv(path: str) -> CaptureProbe:
         last = _last_line(path).split(",")[0]
         scale = digital_csv.time_unit(header)[0]         # the Time column's unit, in seconds
         pr.duration_s = max(0.0, (float(last) - float(first)) * scale)
-    except Exception:  # noqa: BLE001
-        pass
+    except (OSError, ValueError) as e:
+        pr.notes.append(f"the length cannot be read from the first and last rows ({e})")
     # The loader's own pre-flight figure, so "fits" here is what its guard admits.
     pr.cost_all_bytes = (digital_csv.predict_peak_bytes(rows, len(header), sample)
                          if rows else None)
@@ -287,8 +352,9 @@ def _probe_wfm(paths: List[str]) -> CaptureProbe:
     for p in paths:
         try:
             heads.append(wfm.read_header(p))
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError, NotImplementedError) as e:
             heads.append(None)
+            pr.notes.append(f"{os.path.basename(p)}: {e}")
         pr.channels.append(ProbedChannel(p, os.path.basename(p)))
     good = [h for h in heads if h]
     if good:
@@ -363,9 +429,7 @@ def probe(paths: List[str]) -> CaptureProbe:
         return _probe_vcd(path)
     if lp.endswith(".csv"):
         from . import analog_csv, visualizer_csv
-        with open(path, encoding="utf-8-sig", errors="replace") as f:   # a BOM is no cell
-            head = [f.readline(MAX_LINE_CHARS) for _ in range(40)]
-        if visualizer_csv.looks_like_config(head):
+        if visualizer_csv.is_config_file(path):
             raise ValueError("This looks like a Visualizer config CSV, not a capture.\n\n"
                              "Open it in the Bus Visualizer with File ▸ Open Visualizer CSV.")
         if analog_csv.is_analog_csv(path):

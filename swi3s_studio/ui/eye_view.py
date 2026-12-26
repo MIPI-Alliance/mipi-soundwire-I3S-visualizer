@@ -22,6 +22,8 @@ the region, so it has no time cursor; the region selector follows the playhead (
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
@@ -646,35 +648,51 @@ class EyeView(QWidget):
             p.addItem(pg.InfiniteLine(pos=0.0, angle=90,       # sample-point line at the join
                       pen=pg.mkPen(VizTheme.CURSOR, width=1, style=Qt.DashLine)))
         self._zoom_reset.setEnabled(bool(self._x_span))
-        if not self._sides:
+        reason = self._empty_reason()
+        if reason is not None:
             self._x_full = {}
+            self._show_empty(reason)
             return
         dr = self._sides["data_rising"]
         res_ns = (1e9 / self._rate) if self._rate else 0.0
 
         def draw_side(side, plot):
-            """Histogram the side's margins into `plot` over [0, span] (independent per-side
-            scale) and return (span, tallest-bar count). Flavours hidden via the colour key
-            are skipped."""
+            """Histogram the side's margins into `plot` over its shown span (independent
+            per-side scale) and return (axis end, tallest-bar count). With a known rate a
+            bar is m whole sample periods T, half-open, m = ceil(K/40) for the K periods
+            the span needs (K = floor(span/T) + 1), so every margin, the largest included,
+            falls in one bar and margins that occur equally often draw equal bars; the
+            axis ends at the last bar's edge. With no rate, 40 equal half-open bars.
+            Flavours hidden via the colour key are skipped."""
             vals, pol = self._sides[side]
             full = float(np.max(vals)) if vals.size else 1.0
             full = full if full > 0 else 1.0
             self._x_full[side] = full
             hi = min(full, self._x_span.get(side, full))
-            # No bar narrower than the capture's timing resolution (one sample period):
-            # setup/hold are quantised to 1/sample_rate, so finer bins would imply a
-            # precision the capture doesn't have (e.g. a 500 MHz capture -> 2 ns floor).
-            nbins = 40 if res_ns <= 0 else int(max(1, min(40, np.floor(hi / res_ns))))
-            edges = np.linspace(0.0, hi, nbins + 1)
+            m = 0                                  # periods per bar, with a rate
+            if res_ns > 0:
+                k = int(math.floor(hi / res_ns + 1e-6)) + 1
+                m = max(1, math.ceil(k / 40))
+                width = res_ns * m
+                bars = math.ceil(k / m)
+            else:
+                width, bars = hi * (1 + 1e-9) / 40, 40
+            edges = width * np.arange(bars + 1)
             mx = 1
             for ck, dk, _label, color in _cat_specs():
                 if (ck, dk) in self._cat_hidden:
                     continue
-                sel = (pol == ck) & (dr == dk)
-                hist, _ = np.histogram(vals[sel], bins=edges)
+                v = vals[(pol == ck) & (dr == dk)]
+                v = v[v <= hi * (1 + 1e-9)]
+                if m:                              # whole periods, binned in integers
+                    j = np.floor(v / res_ns + 1e-6).astype(np.int64) // m
+                else:
+                    j = np.floor(v / width)
+                j = np.minimum(j, bars - 1)
+                hist = np.bincount(j.astype(np.int64), minlength=bars)
                 self._hist_curve(plot, edges, hist, color)
                 mx = max(mx, int(hist.max(initial=0)))
-            return hi, mx
+            return float(edges[-1]), mx
 
         su_hi, su_mx = draw_side("setup", self._setup_plot)
         ho_hi, ho_mx = draw_side("hold", self._hold_plot)
@@ -694,6 +712,37 @@ class EyeView(QWidget):
         # value, so the sample-point 0 at the join would otherwise be missing.
         self._setup_plot.getAxis("bottom").setTicks([self._x_ticks(su_hi)])
         self._hold_plot.getAxis("bottom").setTicks([self._x_ticks(ho_hi)])
+
+    def _empty_reason(self):
+        """Why the histograms have nothing to draw, or None: no timing measured, every
+        edge flavour hidden, the filter leaving no transition, every flavour with data
+        hidden, or every margin zero."""
+        if not self._sides:
+            return "No timing in this region: too few clock and data edges to measure."
+        if all((ck, dk) in self._cat_hidden for ck, dk, _l, _c in _cat_specs()):
+            return "Every edge flavour is hidden: show one in the colour key."
+        vals = [self._sides[k][0] for k in ("setup", "hold")]
+        if not any(v.size for v in vals):
+            return "The filter leaves no transition to measure."
+        dr = self._sides["data_rising"]
+        if all((ck, dk) in self._cat_hidden for ck, dk, _l, _c in _cat_specs()
+               if any(np.any((self._sides[k][1] == ck) & (dr == dk)) for k in ("setup", "hold"))):
+            return "Every edge flavour with data is hidden: show one in the colour key."
+        if not any(np.any(v > 0) for v in vals):
+            return "Every margin is zero: no transition falls inside the clock period."
+        return None
+
+    def _show_empty(self, reason: str) -> None:
+        """Both plots over [0, 1] with no ticks, and `reason` centred across them."""
+        for p in (self._setup_plot, self._hold_plot):
+            p.setXRange(0, 1, padding=0)
+            p.setYRange(0, 1, padding=0)
+            p.getAxis("bottom").setTicks([[]])
+            p.getAxis("left").setTicks([[]])
+        note = pg.TextItem(reason, color=VizTheme.TEXT_DIM, anchor=(0.5, 0.5))
+        note.setPos(0.5, 0.5)
+        self._setup_plot.addItem(note)
+        self._empty_note = note
 
     def _zoom_x(self, side: str, delta: float) -> None:
         """Zoom `side` ("setup" or "hold") by a wheel `delta` (120 a notch; up zooms in),
@@ -743,7 +792,7 @@ class EyeView(QWidget):
         the worst list changes — new capture or filter)."""
         self._navigating = False
         self._worst_i = 0
-        has = bool(self._worst)
+        has = bool(self._worst) and self._empty_reason() is None
         self._worst_view.setVisible(True)
         self._worst_view.setEnabled(has)
         self._worst_prev.setVisible(False)

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 from swi3s_studio import import_notes
 from swi3s_studio.timing import CalcInputs
 from swi3s_studio.timing.spec_source import LaunchMode
+from swi3s_studio.untrusted import shown
 
 pytestmark = [pytest.mark.gui, pytest.mark.usefixtures("shared_compute")]
 
@@ -143,7 +144,7 @@ def test_a_rate_step_that_raises_a_launch_row_to_its_floor_is_undone_by_the_step
 def test_a_restored_off_grid_clocked_value_is_snapped_and_reported():
     tv = _tv(LaunchMode.CLK4)
     step = _step_ns(tv)
-    d = tv.to_dict()
+    d = {k: v for k, v in tv.to_dict().items() if not k.endswith("::ui")}  # an older file
     d["proposed::Man_t_ZD::max"] = round(2.4 * step, 1)
     with import_notes.collect() as notes:
         tv.set_from_dict(d, source="t.json")
@@ -151,7 +152,7 @@ def test_a_restored_off_grid_clocked_value_is_snapped_and_reported():
     assert len(notes) == 1 and notes[0].source == "t.json"
     assert notes[0].message.startswith(
         "1 Manager launch value(s) not on the 0.25 UI grid a 4x clock places, moved to "
-        f"the nearest point: proposed::Man_t_ZD::max = {round(2.4 * step, 1):g} (set to ")
+        f"the nearest point: proposed::Man_t_ZD::max = {round(2.4 * step, 1)!r} (set to ")
 
 
 def test_load_example_snaps_and_reports_an_off_grid_clocked_value(tmp_path, monkeypatch):
@@ -439,7 +440,7 @@ def test_a_saved_choice_that_is_not_a_string_is_skipped_and_reported():
             saved["fclk_target"] = 10.0 + 0.4 * n      # distinct, so each iteration must move it
             with import_notes.collect() as notes:
                 tv.set_from_dict(saved, source="t.json")
-            assert any(f"'{key}' {value!r} is not one of the choices" in n.message
+            assert any(f"'{key}' {shown(value)} is not one of the choices" in n.message
                        for n in notes), (key, value)
             expected = (0, "linear") if key.endswith("_shape") else held
             assert (combo.currentIndex(), combo.currentData()) == expected, (key, value)
@@ -769,3 +770,115 @@ def test_a_saved_specification_value_is_not_restored_and_a_differing_one_is_repo
     assert [n.message for n in notes] == [
         "1 Specification value(s) differ from this version's tables, which are used: "
         "spec::V_IH::max"]
+
+
+@pytest.mark.parametrize("mode,text,end", [
+    *[(LaunchMode.CLK4, t, "low") for t in ("-1", "-5", "-1e400")],
+    *[(LaunchMode.CLK4, t, "high") for t in ("1e400", "Infinity", "1" + "0" * 400, "700", "6000",
+                                            "1e300")]])
+def test_a_saved_placement_past_its_range_is_read_as_its_nearest_end_and_reported(
+        mode, text, end):
+    """A saved `::ui` placement past 0..`U_MAX`, however large, is read as the nearest end,
+    which the box shows at its grid point, and reported with the value read."""
+    from swi3s_studio.ui.timing_view import U_MAX
+    tv = _tv(mode)
+    key = "proposed::Man_t_ZD::max::ui"
+    d = tv.to_dict()
+    d[key] = json.loads(text)
+    with import_notes.collect() as notes:
+        tv.set_from_dict(d, source="t.json")
+    on = {"low": 0.0, "high": U_MAX}[end]
+    assert _box(tv, "Man_t_ZD").value() == pytest.approx(tv._shown_ns("Man_t_ZD", on), abs=0.05)
+    assert any(f"{key} = " in n.message and f"(read as {on:g})" in n.message for n in notes), \
+        [n.message for n in notes]
+
+
+@pytest.mark.parametrize("mode,f_mhz,k", [
+    (LaunchMode.CLK2, 0.01, 2.0), (LaunchMode.CLK4, 0.03, 1.0), (LaunchMode.CLK4, 0.01, 0.75),
+    (LaunchMode.CLK2, 12.288, 1.0)])
+def test_save_then_load_example_keeps_a_placement_past_10000_ns(tmp_path, monkeypatch,
+                                                                mode, f_mhz, k):
+    """Save Example Settings then Load Example Settings at the same rate gives back every
+    clocked launch box as saved, past `LAUNCH_MAX_NS` where a low rate puts it, with no note;
+    at the page's own rate the control."""
+    tv = _tv(mode)
+    tv._fclk.setValue(12.288)
+    ui = 1000.0 * CalcInputs().duty_min / 12.288
+    for name in _ROWS:
+        _box(tv, name, "min").setValue(k * ui)
+        _box(tv, name, "max").setValue(k * ui)
+        tv._mark_range_edited(name)
+        tv._on_range_edited(name)
+    tv._fclk.setValue(f_mhz)
+    tv._on_fclk_committed()
+    tv.flush_recompute()
+    before = {(n, e): _box(tv, n, e).value() for n in _ROWS for e in ("min", "max")}
+    path = tmp_path / "example.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(path), ""))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **kw: (str(path), ""))
+    tv._save_proposed()
+    with import_notes.collect() as notes:
+        tv._load_proposed()
+    tv.flush_recompute()
+    assert {(n, e): _box(tv, n, e).value() for n in _ROWS for e in ("min", "max")} == before
+    assert not list(notes)
+    assert f_mhz == 12.288 or max(before.values()) > 10000.0
+
+
+def test_a_row_check_and_the_committed_dict_apply_one_commit_rule(monkeypatch):
+    """`_check_row` sets an edited Example row as `_committed_row` reads it, and
+    `committed_dict` reads the same, changing nothing: a stand-in result shows in both."""
+    from swi3s_studio.ui.timing_view import TimingView
+    tv = _tv()
+    name, real = "Man_t_ZD", TimingView._committed_row
+    monkeypatch.setattr(TimingView, "_committed_row", lambda self, n: (
+        ({}, {"min": 1.5, "max": 7.5}) if n == name else real(self, n)))
+    _box(tv, name, "min").setValue(6.0)
+    _box(tv, name, "max").setValue(3.0)
+    tv._mark_range_edited(name)
+    d = tv.committed_dict()
+    assert (d[f"proposed::{name}::min"], d[f"proposed::{name}::max"]) == (1.5, 7.5)
+    assert (_box(tv, name, "min").value(), _box(tv, name, "max").value()) == (6.0, 3.0)
+    tv.commit_pending()
+    assert (_box(tv, name, "min").value(), _box(tv, name, "max").value()) == (1.5, 7.5)
+
+
+@pytest.mark.parametrize("mode,u,on", [
+    (LaunchMode.CLK4, 0.3, 0.25), (LaunchMode.CLK4, 0.6, 0.5), (LaunchMode.CLK2, 0.3, 0.5),
+    (LaunchMode.CLK4, 2.000001, 2.0),
+    (LaunchMode.CLK2, 0.5, None), (LaunchMode.CLK4, 0.75, None), (LaunchMode.CLK4, 5e-324, None),
+    (LaunchMode.CLK4, "below the top", None)])
+def test_a_saved_placement_off_the_grid_is_read_as_the_grid_point_it_shows_and_reported(
+        mode, u, on):
+    """A saved `::ui` placement off the launch mode's grid is read as the nearest grid point,
+    which its box shows, and reported as moved onto the grid with the value read printed
+    exactly; one on the grid or just inside the range is read as it is, with no note."""
+    import math
+
+    from swi3s_studio.ui.timing_view import U_MAX
+    u = math.nextafter(U_MAX, 0.0) if u == "below the top" else u
+    tv = _tv(mode)
+    key = "proposed::Man_t_ZD::max::ui"
+    d = tv.to_dict()
+    d["proposed::Man_t_ZD::min::ui"] = 0.0
+    d[key] = u
+    with import_notes.collect() as notes:
+        tv.set_from_dict(d, source="t.json")
+    messages = [n.message for n in notes]
+    assert tv._placement[("Man_t_ZD", "max")] == (u if on is None else on)
+    assert _box(tv, "Man_t_ZD").value() == pytest.approx(
+        tv._shown_ns("Man_t_ZD", u if on is None else on), abs=0.05)
+    named = [m for m in messages if f"{key} = " in m]
+    if on is None:
+        assert not named, messages
+    else:
+        assert len(named) == 1 and "not on the" in named[0] and "exchanged" not in named[0]
+        assert f"{key} = {u!r} (set to {on:g})" in named[0], messages
+
+
+def test_the_most_a_saved_placement_reads_is_launch_max_at_the_rate_boxs_top():
+    """`U_MAX` is `LAUNCH_MAX_NS` in UIs at the F_CLK box's own maximum."""
+    from swi3s_studio.ui.timing_view import LAUNCH_MAX_NS, U_MAX
+    tv = _tv()
+    assert U_MAX == pytest.approx(LAUNCH_MAX_NS / (1000.0 * CalcInputs().duty_min
+                                                   / tv._fclk.maximum()), rel=1e-12)

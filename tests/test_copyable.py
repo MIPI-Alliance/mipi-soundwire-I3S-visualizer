@@ -163,7 +163,7 @@ def test_register_rows_of_two_blocks_copy_as_two_lines_in_tree_order():
     from swi3s_studio.model import RegisterMap
     from swi3s_studio.ui.register_view import RegisterView
     QApplication.instance() or QApplication([])
-    view = RegisterView(RegisterMap.load())
+    view = RegisterView(RegisterMap.default())
     tree = view._tree
     slc, cds = tree.topLevelItem(0), tree.topLevelItem(1)
     assert slc.childCount() > 1 and cds.childCount() > 1

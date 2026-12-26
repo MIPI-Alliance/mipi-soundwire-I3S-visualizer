@@ -27,9 +27,11 @@ import sys
 
 import numpy as np
 import pytest
+from config_files import current_file
 
 from swi3s_studio import import_notes
 from swi3s_studio.ingest import analog, digital_csv, timebase, transitions, visualizer_csv
+from swi3s_studio.model import config_csv
 from swi3s_studio.swviz.core.engine import BusModelBuilder
 from swi3s_studio.swviz.models import FlowMode
 from swi3s_studio.swviz.models.interface import Interface
@@ -385,7 +387,7 @@ def _upgrade(path):
     """The upgraded text of `path` and its import notes, less the missing-rows note a
     `_legacy` file of a few per-port rows gets."""
     with import_notes.collect() as notes:
-        out = visualizer_csv.normalized_path(path)
+        out = current_file(path)
     try:
         with open(out, encoding="utf-8") as f:
             text = f.read()
@@ -487,7 +489,7 @@ def test_a_zero_byte_config_csv_file_is_reported_when_it_is_opened(tmp_path):
     p = tmp_path / "empty.csv"
     p.write_bytes(b"")
     with import_notes.collect() as notes:
-        assert visualizer_csv.normalized_path(str(p)) == str(p)
+        assert visualizer_csv.current_text(str(p)) == p.read_text()
     assert len(notes) == 1 and "no config field is recognised" in str(notes[0])
 
 
@@ -540,31 +542,22 @@ def test_cold_start_sets_dn_two_microseconds_before_the_rising_edge_that_carries
 
 # -------------------------------------------------------------------- the config CSV file
 
-def test_a_config_csv_that_is_not_utf8_is_refused_by_file(tmp_path):
-    p = tmp_path / "latin.csv"
-    p.write_bytes(b"NumColumns_REG,8\nNotes,caf\xe9\n")
-    with pytest.raises(ValueError, match=r"latin\.csv: not a text config CSV"):
-        visualizer_csv.normalized_path(str(p))
-    with pytest.raises(ValueError, match=r"latin\.csv: not a text config CSV"):
-        visualizer_csv.read_legacy_csv(str(p))
-
-
 def test_a_config_csv_over_the_size_limit_is_refused_by_file_unread(tmp_path, monkeypatch):
-    monkeypatch.setattr(visualizer_csv, "MAX_CONFIG_CHARS", 100)
+    monkeypatch.setattr(config_csv, "MAX_CONFIG_BYTES", 100)
     p = tmp_path / "big.csv"
     p.write_text("NumColumns_REG,8\n" + "Notes," + "x" * 200 + "\n")
     with pytest.raises(ValueError, match=r"big\.csv: too large for a config CSV \(over 100 "):
-        visualizer_csv.normalized_path(str(p))
+        current_file(str(p))
     p.write_text("NumColumns_REG,8\n")
     with import_notes.collect():
-        assert visualizer_csv.normalized_path(str(p)) == str(p)
+        assert current_file(str(p))
 
 
 @pytest.mark.platform
 @pytest.mark.skipif(sys.platform == "win32" or not os.path.exists("/dev/zero"),
                     reason="needs /dev/zero, an endless stream")
-def test_a_device_as_the_config_csv_is_read_no_further_than_the_limit():
-    with pytest.raises(ValueError, match=r"zero: too large for a config CSV"):
+def test_a_device_as_the_config_csv_is_refused_unread():
+    with pytest.raises(ValueError, match=r"zero: not a regular file"):
         visualizer_csv.read_config_text("/dev/zero")
 
 

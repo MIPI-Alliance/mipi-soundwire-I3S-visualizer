@@ -103,3 +103,14 @@ def test_a_long_title_does_not_widen_its_track_in_a_narrow_pane(win):
     first, *rest = _ranges(av)
     for rng in rest:
         assert rng == pytest.approx(first, rel=1e-9), "the tracks show different stretches"
+
+
+def test_the_window_kept_is_the_range_the_tracks_show(win):
+    """A window the tracks widen when they show it (a span of no samples) is kept as the
+    range they show."""
+    av = win._audio_view
+    lo, hi = av._x_extent()
+    mid = (lo + hi) / 2
+    av._set_window(mid, mid)
+    shown = tuple(float(x) for x in av._link.getViewBox().viewRange()[0])
+    assert shown[1] > shown[0] and av._window == shown

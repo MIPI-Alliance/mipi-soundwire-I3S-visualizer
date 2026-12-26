@@ -236,6 +236,21 @@ def _gate_columns(mp, block_first: float, search: bool = True):
     return gate, started, seen
 
 
+def _release_when_cancelled(job, gate) -> None:
+    """Set `gate` once `job`'s running request is cancelled, so a held column ends only after
+    the cancellation the test observes, however slowly the UI thread reaches it."""
+    request = job._running
+    assert request is not None
+
+    def watch() -> None:
+        deadline = time.monotonic() + 30
+        while not request.cancelled() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        gate.set()
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def test_the_corner_search_runs_off_the_ui_thread_and_the_event_loop_keeps_running(monkeypatch):
     """A real recompute (the shared memo off): the first column's search is held on the worker
     until the UI thread has run its event loop through several timer ticks, so `_recompute`
@@ -307,10 +322,11 @@ def test_closing_the_page_during_a_recompute_joins_the_worker_and_shows_nothing_
     tv.show()
     before = _rates(tv)
     with pytest.MonkeyPatch.context() as mp:
-        gate, started, seen = _gate_columns(mp, 0.2)
+        gate, started, seen = _gate_columns(mp, 30)
         tv._fclk.setValue(10.0)
         tv._recompute()
         assert started.wait(30)
+        _release_when_cancelled(tv._job, gate)
         tv.close()
         assert not _workers() and not tv._job.busy
         assert len(seen) == 1, "the cancelled recompute searched its second column"
@@ -331,10 +347,11 @@ def test_deleting_the_page_during_a_recompute_is_clean():
     from shiboken6 import Shiboken
     tv = _tv()
     with pytest.MonkeyPatch.context() as mp:
-        gate, started, seen = _gate_columns(mp, 0.2, search=False)
+        gate, started, seen = _gate_columns(mp, 30, search=False)
         tv._fclk.setValue(10.0)
         tv._recompute()
         assert started.wait(30)
+        _release_when_cancelled(tv._job, gate)
         poll = tv._job._timer
         tv.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

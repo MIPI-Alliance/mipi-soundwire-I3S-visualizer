@@ -25,6 +25,15 @@ def with_name(names: Names, dev: int, dp: int, plain: str) -> str:
     return f"{name} · {plain}" if name else plain
 
 
+def rate_label(store, dev: int, dp: int) -> str:
+    """A stream's sample rate as its list entry and track title name it: the on-bus rate in
+    kHz, or, for a stream of unknown rate, the rate it plays and exports at
+    (`AudioStore.output_rate`) followed by "(assumed)"."""
+    if store.rate_known(dev, dp):
+        return f"{store.native_rate(dev, dp) / 1000:.1f} kHz"
+    return f"{store.output_rate(dev, dp) / 1000:.1f} kHz (assumed)"
+
+
 def port_identity(names: Names, dev: int, dp: int) -> str:
     """"Mic L (Dev1 DP2)" for a named port, where the numbers matter too; else
     "Dev1 DP2"."""

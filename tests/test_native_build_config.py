@@ -310,10 +310,11 @@ def test_the_core_version_minor_is_the_score_abi():
 
 def test_the_core_distribution_carries_the_licence():
     """The swi3score wheel and sdist are built from native/ alone, so native/ holds the
-    repository's LICENSE.md byte for byte and its pyproject names it."""
+    repository's LICENSE.md byte for byte and its pyproject names it, with the licence of the
+    pybind11 headers the module is compiled from."""
     project = _native_project()["project"]
     assert project["license"] == "BSD-3-Clause"
-    assert project["license-files"] == ["LICENSE.md"]
+    assert project["license-files"] == ["LICENSE.md", "licenses/pybind11/LICENSE"]
     with open(os.path.join(_ROOT, "LICENSE.md"), "rb") as a, \
             open(os.path.join(_ROOT, "native", "LICENSE.md"), "rb") as b:
         assert a.read() == b.read(), "native/LICENSE.md differs from LICENSE.md"

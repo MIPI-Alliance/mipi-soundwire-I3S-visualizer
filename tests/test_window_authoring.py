@@ -3,7 +3,6 @@ authored grid once after the debounce, an activated notification and Reset redra
 the init config and its fallback, Open / Save Visualizer CSV and their messages, the panel's
 requests reaching the window's file dialogs, and Compare with Visualizer. Offscreen Qt."""
 import os
-import pathlib
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -194,15 +193,14 @@ def test_compare_with_visualizer_with_no_capture_asks_for_one(monkeypatch):
 
 def test_compare_with_visualizer_compares_the_panels_config_in_the_analyzer(monkeypatch,
                                                                           tmp_path):
-    """The config compared is the panel's, written as a Visualizer CSV, and the compare
+    """The config compared is the panel's, as the text of a config CSV, and the compare
     runs in the Bus Analyzer."""
     from swi3s_studio.ui.mode_controller import ANALYSIS, VISUALIZATION
     win = _win(load=True)
     win._mode_mgr.switch_to(VISUALIZATION)
     compared: list = []
-    monkeypatch.setattr(win, "_run_compare", lambda path: compared.append(
-        (win._mode_mgr.current(), pathlib.Path(path).read_bytes())))
+    monkeypatch.setattr(win, "_run_compare", lambda text: compared.append(
+        (win._mode_mgr.current(), text)))
     win.use_authoring_as_expected()
-    want = pathlib.Path(win._authoring.config().to_csv_file(str(tmp_path / "want.csv")))
-    assert compared == [(ANALYSIS, want.read_bytes())]
+    assert compared == [(ANALYSIS, win._authoring.config().to_csv())]
     win.close()

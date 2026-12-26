@@ -42,7 +42,7 @@ def _slice_from(cap: Capture, t0: int) -> Capture:
     de = np.ascontiguousarray(cap.data_edges[cap.data_edges >= t0] - t0)
     ic = bool(cap.initial_clock) ^ (int(np.searchsorted(cap.clock_edges, t0)) & 1)
     idd = bool(cap.initial_data) ^ (int(np.searchsorted(cap.data_edges, t0)) & 1)
-    return Capture(ce, de, ic, idd, cap.sample_rate_hz)
+    return Capture(ce, de, ic, idd, cap.sample_rate_hz, source="test")
 
 
 @pytest.fixture(scope="module")
@@ -122,14 +122,14 @@ def test_lock_applies_backwards_as_well_as_forwards(partial_capture, config_csv)
     assert checked > 0, "no PCM stream checked"
 
 
-def test_without_the_lock_the_pre_sspa_region_is_garbled(partial_capture, config_csv):
+def test_without_the_lock_the_pre_sspa_region_is_garbled(partial_capture, config_csv,
+                                                         monkeypatch):
     """Pins the decode without the lock, so the test above can't pass vacuously (e.g. if the
-    slice happened to start already in phase). Forcing SSP auto (-1) restores the
-    decoder's own behaviour: it re-anchors only when it REACHES the SSPA, so the region
-    before it is at the arbitrary phase while the region after is clean."""
+    slice happened to start already in phase). With no derived anchor the decoder keeps its
+    own behaviour: it re-anchors only when it REACHES the SSPA, so the region before it is at
+    the arbitrary phase while the region after is clean."""
+    monkeypatch.setattr(Session, "_sspa_anchor", lambda self: -1)
     s = Session(partial_capture, config_csv=config_csv)
-    assert s.ssp_locked_from_sspa, "precondition: the lock must have fired"
-    s.set_ssp_row(-1)                     # explicit auto -> no derived anchor
     assert not s.ssp_locked_from_sspa
     store = s.audio_store()
     split = []

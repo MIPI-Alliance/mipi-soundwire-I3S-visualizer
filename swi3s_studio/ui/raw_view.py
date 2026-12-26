@@ -272,14 +272,10 @@ class RawCaptureView(QWidget):
         # "Show Legend" toolbar button brings it back. Override the instance's click
         # handler — pyqtgraph's LegendItem receives scene clicks (it's draggable).
         def _legend_click(ev, _btn_getter=lambda: self._legend_btn):
-            try:
-                from PySide6.QtCore import Qt as _Qt
-                if ev.button() == _Qt.LeftButton:
-                    _btn_getter().setChecked(False)      # -> _on_legend_toggled hides it
-                    ev.accept()
-                    return
-            except Exception:  # noqa: BLE001 - never let the click handler break the pane
-                pass
+            if ev.button() == Qt.LeftButton:
+                _btn_getter().setChecked(False)          # -> _on_legend_toggled hides it
+                ev.accept()
+                return
             pg.LegendItem.mouseClickEvent(self._port_legend, ev)
         self._port_legend.mouseClickEvent = _legend_click
         self._cursor = pg.InfiniteLine(angle=90, movable=False,
@@ -728,10 +724,7 @@ class RawCaptureView(QWidget):
         """Show the per-port legend entries only while the overlay is enabled.
         CDS/Commit keys always remain."""
         for item in self._lane_dots.values():
-            try:
-                self._port_legend.removeItem(item)
-            except Exception:
-                pass
+            self._port_legend.removeItem(item)
         if self._show_ports:
             seen = set()
             for key in self._lanes:
@@ -753,10 +746,7 @@ class RawCaptureView(QWidget):
         self._port_provider = provider
         for item in self._lane_dots.values():
             self._plot.removeItem(item)
-            try:
-                self._port_legend.removeItem(item)
-            except Exception:
-                pass
+            self._port_legend.removeItem(item)
         for line in self._lane_lines.values():
             self._plot.removeItem(line)
         for pool in self._lane_labels.values():
@@ -1082,13 +1072,15 @@ class RawCaptureView(QWidget):
 
     def _rec_clock_xy(self, lo: int, hi: int, y0: float, y1: float):
         """Square-wave step points for the recovered bit clock over [lo, hi] samples: one
-        cycle per recovered UI, drawn PER ROW between consecutive recovered Row Sync edges
+        cycle per column, drawn PER ROW between consecutive recovered Row Sync edges
         so the cycle count per row follows that row's column count. The row RATE is constant
         (the recovered-clock reference), so a commit that adds columns speeds the bit clock
         up — Safe-Lock-4 draws 4 cycles/row, the 16-column operational region 16 (a visibly
         4x-faster clock after the commit), rather than one fixed period everywhere. Each
-        cycle rises at the UI boundary and falls at mid-UI (the falling edge marks where DLV
-        samples the bit). Decimates to a bounded number of cycles when zoomed out."""
+        cycle is the row's period over its column count, rising at its start and falling half
+        a cycle later. It is not the decoder's UI (the row log's recovered width for the row),
+        so a falling edge lies near the decoder's sample point, not on it. Decimates to a
+        bounded number of cycles when zoomed out."""
         syncs = self._rec_syncs
         if self._rec_ui <= 0.0 or syncs.size < 2:
             return [], []
@@ -1125,13 +1117,14 @@ class RawCaptureView(QWidget):
         m = int(kc.sum())
         if m <= 0:
             return [], []
-        kui = (ke - ks) / kc                        # UI per kept row (row_period / columns)
+        kui = (ke - ks) / kc                        # cycle per kept row (row_period / columns)
         row_of = np.repeat(np.arange(kc.size), kc)  # kept-row index of each drawn cycle
         first = np.concatenate(([0], np.cumsum(kc)[:-1]))   # first cycle index of each kept row
         col = np.arange(m) - first[row_of]          # cycle (column) index within its row
         u = kui[row_of]
-        start = ks[row_of] + col * u                # each cycle rises at its UI boundary…
-        mid = start + 0.5 * u                       # …falls at mid-UI (where DLV samples)…
+        start = ks[row_of] + col * u                # each cycle rises at its start…
+        mid = start + 0.5 * u                       # …falls half a cycle later (near, not on,
+                                                    # the decoder's sample point)…
         end = start + u
         xs = np.empty(m * 5, dtype=np.float64)
         ys = np.empty(m * 5, dtype=np.float64)
@@ -1286,10 +1279,6 @@ class RawCaptureView(QWidget):
         if best is None:
             QToolTip.hideText()
             return
-        try:
-            row = int(self._row_label(best[1]))
-        except Exception:                              # noqa: BLE001 - never break hover
-            QToolTip.hideText()
-            return
+        row = int(self._row_label(best[1]))
         QToolTip.showText(QCursor.pos(),
                           f"{'Commit' if is_commit else 'RSP'} · Row {row:,}")

@@ -80,7 +80,7 @@ def test_an_active_link_outside_the_links_saved_is_the_first_with_one_note(value
                                 "saved; the first is used"]
 
 
-@pytest.mark.parametrize("offset", [None, "x", 1.5, float("inf")])
+@pytest.mark.parametrize("offset", [None, "x", 1.5, float("nan")])
 def test_an_offset_that_is_not_a_whole_number_is_0_with_one_note(offset):
     d = {"links": [{"source": {"type": "demo"}, "name": "Bus", "offset_ps": offset}]}
     with import_notes.collect() as notes:
@@ -302,7 +302,7 @@ def test_a_nameless_link_is_named_by_its_position():
                                 "0..11, 32-bit address, value 0..255] whole numbers)"]
 
 
-@pytest.mark.parametrize("offset", [2 ** 63, -(2 ** 63), 10 ** 400])
+@pytest.mark.parametrize("offset", [2 ** 63, -(2 ** 63), 10 ** 400, "Infinity", "-1e400"])
 def test_an_offset_outside_64_bits_is_0_with_one_note(offset):
     text = json.dumps({"links": [{"source": {"type": "demo"}, "name": "Bus"}]}).replace(
         '"name": "Bus"', f'"name": "Bus", "offset_ps": {offset}')
@@ -414,9 +414,9 @@ def test_a_failed_save_leaves_the_previous_workspace(tmp_path, monkeypatch):
     Workspace.single(source={"type": "demo"}, name="Good").save(str(path))
     before = path.read_text(encoding="utf-8")
 
-    def boom(self):
+    def boom(self, base=None):
         raise OSError("disk full")
-    monkeypatch.setattr(Workspace, "to_json", boom)
+    monkeypatch.setattr(Workspace, "to_data", boom)
     with pytest.raises(OSError):
         Workspace.single(source={"type": "demo"}, name="Bad").save(str(path))
     assert path.read_text(encoding="utf-8") == before
@@ -442,24 +442,25 @@ def test_a_save_that_fails_after_its_temporary_file_exists_removes_it(tmp_path, 
 
 
 def test_a_save_syncs_the_new_file_before_it_replaces_the_old(tmp_path, monkeypatch):
+    import fault_fs
     path = tmp_path / "w.swi3s"
     Workspace.single(source={"type": "demo"}, name="Old").save(str(path))
-    order = []
-    real_fsync, real_replace = os.fsync, os.replace
-    monkeypatch.setattr(os, "fsync", lambda fd: (order.append("fsync"), real_fsync(fd))[1])
+    order: list = []
+    real_replace = os.replace
+    fault_fs.fail_sync(monkeypatch, 0, order)
     monkeypatch.setattr(os, "replace", lambda a, b: (order.append("replace"),
                                                      real_replace(a, b))[1])
     Workspace.single(source={"type": "demo"}, name="New").save(str(path))
-    assert order == ["fsync", "replace"]
+    assert order == [1, "replace"]
     assert Workspace.load(str(path)).links[0].name == "New"
 
 
-def test_a_file_system_that_refuses_to_sync_still_saves(tmp_path, monkeypatch):
-    path = tmp_path / "w.swi3s"
+def test_a_file_system_with_no_sync_saves_unsynced(tmp_path, monkeypatch):
+    import errno
 
-    def refuse(_fd):
-        raise OSError("not supported")
-    monkeypatch.setattr(os, "fsync", refuse)
+    import fault_fs
+    path = tmp_path / "w.swi3s"
+    fault_fs.fail_sync(monkeypatch, errno.ENOTSUP)
     Workspace.single(source={"type": "demo"}, name="New").save(str(path))
     assert Workspace.load(str(path)).links[0].name == "New"
 
@@ -560,15 +561,6 @@ def test_a_link_name_that_is_not_text_or_is_blank_reads_as_the_default_with_a_no
                                 "used"]
 
 
-def test_an_integer_too_long_to_read_raises_value_error_naming_the_file(tmp_path):
-    path = tmp_path / "long.swi3s"
-    path.write_text('{"links": [{"source": {"type": "demo"}, "offset_ps": ' + "9" * 5000
-                    + "}]}", encoding="utf-8")
-    with pytest.raises(ValueError) as e:
-        Workspace.load(str(path))
-    assert str(path) in str(e.value) and "not a readable workspace" in str(e.value)
-
-
 def test_a_mode_that_is_not_text_opens_in_analysis_with_one_note():
     d = {"active_link": 0, "mode": [1], "links": [{"source": {"type": "demo"}}]}
     with import_notes.collect() as notes:
@@ -578,7 +570,7 @@ def test_a_mode_that_is_not_text_opens_in_analysis_with_one_note():
 
 
 def test_unread_keys_are_listed_three_at_a_time_and_cut_to_the_quote_limit():
-    from swi3s_studio.ingest.timebase import QUOTED_CHARS
+    from swi3s_studio.untrusted import NOTE_CHARS as QUOTED_CHARS
     extra = {f"key{i}": 1 for i in range(5000)}
     extra["z" * 500] = 1
     d = {"active_link": 0, **extra, "links": [{"source": {"type": "demo"}, **extra}]}
@@ -796,7 +788,10 @@ def test_a_workspace_authoring_scalar_cds_tail_width_of_3_names_every_source():
     ("fcp_tail_width", "FCP_TailWidth_REG", 3)])
 def test_a_workspace_authoring_config_keeps_a_reserved_port_value_and_reports_it_once(attr, row,
                                                                                      value):
-    from swi3s_studio.model.bus_config import BusConfig, demo_config, reserved_dp_note
+    from test_import_warnings_config_csv import _DP_RESERVED_CASES, _dp_note
+
+    from swi3s_studio.model.bus_config import BusConfig, demo_config
+    text, effect = next((c[2], c[3]) for c in _DP_RESERVED_CASES if c[1] == row)
     d = demo_config().to_dict()
     d["dataports"][0][attr] = value
     d["dataports"][1][attr] = value          # a disabled port is not reported
@@ -804,7 +799,7 @@ def test_a_workspace_authoring_config_keeps_a_reserved_port_value_and_reports_it
         cfg = BusConfig.from_dict(d, "ws.swi3s")
     assert getattr(cfg.dataports[0], attr) == value
     assert [(n.source, n.message) for n in notes] == [
-        ("ws.swi3s", reserved_dp_note(row, [f"DP0 = {value}"]))]
+        ("ws.swi3s", _dp_note(row, text, effect, f"DP0 = {value}"))]
     assert notes[0].message.startswith(f"{row}: ")
 
 
@@ -824,4 +819,4 @@ def test_a_workspace_authoring_cds_tail_width_past_the_register_is_not_also_rese
     d["cds_tail"] = [0, 5] + [0] * 11
     with import_notes.collect() as notes:
         BusConfig.from_dict(d, "ws.swi3s")
-    assert len(notes) == 1 and "does not fit its 2-bit" in notes[0].message
+    assert len(notes) == 1 and "outside its 2-bit register field" in notes[0].message

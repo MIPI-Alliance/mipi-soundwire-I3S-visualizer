@@ -61,7 +61,7 @@ def test_an_item_replaced_or_removed_in_the_middle_is_re_indexed():
 
 
 def test_names_are_listed_a_few_at_a_time_and_cut_to_the_quote_limit():
-    from swi3s_studio.ingest.timebase import QUOTED_CHARS
+    from swi3s_studio.untrusted import NOTE_CHARS as QUOTED_CHARS
     assert import_notes.listed(["a", "b", "c"]) == "a, b, c"
     assert import_notes.listed(["a", "b", "c", "d", "e"]) == "a, b, c and 2 more"
     long = "k" * 100

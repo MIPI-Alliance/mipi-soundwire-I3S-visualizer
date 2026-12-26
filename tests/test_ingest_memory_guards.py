@@ -28,6 +28,8 @@ from swi3s_studio.ingest import (
     raw_export,
     saleae_binary,
     saleae_sal,
+    saleae_v3,
+    timebase,
     vcd,
     wfm,
 )
@@ -50,7 +52,7 @@ def _edge_capture(n, seed=0):
     rng = np.random.default_rng(seed)
     ce = np.cumsum(rng.integers(10, 13, n)).astype(np.uint64)
     de = np.sort(rng.choice(ce + 1, size=n // 2, replace=False)).astype(np.uint64)
-    return Capture(ce, de, False, False, 500_000_000)
+    return Capture(ce, de, False, False, 500_000_000, source="test")
 
 
 # ---- digital CSV ------------------------------------------------------------------------
@@ -72,6 +74,67 @@ def test_a_digital_csv_peaks_within_its_prediction(tmp_path, monkeypatch, unsort
     predicted = digital_csv.predict_peak_bytes(rows, 3, sample, ascending=not unsorted)
     got, peak = _peak(lambda: digital_csv.load_capture(str(path), 1, 2, max_bytes=0))
     assert np.array_equal(got.clock_edges, cap.clock_edges)
+    assert peak <= predicted, f"peak {peak / 1e6:.1f} MB over the {predicted / 1e6:.1f} MB guard"
+
+
+def _rows_csv(path, n, cell=None, unsorted=False, channels=2, step=2e-9, places=9):
+    """`n` rows `step` s apart whose `channels` channels all change on every row
+    (complementary pairs), printed to `places` decimals; with `cell`, the last row's time is
+    that text."""
+    times = [f"{(k + 1) * step:.{places}f}" for k in range(n)]
+    if cell is not None:
+        times[-1] = cell
+    body = [f"{t}," + ",".join(str((k + c) & 1) for c in range(channels))
+            for k, t in enumerate(times)]
+    if unsorted:
+        body[5], body[6] = body[6], body[5]
+    path.write_text("Time [s]," + ",".join(f"Channel {c}" for c in range(channels)) + "\n"
+                    + "\n".join(body) + "\n")
+    with open(path, "rb") as f:
+        return f.read(64 << 10)
+
+
+# The lengths of a time cell, up to as long as a line allows.
+_LONG = (16, 1 << 10, 65_000, digital_csv.MAX_LINE_CHARS - 4)
+
+
+@pytest.mark.parametrize("batch", [1, 50_000, 200_000])
+@pytest.mark.parametrize("cell", _LONG)
+@pytest.mark.parametrize("read", ["probe", "load"])
+def test_a_long_time_cell_sizes_no_allocation(tmp_path, monkeypatch, batch, cell, read):
+    """One time cell up to the line limit, at any rows per batch: the probe and the load peak
+    under the loader's prediction (no array as wide as that cell for every row)."""
+    monkeypatch.setattr(digital_csv, "_ROW_CHUNK", batch)
+    monkeypatch.setattr(digital_csv, "_SCAN_CHUNK", batch)
+    path = tmp_path / "long.csv"
+    n = 2_000 if batch == 1 else 5_000
+    last = f"{n * 2e-9:.9f}"                            # the last row's time, zero-padded
+    sample = _rows_csv(path, n, last + "0" * (cell - len(last)))
+    predicted = digital_csv.predict_peak_bytes(digital_csv.predict_rows(str(path), sample), 3,
+                                               sample)
+    fn = ((lambda: digital_csv.scan(str(path))) if read == "probe" else
+          (lambda: digital_csv.load_capture(str(path), 1, 2, max_bytes=0)))
+    _got, peak = _peak(fn)
+    assert peak <= predicted, f"peak {peak / 1e6:.1f} MB over the {predicted / 1e6:.1f} MB guard"
+
+
+@pytest.mark.parametrize("rows,unsorted,channels", [(3_000_000, False, 2), (3_000_000, True, 2),
+                                                    (6_000_000, False, 2), (3_000_000, False, 4)])
+def test_a_csv_changing_both_lines_on_every_row_peaks_within_its_prediction(
+        tmp_path, monkeypatch, rows, unsorted, channels):
+    """Rows that each change every channel, where the per-row term dominates: every per-row
+    array the read keeps (the rate reading's lines, both edge arrays, the conversion to
+    samples) is priced, and the rate reading's working set does not grow with the lines (a
+    small batch, so the batch's share of the prediction does not cover it)."""
+    if channels > 2:
+        monkeypatch.setattr(digital_csv, "_ROW_CHUNK", 5_000)
+    path = tmp_path / "pair.csv"
+    sample = _rows_csv(path, rows, unsorted=unsorted, channels=channels,
+                       **({"step": 1e-8, "places": 11} if channels > 2 else {}))
+    predicted = digital_csv.predict_peak_bytes(digital_csv.predict_rows(str(path), sample),
+                                               channels + 1, sample, ascending=not unsorted)
+    got, peak = _peak(lambda: digital_csv.load_capture(str(path), 1, 2, max_bytes=0))
+    assert got.clock_edges.size == rows - 1
     assert peak <= predicted, f"peak {peak / 1e6:.1f} MB over the {predicted / 1e6:.1f} MB guard"
 
 
@@ -176,8 +239,8 @@ def test_a_wfm_over_budget_is_refused_before_its_curve_is_read(tmp_path):
 
 
 def test_a_truncated_wfm_is_refused_as_truncated_not_as_too_large(tmp_path):
-    # The header counts 4,000 points; the file holds 1,000. A 1 MB budget fits what it
-    # holds, not what its header counts.
+    # The header counts 4,000 points; the file holds 1,000: every reader refuses it as
+    # truncated, before any budget, and the probe notes it.
     a, b = _wfm_pair(tmp_path, 4_000)
     held = 0x346 + 2 * 1_000
     for p in (a, b):
@@ -185,12 +248,13 @@ def test_a_truncated_wfm_is_refused_as_truncated_not_as_too_large(tmp_path):
             f.truncate(held)
     budget = wfm.predict_pair_peak_bytes(2_000)
     assert wfm.predict_pair_peak_bytes(4_000) > budget
-    assert wfm.read_header(a)["n_points"] == 1_000
-    for read in (lambda: wfm.read_wfm(a, max_bytes=budget),
+    for read in (lambda: wfm.read_header(a), lambda: wfm.read_wfm(a, max_bytes=budget),
                  lambda: wfm.read_wfm_pair(a, b, max_bytes=budget)):
         with pytest.raises(ValueError, match=r"truncated curve \(2000 of 8000 bytes"):
             read()
-    assert probe.probe([a, b]).cost_all_bytes == wfm.predict_pair_peak_bytes(1_000)
+    pr = probe.probe([a, b])
+    assert pr.cost_all_bytes is None
+    assert sum("truncated curve (2000 of 8000 bytes" in n for n in pr.notes) == 2, pr.notes
 
 
 def test_a_wfm_header_with_a_damaged_curve_end_is_refused_as_truncated(tmp_path):
@@ -300,7 +364,7 @@ def test_a_bin_pair_peaks_within_its_prediction(tmp_path, n):
 
 @pytest.mark.parametrize("count", [0, 1_000])
 def test_a_bin_with_a_low_header_count_is_priced_by_what_is_read(tmp_path, count):
-    """read_channel reads the whole file whatever its header counts, so a low or zero count
+    """read_channel reads each file whole whatever its header counts, so a low or zero count
     does not lower the price below the bytes read."""
     import struct
     a, b, _e = _bin_pair(tmp_path, 1_500_000)
@@ -311,7 +375,7 @@ def test_a_bin_with_a_low_header_count_is_priced_by_what_is_read(tmp_path, count
     predicted = saleae_binary.predict_peak_bytes(a, b)
 
     _cap, peak = _peak(lambda: saleae_binary.load_capture(a, b, 500_000_000, max_bytes=0))
-    assert peak >= os.path.getsize(a) + os.path.getsize(b), "the files were not read whole"
+    assert peak >= max(os.path.getsize(a), os.path.getsize(b)), "a file was not read whole"
     assert peak <= predicted, f"peak {peak / 1e6:.1f} MB over the {predicted / 1e6:.1f} MB guard"
     assert predicted >= os.path.getsize(a) + os.path.getsize(b)
 
@@ -331,23 +395,42 @@ def test_a_bin_pair_over_budget_is_refused_before_it_is_read(tmp_path, monkeypat
         saleae_binary.load_capture(a, b, 500_000_000)
 
 
+def test_the_bin_probe_reads_at_most_its_bound_of_each_file(tmp_path, monkeypatch):
+    """The .bin probe reads the rate from at most `probe.PROBE_TIMES` times of each file, so
+    its peak is that bound's, not the pair's (the clock file alone is 32 MB)."""
+    a, b, _e = _bin_pair(tmp_path, 4_000_000)
+    monkeypatch.setattr(probe, "PROBE_TIMES", 20_000)
+    pr, peak = _peak(lambda: probe.probe([a, b]))
+    bound = 2 * 20_000 * 24 + timebase.rate_bytes(2 * 20_000) + (1 << 20)
+    assert pr.sample_rate_hz and peak <= bound, (pr.sample_rate_hz, peak, bound)
+
+
+def test_a_bin_pair_over_budget_is_refused_by_the_probe_before_it_is_read(tmp_path,
+                                                                          monkeypatch):
+    a, b, _e = _bin_pair(tmp_path, 4_000)
+    predicted = saleae_binary.predict_peak_bytes(a, b)
+    monkeypatch.setattr(saleae_sal, "available_memory_bytes", lambda: predicted - 1)
+    monkeypatch.setattr(saleae_binary, "read_channel", lambda *a: pytest.fail("a file was read"))
+    pr = probe.probe([a, b])
+    assert pr.sample_rate_hz is None and pr.cost_all_bytes == predicted
+    assert any("the pair would need roughly" in n for n in pr.notes), pr.notes
+
+
 def test_a_bin_file_that_is_not_v0_is_charged_its_size(tmp_path):
     a, _b, _e = _bin_pair(tmp_path, 1_000)
     v3 = tmp_path / "v3.bin"
     v3.write_bytes(saleae_binary.build_channel_v3(False, np.arange(1, 5_000, 3,
                                                                    dtype=np.uint64)))
     both = saleae_binary.predict_peak_bytes(a, str(v3))
-    assert both - saleae_binary.predict_peak_bytes(a, a) >= v3.stat().st_size - 1_000 * 16
+    per_edge = saleae_binary._PAIR_BYTES_PER_EDGE + timebase._RATE_BYTES_PER_TIME
+    assert both - saleae_binary.predict_peak_bytes(a, a) >= v3.stat().st_size - 1_000 * per_edge
 
 
 # ---- VCD --------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("native", [True, False])
-def test_a_vcd_peaks_within_its_bytes_per_edge(tmp_path, monkeypatch, native):
-    """Both value-change readers: the native scanner's edge buffers are in the Python raw
-    allocator, which tracemalloc traces."""
-    if not native:
-        monkeypatch.setattr(vcd, "_NATIVE", None)
+def test_a_vcd_peaks_within_its_bytes_per_edge(tmp_path):
+    """The native scanner's edge buffers are in the Python raw allocator, which tracemalloc
+    traces."""
     cap = _edge_capture(300_000)
     path = str(tmp_path / "c.vcd")
     _write_vcd(path, cap, timescale="2ns")
@@ -357,10 +440,7 @@ def test_a_vcd_peaks_within_its_bytes_per_edge(tmp_path, monkeypatch, native):
     assert peak <= edges * vcd.BYTES_PER_EDGE + (1 << 20), f"{peak / edges:.1f} B/edge"
 
 
-@pytest.mark.parametrize("native", [True, False])
-def test_a_vcd_past_its_budget_is_stopped_while_it_is_read(tmp_path, monkeypatch, native):
-    if not native:
-        monkeypatch.setattr(vcd, "_NATIVE", None)
+def test_a_vcd_past_its_budget_is_stopped_while_it_is_read(tmp_path, monkeypatch):
     monkeypatch.setattr(vcd, "_CHECK_EVERY", 100)
     path = str(tmp_path / "c.vcd")
     _write_vcd(path, _edge_capture(5_000), timescale="2ns")
@@ -397,18 +477,17 @@ def _write_sal(path, blobs, rate=500_000_000, compress=False):
 
 
 @pytest.mark.parametrize("compress", [False, True], ids=["stored", "deflated"])
-@pytest.mark.parametrize("native", [True, False], ids=["native", "numpy"])
-def test_a_window_of_a_one_block_channel_peaks_within_the_guard(tmp_path, monkeypatch,
-                                                                native, compress):
-    # One block holds the whole channel: the window decode must not read it whole. Each
-    # decoder is held to its own figure, and a deflated member to the inflater's.
-    if not native:
-        monkeypatch.setattr(saleae_binary, "_native_v3", None)
+def test_a_window_of_a_one_block_channel_peaks_within_the_guard(tmp_path, compress):
+    # One block holds the whole channel: the window decode must not read it whole, and a
+    # deflated member is held to the inflater's figure.
     rng = np.random.default_rng(5)
     ce = np.cumsum(rng.integers(10, 12, 1_000_000)).astype(np.uint64)
     de = np.cumsum(rng.integers(30, 36, 300_000)).astype(np.uint64)
-    path = _write_sal(tmp_path / "c.sal", [saleae_binary.build_channel_v3(False, ce),
-                                           saleae_binary.build_channel_v3(False, de)],
+    end = max(int(ce[-1]), int(de[-1])) + 1
+    path = _write_sal(tmp_path / "c.sal", [saleae_binary.build_channel_v3(False, ce,
+                                                                          capture_end=end),
+                                           saleae_binary.build_channel_v3(False, de,
+                                                                          capture_end=end)],
                       compress=compress)
     model = saleae_sal.window_model(path, [0, 1])
     span = model.span_samples
@@ -552,18 +631,18 @@ def test_the_probe_prices_a_busy_window_as_the_loader_does(tmp_path):
 
 
 def test_a_block_index_charges_at_least_the_blocks_a_window_overlaps(monkeypatch):
-    monkeypatch.setattr(saleae_sal, "_INDEX_BUCKETS", 4)    # merged many times over
+    monkeypatch.setattr(saleae_v3, "_INDEX_BUCKETS", 4)    # merged many times over
     rng = np.random.default_rng(11)
     spans = rng.integers(0, 50, 1_000)                      # zero-length blocks too
     ends = np.cumsum(spans)
     nbytes = rng.integers(0, 300, 1_000)
     starts = np.concatenate(([0], ends[:-1]))
-    idx = saleae_sal._BlockIndex()
-    exact = saleae_sal._BlockIndex()
+    idx = saleae_v3.BlockIndex()
+    exact = saleae_v3.BlockIndex()
     for e, c in zip(ends, nbytes):
         idx.add(int(e), int(c))
     idx.finish()
-    monkeypatch.setattr(saleae_sal, "_INDEX_BUCKETS", 1 << 12)
+    monkeypatch.setattr(saleae_v3, "_INDEX_BUCKETS", 1 << 12)
     for e, c in zip(ends, nbytes):
         exact.add(int(e), int(c))
     exact.finish()

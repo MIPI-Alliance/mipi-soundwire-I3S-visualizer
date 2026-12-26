@@ -133,10 +133,7 @@ def _region_rows(session) -> List[Row]:
     dlv = bool(getattr(session, "is_dlv", False))
     clk_div = 1.0 if dlv else 2.0
     clk_label = "Recovered clock" if dlv else "Clock"
-    try:
-        stats = session.section_ui_stats() or []
-    except Exception:  # noqa: BLE001 - fall back to the whole-capture figures
-        stats = []
+    stats = session.section_ui_stats() or []
     if len(stats) > 1:
         for st in stats:
             ui_ns = float(st.get("ui_ns", 0.0))
@@ -350,7 +347,6 @@ def _data_port_rows(session, store) -> List[Row]:
     rows: List[Row] = []
     sr = session.sample_rate_hz or 1
     ssp_by_dev = _ssp_samples_by_device(session.commands)
-    store = store if store is not None else session.audio_store()
     for dev, dp in store.streams():
         chs = store.channels(dev, dp)
         rate = store.native_rate(dev, dp)        # on-bus rate, not the 48 kHz playback decimation
@@ -433,7 +429,6 @@ def _device_rows(session, store) -> List[Row]:
 
     commands = list(session.commands)
     names = getattr(session, "device_names", None) or {}
-    store = store if store is not None else session.audio_store()
     ports: dict = {}
     for dev, dp in store.streams():
         ports.setdefault(int(dev), []).append(int(dp))
@@ -520,9 +515,10 @@ def _device_rows(session, store) -> List[Row]:
 def capture_measurements(session, store=None) -> List[Row]:
     """The full Statistics table: six ordered, collapsible sections (Link Control,
     Regions, Commands, Devices, Peripheral Reports, Data Ports), each led by a
-    ``(title, "", "header")`` row. Pass the already-built AudioStore as `store` to avoid
-    rebuilding it here, on the GUI thread."""
+    ``(title, "", "header")`` row. Every section reads one AudioStore: `store` when given,
+    otherwise the Session's (`audio_store`)."""
     rows: List[Row] = []
+    store = store if store is not None else session.audio_store()
 
     def section(title: str, body: List[Row]) -> None:
         if body:

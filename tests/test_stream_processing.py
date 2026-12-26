@@ -1,13 +1,16 @@
 """Per-stream Filter & Gain (DC blocker, high-pass, gain) in the audio store: what is applied, what it reaches, and
 that Revert gives back the decoded samples exactly."""
+import gc
 import os
 import tempfile
 
 import numpy as np
 import pytest
 import wav_reader
+from audio_streams import one_row_each
 
 from swi3s_studio.dsp import filters
+from swi3s_studio.store.arrays import Arrays
 from swi3s_studio.store.audio_store import AudioStore, StreamProcessing, full_scale
 
 RATE = 48_000.0
@@ -36,7 +39,7 @@ def _store(signals, bits=16, mmap_dir=None, other=True, rate=RATE, capture_rate_
         add(3, 0, 0, signals[0])
         rates[(3, 0)] = RATE
     cols = {k: np.concatenate(v) for k, v in cols.items()}
-    return AudioStore.from_audio_columns(cols, rates, mmap_dir=mmap_dir,
+    return AudioStore.from_audio_columns(one_row_each(cols), rates, arrays=None if mmap_dir is None else Arrays(mmap_dir),
                                          capture_rate_hz=capture_rate_hz)
 
 
@@ -175,15 +178,16 @@ def test_full_scale_follows_the_sample_width():
 @pytest.mark.platform                                    # only Windows refuses to delete an open map
 def test_a_memory_mapped_store_reverts_and_closes():
     with tempfile.TemporaryDirectory() as d:
-        store = _store([_tone()], mmap_dir=d)
+        folder = tempfile.mkdtemp(dir=d)
+        store = _store([_tone()], mmap_dir=folder)
         decoded = np.array(store.samples(1, 2, 0))
         store.set_processing(1, 2, StreamProcessing(highpass_hz=20.0))
         store.set_processing(1, 2, None)
         np.testing.assert_array_equal(store.samples(1, 2, 0), decoded)
         store.set_processing(1, 2, StreamProcessing(gain_db=1.0))
         store.close()
-        for name in os.listdir(d):
-            os.remove(os.path.join(d, name))             # every handle was released
+        gc.collect()
+        assert not os.path.exists(folder)                 # every file was released
 
 
 def test_the_setting_round_trips_and_a_bad_one_is_refused():
@@ -308,3 +312,105 @@ def test_a_setting_that_only_allows_clipping_is_kept_and_leaves_the_samples():
     assert store.processing(1, 2) is None and store.setting(1, 2) == only
     store.set_processing(1, 2, StreamProcessing())
     assert store.setting(1, 2) is None
+
+
+# ---- the setting's domain: the type admits only what every stage can apply ----
+
+_FIELDS = ("gain_db", "highpass_hz", "allow_clipping", "dc_block")
+
+
+def _admitted(field, v) -> bool:
+    """The domain, stated apart from the code: gain −100…100 dB, corner None or a finite
+    number ≥ MIN_CUTOFF_HZ, a flag true/false/0/1 (JSON numbers only for the two numbers)."""
+    import math
+    if field in ("allow_clipping", "dc_block"):
+        return isinstance(v, bool) or (type(v) is int and v in (0, 1))
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return field == "highpass_hz" and v is None
+    if field == "gain_db":
+        return -StreamProcessing.GAIN_LIMIT_DB <= v <= StreamProcessing.GAIN_LIMIT_DB
+    return math.isfinite(v) and v >= filters.MIN_CUTOFF_HZ
+
+
+def _as_read(field, v):
+    if v is None:
+        return None
+    return bool(v) if field in ("allow_clipping", "dc_block") else float(v)
+
+
+@pytest.mark.parametrize("field", _FIELDS)
+def test_from_json_never_raises(field):
+    """Every hostile number literal in every field, spliced as text and read as a workspace
+    reads it: a setting inside the domain holding the value read, or None."""
+    import hostile_values as hv
+
+    from swi3s_studio import untrusted
+    wrong = []
+    for literal, name in hv.NUMBERS:
+        doc, _ = untrusted.loads(hv.splice({field: 0}, field, literal),
+                                 source="t", max_chars=1 << 20)
+        try:
+            got = StreamProcessing.from_json(doc)
+        except Exception as exc:                       # noqa: BLE001 - the point under test
+            wrong.append((name, type(exc).__name__))
+            continue
+        want = _admitted(field, doc[field])
+        if (got is not None) != want or (got is not None and getattr(got, field) != _as_read(field, doc[field])):
+            wrong.append((name, got))
+    assert not wrong
+
+
+_EDGES = [dict(gain_db=g, highpass_hz=h, dc_block=dc)
+          for g in (-100.0, 0.0, 100.0) for h in (None, 1.0, 20.0, 1e6, 1e300)
+          for dc in (False, True)]
+
+
+@pytest.mark.parametrize("kw", _EDGES, ids=lambda kw: f"{kw['gain_db']:g}dB-"
+                         f"{kw['highpass_hz']}-dc{int(kw['dc_block'])}")
+def test_every_stage_safe_for_every_admitted_setting(kw):
+    """Describe, the saved round trip, apply and the peak take every setting the type admits,
+    the domain's ends and a corner far above any stream's maximum included."""
+    proc = StreamProcessing(**kw)
+    assert isinstance(proc.describe(), str)
+    assert StreamProcessing.from_json(proc.to_json()) == proc
+    store = _store([_tone(n=4801)])
+    store.set_processing(1, 2, proc)
+    out = np.asarray(store.samples(1, 2, 0))
+    fs = full_scale(16)
+    assert out.min() >= -fs and out.max() <= fs - 1
+    store.peak_db(1, 2, highpass_hz=kw["highpass_hz"], dc_block=kw["dc_block"])
+
+
+@pytest.mark.parametrize("kw", [
+    dict(gain_db=float("nan")), dict(gain_db=float("inf")), dict(gain_db=-float("inf")),
+    dict(gain_db=100.0001), dict(gain_db=-100.0001), dict(gain_db=6200.0), dict(gain_db=1e308),
+    dict(highpass_hz=0.5), dict(highpass_hz=0.0), dict(highpass_hz=-20.0),
+    dict(highpass_hz=float("nan")), dict(highpass_hz=float("inf"))], ids=str)
+def test_constructor_refuses_outside_domain(kw):
+    with pytest.raises(ValueError, match=next(iter(kw))):
+        StreamProcessing(**kw)
+
+
+def _domains():
+    """The setting's limit table: (field, lo, hi), hi None for no upper end."""
+    lim = int(StreamProcessing.GAIN_LIMIT_DB)
+    return [("gain_db", -lim, lim), ("highpass_hz", int(filters.MIN_CUTOFF_HZ), None)]
+
+
+@pytest.mark.parametrize("field, lo, hi", _domains())
+def test_the_setting_reads_and_constructs_its_limit_table(field, lo, hi):
+    """The boundary harness over the setting's domain: each point inside reads as itself and
+    constructs; each point outside reads as None and does not construct, and each value of
+    another type reads as None."""
+    import boundary
+    top = hi if hi is not None else 2 ** 63
+    for v in boundary.inside(lo, top):
+        assert getattr(StreamProcessing.from_json({field: v}), field) == float(v)
+        StreamProcessing(**{field: float(v)})
+    for v in [p for p in boundary.outside(lo, top) if hi is not None or p < lo]:
+        assert StreamProcessing.from_json({field: v}) is None, v
+        with pytest.raises(ValueError, match=field):
+            StreamProcessing(**{field: float(v)})
+    for v in boundary.WRONG_TYPES:              # a float is a number's own type here
+        if not isinstance(v, float) and not (field == "highpass_hz" and v is None):
+            assert StreamProcessing.from_json({field: v}) is None, v

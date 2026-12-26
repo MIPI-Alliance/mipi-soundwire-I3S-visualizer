@@ -50,9 +50,9 @@ over no other span of its chain; where none of those is free, at the nearest fre
 grid over or under its line, with a leader whose last piece points at its line at its middle
 and ends, straight over or under that point where it can, in an arrowhead a clear gap short of
 the line (`_leader_gap`), its head clear of the other leaders' heads, the leader crossing none
-of them; where a spot allows, the leader crosses no other leader, and where one allows that,
-the head is clear of every line and the leader crosses none but a guide, a rail or a level
-line. A
+of them, and where a spot allows, the head clear of every line and the leader crossing none but
+a guide, a rail or a level line. No leader crosses another, but that of a label with no spot
+whose leader crosses none. A
 level line's label over or under its line near its point, beside the line's ends, further
 along the line, one label further off, then the grid. A row's name sits at the left over the
 row's highest level, else where a level's label would.
@@ -90,6 +90,7 @@ _LANE_H = 3.9         # from the first chain's line to the second's, at least (`
 _LANE_GAP = 0.45      # between a chain's line and the labels beside it, at least (`_gap`)
 _LANE_ROOM = 0.45     # between the labels beside a chain and the rows or the axis, at least
 _BACK = 0.55          # a span that runs back, under its chain's line
+_TIER_MORE = 3        # tiers a chain lane takes beyond `_tiers`' for crossing leaders, at most
 _BESIDE = 0.1         # a span's label beside it, past the clearance (`_pad`) from its end
 _EDGE_PAD = 0.6       # a level line, past its edge's ramp at each end
 _EDGE_MIN = 1.0       # and at least this far each side of its point
@@ -103,9 +104,11 @@ NOT_COVERED = "The whole-inequality view does not cover this inequality."
 
 @dataclass
 class WholePanel(Panel):
-    """A panel of one inequality drawn whole: its chains, and its heading's numbers."""
+    """A panel of one inequality drawn whole: its chains, its heading's numbers (`caption`)
+    and the margin they sum to, coloured at paint (`InequalityDiagram._heading`)."""
     whole: Optional[WholeView] = None
     caption: str = ""
+    margin_ns: float = 0.0
 
 
 def refusal(sections: list[DiagramSection]) -> str:
@@ -133,18 +136,15 @@ def margin_text(margin_ns: float) -> str:
     return f"margin {td._signed_ns(margin_ns)} ns"
 
 
-def caption(terms, margin_ns: float) -> str:
+def caption(terms) -> str:
     """A column's numbers: each term's own value with its operator, a negative one in
-    parentheses as the substitution row writes it (`− (−3.00)`), then the margin
-    (`margin_text`) in its colour."""
+    parentheses as the substitution row writes it (`− (−3.00)`)."""
     out = []
     for i, t in enumerate(terms):
         op = ("" if t.op == "+" else "−") if i == 0 else (" + " if t.op == "+" else " − ")
         own = t.value_ns if t.op == "+" else -t.value_ns
         out.append(op + (f"{abs(own):.2f}" if round(own, 2) >= 0 else f"(−{abs(own):.2f})"))
-    colour = td._margin_colour(margin_ns)
-    return ("".join(out) + f" = <b><span style='color:{colour.name()}'>"
-            f"{margin_text(margin_ns)}</span></b>")
+    return "".join(out)
 
 
 def _corner(s: DiagramSection) -> str:
@@ -200,9 +200,16 @@ class InequalityDiagram(TimingDiagram):
         # Each panel layout's tiers of chain labels (`_tiers`), by panel, frame, line height
         # and font; cleared by `restyle`.
         self._tier_cache: dict[tuple, tuple[int, int]] = {}
+        # The tiers each panel layout's chain lanes take beyond `_tiers`' (`_crossed`), those
+        # of the row height `_row_floor` found; those each row height its search tried took;
+        # and the lanes whose label's leader crossed another in the layout being laid out.
+        self._tier_more: dict[tuple, list[int]] = {}
+        self._tier_at: dict[float, dict[tuple, list[int]]] = {}
+        self._lane_crossed: set[tuple[tuple, int]] = set()
 
     def _forget_layout(self) -> None:
         self._tier_cache.clear()
+        self._tier_more.clear()
         super()._forget_layout()
 
     # --- state ------------------------------------------------------------------------
@@ -226,6 +233,7 @@ class InequalityDiagram(TimingDiagram):
             self.panels = new
             self._spots.clear()
             self._tier_cache.clear()
+            self._tier_more.clear()
         self._relayout()
         self._emit_exportable()
 
@@ -244,7 +252,7 @@ class InequalityDiagram(TimingDiagram):
         spans = [sp for c in w.chains for sp in c.spans]
         return WholePanel(s.title, "", tl, spans, [sp.label for sp in spans],
                           _rows_at(tl, w), (0.0, 1.0), column=col, whole=w,
-                          caption=caption(s.terms, tl.margin_ns))
+                          caption=caption(s.terms), margin_ns=tl.margin_ns)
 
     @staticmethod
     def _share_window(pns: list[Panel]) -> None:
@@ -283,7 +291,9 @@ class InequalityDiagram(TimingDiagram):
     # --- geometry ---------------------------------------------------------------------
     def _heading(self, pn: Panel) -> str:
         if isinstance(pn, WholePanel) and pn.timeline is not None:
-            return f"<b>{pn.title}</b>&nbsp;&nbsp; {pn.caption}"
+            colour = td._margin_colour(pn.margin_ns).name()
+            return (f"<b>{pn.title}</b>&nbsp;&nbsp; {pn.caption} = <b><span style='color:"
+                    f"{colour}'>{margin_text(pn.margin_ns)}</span></b>")
         return super()._heading(pn)
 
     def _mark_lines(self, pn: Panel) -> float:
@@ -329,7 +339,7 @@ class InequalityDiagram(TimingDiagram):
         if pn.timeline is None:
             return 0.0
         top, bottom = self._lanes(pn)
-        return (top + self._lane_h(pn) + td._AXIS_H * self._lh() + bottom
+        return (top + self._lane_h(pn) + self._axis_band(-0.2 * self._lh()) + bottom
                 + len(pn.rows) * row_h + self._row_pad(pn, row_h))
 
     def _row_steps(self) -> tuple[float, ...]:
@@ -688,7 +698,7 @@ class InequalityDiagram(TimingDiagram):
         of the labels laid before it, a tier more on its side where none is, as `_put` places
         it; a label with no place clear of the guides takes none, as `_chain_spots` sends it
         to the grid with a leader. At least one each. Kept per panel layout."""
-        key = (id(pn), self._frame, self._lh(), self._body_font().key())
+        key = self._tier_key(pn)
         if key in self._tier_cache:
             return self._tier_cache[key]
         font, gap = self._text_font("span"), 2.0 * self._pad() * self._lh()
@@ -727,11 +737,62 @@ class InequalityDiagram(TimingDiagram):
             if place in ("over", "under"):
                 i = 0 if place == "over" else 1
                 most[i] = max(most[i], j + 1)
-        got = (most[0], most[1])
+        more = self._tier_more.get(key, [0, 0])
+        got = (most[0] + more[0], most[1] + more[1])
         if len(self._tier_cache) > 256:
             self._tier_cache.clear()
         self._tier_cache[key] = got
         return got
+
+    def _tier_key(self, pn: WholePanel) -> tuple:
+        """A panel layout's key for its tiers (`_tiers`)."""
+        return (id(pn), self._frame, self._lh(), self._body_font().key())
+
+    def _crossed(self, lane) -> None:
+        """A leader crossing counts as a label with no free spot only where taller rows can
+        free it: a chain label's gives its lane one more tier, up to `_TIER_MORE`
+        (`_lay_out_unseen`), and once its lane has them counts nothing, as the rows' height
+        does not move a chain label; any other label's counts as one with no free spot."""
+        if lane is None:
+            super()._crossed(lane)
+        else:
+            self._lane_crossed.add(lane)
+
+    def _floor_search(self, lh: float) -> float:
+        """`TimingDiagram._floor_search`, each search starting with no further tiers and
+        ending with those the row height it found took (`_tier_at`)."""
+        self._set_tier_more({})
+        self._tier_at = {}
+        floor = super()._floor_search(lh)
+        self._set_tier_more(self._tier_at.get(floor, {}))
+        return floor
+
+    def _set_tier_more(self, more: dict[tuple, list[int]]) -> None:
+        self._tier_more = {key: list(v) for key, v in more.items()}
+        self._tier_cache.clear()
+
+    def _lay_out_unseen(self, row_h: float) -> None:
+        """`TimingDiagram._lay_out_unseen`, laid out again while a chain lane takes a further
+        tier (`_crossed`), each time searching every panel whose lanes changed afresh
+        (`_lane_key`); the tiers taken are kept as `row_h`'s (`_tier_at`)."""
+        while True:
+            self._lane_crossed.clear()
+            super()._lay_out_unseen(row_h)
+            grow = [(key, side) for key, side in self._lane_crossed
+                    if self._tier_more.get(key, [0, 0])[side] < _TIER_MORE]
+            if not grow:
+                self._tier_at[row_h] = {key: list(v) for key, v in self._tier_more.items()}
+                return
+            for key, side in grow:
+                self._tier_more.setdefault(key, [0, 0])[side] += 1
+                self._tier_cache.pop(key, None)
+
+    def _lane_key(self, pn: Panel) -> tuple:
+        """The tiers of chain labels of `pn` and its peers (`_tiers`, `_level`), which set its
+        lanes and its labels' places."""
+        if not isinstance(pn, WholePanel) or pn.whole is None:
+            return ()
+        return tuple(self._level(pn, self._tiers))
 
     def _guide_xs(self, pn: WholePanel) -> dict[str, list[float]]:
         """The x of each guide that runs through each place of chain labels (`_slots`), a
@@ -779,7 +840,7 @@ class InequalityDiagram(TimingDiagram):
                 self._span_line(p, x0, x1, y, colour)
             job = partial(self._put, p, html, font, colour,
                           partial(self._chain_spots, label, labels, y, lane_y,
-                                  self._drops(pn), tiers), head=True)
+                                  self._drops(pn), tiers), head=True, lane=(self._tier_key(pn), k))
             if sp is w.margin:                  # the margin's label takes the first spot
                 self._pending.insert(0, job)
             else:

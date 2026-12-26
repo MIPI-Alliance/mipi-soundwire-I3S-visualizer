@@ -16,6 +16,7 @@ import warnings
 
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.import_notes import ImportIssueWarning
 
@@ -72,7 +73,7 @@ def _csv(tmpdir, **over):
 def _data_cols(path, rows):
     """{row: [columns carrying DATA]} for the single enabled DP, via the C++ core."""
     out = {}
-    for c in swi3score.grid_from_csv(path, rows):
+    for c in swi3score.grid_from_config(text_of(path), rows):
         if c["is_cds"] or c["dp"] < 0:
             continue
         if _SLOT[c["slot"]] == "Data":

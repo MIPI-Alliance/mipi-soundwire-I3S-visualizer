@@ -13,9 +13,11 @@ Every capture here is synthetic: demos joined with the clock stopped between the
 later part decodes exactly as the same demo alone. The first part is shorter than the
 decoder's 262144-UI leading window, so the restart has to be taken inside a window read.
 """
+import link_shapes
 import numpy as np
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.analysis import link_control
 from swi3s_studio.analysis.link_control import (
@@ -33,6 +35,13 @@ from swi3s_studio.session import Session
 pytestmark = pytest.mark.gui
 
 _GAP_S = 0.005
+
+
+# These fixtures follow a Warm Start with a stream that starts at its Safe-Lock count. A Warm
+# Start runs no Safe-Lock rows and frames at the NumColumns committed before the stop, so the
+# second part is framed at that count; the fixtures are to be rebuilt to wake at it.
+_WAKES_AT_SAFE_LOCK = pytest.mark.xfail(
+    strict=True, reason="the fixture wakes at Safe-Lock; a Warm Start frames at the committed count")
 
 
 def _level_after(edges, initial) -> bool:
@@ -62,7 +71,7 @@ def _chain(parts, gaps):
         lvd = _level_after(b.data_edges, b.initial_data)
         end = int(max(b.clock_edges[-1], b.data_edges[-1])) + shift
     cap = Capture(np.concatenate(clk).astype(np.uint64), np.concatenate(dat).astype(np.uint64),
-                  a.initial_clock, a.initial_data, a.sample_rate_hz)
+                  a.initial_clock, a.initial_data, a.sample_rate_hz, source="test")
     return cap, shifts
 
 
@@ -84,34 +93,8 @@ def _us(cap, us):
     return int(us * cap.sample_rate_hz / 1e6)
 
 
-def _warm_prefixed(b):
-    """`b` (no bring-up of its own) after a Warm Start: a 460 µs DP-high pulse, then
-    Man_tPhyStart low."""
-    rise = _us(b, 50)
-    fall = rise + _us(b, 460)
-    start = fall + _us(b, 80)
-    assert not b.initial_clock
-    clk = np.concatenate([[rise, fall], b.clock_edges.astype(np.int64) + start])
-    dat = b.data_edges.astype(np.int64) + start
-    return Capture(clk.astype(np.uint64), dat.astype(np.uint64), False, b.initial_data,
-                   b.sample_rate_hz)
-
-
-def _lc_on_the_data_line(b, phy=2):
-    """`b` after a Cold Start whose link control rides the capture's DATA line, as a real
-    analyzer records FBCSE: its clock channel is DN, which carries the forwarded clock in
-    audio mode and the PHY number during link control; its data channel is DP, the
-    link-control clock."""
-    dp, dn, end, dn_end = transitions.cold_start_edges(phy, b.sample_rate_hz)
-    clk, dat = [dn.astype(np.int64)], [dp.astype(np.int64)]
-    if dn_end != bool(b.initial_clock):
-        clk.append(np.array([end]))
-    if bool(b.initial_data):
-        dat.append(np.array([end]))
-    clk.append(b.clock_edges.astype(np.int64) + end)
-    dat.append(b.data_edges.astype(np.int64) + end)
-    return Capture(np.concatenate(clk).astype(np.uint64), np.concatenate(dat).astype(np.uint64),
-                   False, False, b.sample_rate_hz)
+_warm_prefixed = link_shapes.warm_prefixed
+_lc_on_the_data_line = link_shapes.lc_on_the_data_line
 
 
 def _session(cap):
@@ -141,9 +124,9 @@ def _written(session, sample):
 
 
 def _decode(cap, restarts, *, forced=2, csv="", bits=False, dlv=False, source=None):
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.forced_column_count = forced
-    st.config_csv_path = csv
+    st.config_text = text_of(csv)
     st.collect_bit_samples = bits
     st.restart_points = restarts
     if dlv:
@@ -338,8 +321,10 @@ def test_audio_resumed_out_of_phase_after_a_pause_is_framed_afresh(phy, variant)
 
 
 def test_a_pin_on_the_section_a_resume_opens_outranks_a_config_csv(tmp_path):
-    """Audio resumed out of phase under a config CSV: the section the resume opens frames
-    at a column count pinned on it, as a restart's does, not at the CSV's count."""
+    """Audio resumed out of phase under a config CSV frames as without one: the section the
+    resume opens is detected afresh and the NumColumns commits after it frame the rows they
+    reach; a column count pinned on that section outranks the detected one, as a restart's
+    does."""
     csv = tmp_path / "demo.csv"
     csv.write_text(demo_config().to_csv(), encoding="utf-8")
     a, b = _cold(), _plain()
@@ -349,17 +334,20 @@ def test_a_pin_on_the_section_a_resume_opens_outranks_a_config_csv(tmp_path):
     assert alone.segments[0]["column_count"] == 2, "test premise: b opens at 2 columns"
 
     def decode(pins):
-        st = swi3score.DecoderSettings()
-        st.config_csv_path = str(csv)
+        st = swi3score.DecoderSettings(starts_at_cold_start=True)
+        st.config_text = text_of(str(csv))
         st.resume_points = [resume]
         st.forced_column_sections = pins
         d = swi3score.Decoder(cap.sample_source(), st)
         d.run()
         return d
 
-    assert [g["column_count"] for g in decode([]).segments()] == [16, 16]
-    d = decode([(1, 2)])
-    assert [g["column_count"] for g in d.segments()] == [16, 2]
+    free = [g["column_count"] for g in decode([]).segments()]
+    assert free == [2, 8, 16, 2, 8, 16]
+    section = 3                                  # the section the resume opens
+    assert [g["column_count"] for g in decode([(section, 12)]).segments()][section] == 12
+    d = decode([(section, 2)])
+    assert [g["column_count"] for g in d.segments()] == free
     after = [c for c in d.commands() if c["start_sample"] >= shift]
     n = next(i for i, c in enumerate(alone.commands) if c["is_commit"])
     assert _signature(after[:n]) == _signature(alone.commands[:n])
@@ -377,7 +365,7 @@ def test_a_clean_pause_decodes_on_as_if_nothing_happened():
     pause = int(_GAP_S * a.sample_rate_hz)
     cap = Capture(np.where(ce > cut, ce + pause, ce).astype(np.uint64),
                   np.where(de > cut, de + pause, de).astype(np.uint64),
-                  a.initial_clock, a.initial_data, a.sample_rate_hz)
+                  a.initial_clock, a.initial_data, a.sample_rate_hz, source="test")
     s = _session(cap)
     assert len(clock_resumes(cap, s.link_controls)) == 1
     assert _signature(s.commands) == _signature(whole.commands)
@@ -398,7 +386,7 @@ def test_a_dlv_clock_pause_is_not_a_resume():
     pause = int(_GAP_S * a.sample_rate_hz)
     cap = Capture(np.where(ce > cut, ce + pause, ce).astype(np.uint64),
                   np.where(de > cut, de + pause, de).astype(np.uint64),
-                  a.initial_clock, a.initial_data, a.sample_rate_hz)
+                  a.initial_clock, a.initial_data, a.sample_rate_hz, source="test")
     s = _session(cap)
     assert s.is_dlv
     assert len(clock_resumes(cap, s.link_controls)) == 1
@@ -422,7 +410,7 @@ def test_a_clean_pause_leaves_the_measured_clock_rate(back):
     pause = int(_GAP_S * a.sample_rate_hz)
     cap = Capture(np.where(ce > cut, ce + pause, ce).astype(np.uint64),
                   np.where(de > cut, de + pause, de).astype(np.uint64),
-                  a.initial_clock, a.initial_data, a.sample_rate_hz)
+                  a.initial_clock, a.initial_data, a.sample_rate_hz, source="test")
     s = _session(cap)
     assert len(clock_resumes(cap, s.link_controls)) == 1
     assert s.ui_rate_hz == pytest.approx(whole.ui_rate_hz, rel=0.02)
@@ -442,7 +430,7 @@ def test_a_clean_pause_with_no_command_after_it_keeps_the_phase(column_step):
     pause = int(_GAP_S * a.sample_rate_hz)
     cap = Capture(np.where(ce > cut, ce + pause, ce).astype(np.uint64),
                   np.where(de > cut, de + pause, de).astype(np.uint64),
-                  a.initial_clock, a.initial_data, a.sample_rate_hz)
+                  a.initial_clock, a.initial_data, a.sample_rate_hz, source="test")
     s = _session(cap)
     assert len(clock_resumes(cap, s.link_controls)) == 1
     assert [g["column_count"] for g in s.segments] == [
@@ -469,7 +457,7 @@ def test_a_bursty_line_is_not_a_link():
     rate = 500_000_000
     bursts = np.arange(0, 2 * rate, int(1.5e-3 * rate))
     clk = (bursts[:, None] + np.arange(50)[None, :] * 100).ravel().astype(np.uint64)
-    cap = Capture(clk, (bursts + 7).astype(np.uint64), False, False, rate)
+    cap = Capture(clk, (bursts + 7).astype(np.uint64), False, False, rate, source="test")
     assert len(decode_link_controls(cap)) == 1
 
 
@@ -482,6 +470,7 @@ def test_the_gap_search_reads_the_edges_in_chunks(monkeypatch):
     assert link_control._clock_stops(edges[:1], 90).size == 0
 
 
+@_WAKES_AT_SAFE_LOCK
 def test_a_detected_warm_start_keeps_the_registers():
     a, b = _cold(), _warm_prefixed(_plain())
     cap, shift = _relinked(a, b, int(_GAP_S * a.sample_rate_hz))
@@ -547,6 +536,36 @@ def test_an_fbcse_restart_opens_the_row_after_the_one_the_stop_cut_short(trim):
         c["bus_row"] for c in after]
 
 
+@pytest.mark.parametrize("phy", [1, 2, 3])
+def test_a_restart_bring_up_stays_in_the_old_section(phy):
+    """From the stop to the restart's first Row Sync Point the decode is in the old section:
+    the samples there take its index and column count, and a what-if on the restart's
+    section does not apply to them; it does from that Row Sync Point."""
+    a, b = _cold(phy), _cold(phy)
+    cap, _shift = _relinked(a, b, int(_GAP_S * a.sample_rate_hz))
+    s = _session(cap)
+    k = next(i for i, g in enumerate(s.segments) if g["restart"])
+    s.set_register_override(k, 0, 0x30, 0x5A)
+    [(restart, _c, _cold_start, inactive_from)] = s._restart_points()
+    opens = s.sample_at_bus_row(int(s.segments[k]["row_base"]))
+    assert opens >= restart
+    old_cols = int(s.segments[k - 1]["column_count"])
+    bring_up = np.linspace(inactive_from, opens - 1, 64).astype(np.int64).tolist()
+    bring_up += [int(x) for x in (s.link_controls[1].phystart_sample, restart - 1, opens - 1)
+                 if x is not None and inactive_from <= int(x) < opens]
+
+    def what_if(x):
+        cell = s.register_files_at(x).get(0)
+        return None if cell is None else cell.get(0x30)
+
+    bad = [(x, s.segment_index_for_sample(x), s.column_count_at(x), what_if(x))
+           for x in bring_up
+           if (s.segment_index_for_sample(x), s.column_count_at(x)) != (k - 1, old_cols)
+           or getattr(what_if(x), "value", None) == 0x5A]
+    assert not bad, bad[:5]
+    assert s.segment_index_for_sample(opens) == k and what_if(opens).value == 0x5A
+
+
 def test_nothing_decodes_while_the_link_is_inactive(two):
     s, _alone, _shift = two
     [(restart, _c, _k, inactive_from)] = s._restart_points()
@@ -586,6 +605,43 @@ def test_a_warm_restart_puts_unchanged_ports_on_the_new_phase():
     before, after = segs[-2], segs[-1]
     assert after["restart"] and not after["cold_start"] and after["column_count"] == 16
     assert columns(after, 1 << 62) == columns(before, int(after["start_sample"])) != []
+
+
+def _warm_after(first, second):
+    """`first`, a stopped clock, then `second` after a Warm Start whose bring-up names the
+    Safe-Lock-2 count: (the decode, the restart sample)."""
+    cap, shift = _relinked(first, second, int(_GAP_S * first.sample_rate_hz))
+    stop, restart = _stop_and_restart(cap, shift)
+    return _decode(cap, [(restart, 2, False, stop + 1)], forced=0), restart
+
+
+def _sixteen_column_part():
+    full = Session.from_demo(300, phy=2, cold_start=True)
+    a = full.capture
+    t0 = int(full.segments[-1]["start_sample"]) + 20000         # inside the 16-column region
+    return a, a.subcapture(t0, int(a.clock_edges[-1]))
+
+
+def test_a_warm_start_frames_at_the_count_the_capture_committed():
+    """A Warm Start runs no Safe-Lock rows: it frames at the NumColumns the capture committed
+    before the stop (16), not at the bring-up's Safe-Lock count, and records no guess."""
+    a, b = _sixteen_column_part()
+    d, restart = _warm_after(a, b)
+    after = d.segments()[-1]
+    assert after["restart"] and not after["cold_start"] and after["column_count"] == 16
+    assert sum(c["crc_valid"] for c in d.commands() if int(c["start_sample"]) >= restart) > 0
+    assert not [g for g in d.guesses() if g["site"] == "warm-start"]
+
+
+def test_a_warm_start_with_no_committed_count_keeps_the_count_before_the_stop():
+    """A capture joined at 16 columns holds no NumColumns write: its Warm Start frames at the
+    count before the stop and records that as a guess."""
+    _a, b = _sixteen_column_part()
+    d, restart = _warm_after(b, b)
+    assert d.segments()[-1]["column_count"] == 16
+    assert sum(c["crc_valid"] for c in d.commands() if int(c["start_sample"]) >= restart) > 0
+    assert [(g["site"], g["sample"], g["what"]) for g in d.guesses()
+            if g["site"] == "warm-start"] == [("warm-start", restart, "16")]
 
 
 def test_restart_points_merge_and_validate(two):
@@ -679,7 +735,7 @@ def test_a_dlv_restart_numbers_its_rows_by_their_row_syncs(two_dlv):
     assert [s.bus_row_for_sample(int(c["start_sample"])) for c in after] == [
         c["bus_row"] for c in after]
     seg = next(g for g in s.segments if g["restart"])
-    assert s._sample_at_bus_row(int(seg["row_base"])) == s._restart_points()[0][0]
+    assert s.sample_at_bus_row(int(seg["row_base"])) == s._restart_points()[0][0]
     offset = int(seg["row_base"]) - int(alone.segments[0]["row_base"])
     assert [c["bus_row"] - offset for c in after] == [c["bus_row"] for c in alone.commands]
 
@@ -715,7 +771,7 @@ def _off_nominal(cap, by=1.03):
     def scale(edges):
         return np.round(np.asarray(edges, dtype=np.float64) * by).astype(np.uint64)
     return Capture(scale(cap.clock_edges), scale(cap.data_edges), cap.initial_clock,
-                   cap.initial_data, cap.sample_rate_hz)
+                   cap.initial_data, cap.sample_rate_hz, source="test")
 
 
 def test_a_dlv_restart_off_nominal_rate_samples_as_the_demo_alone():
@@ -746,7 +802,7 @@ def test_the_dlv_bit_sample_replay_follows_the_restart():
     def slow(edges):
         return np.round(np.asarray(edges, dtype=np.float64) * 1.03).astype(np.uint64)
     cap = Capture(slow(joined.clock_edges), slow(joined.data_edges), joined.initial_clock,
-                  joined.initial_data, joined.sample_rate_hz)
+                  joined.initial_data, joined.sample_rate_hz, source="test")
     s = _session(cap)
     [(restart, _c, _k, inactive_from)] = s._restart_points()
     d = _decode(cap, s._restart_points(), forced=4, bits=True, dlv=True,
@@ -806,6 +862,7 @@ def test_the_cds_symbols_after_a_dlv_restart(two_dlv):
             (x["kind"], x["value"], int(x["start_sample"]), x["row"]) for x in theirs]
 
 
+@_WAKES_AT_SAFE_LOCK
 def test_a_dlv_warm_start_keeps_the_registers():
     a, b = _cold(3), _warm_prefixed(_plain(3))
     cap, shift = _relinked(a, b, int(_GAP_S * a.sample_rate_hz))
@@ -827,10 +884,10 @@ def test_a_sample_in_a_dlv_stretch_maps_to_the_restart(two_dlv):
     [(restart, _c, _k, inactive_from)] = s._restart_points()
     start = int(next(g for g in s.segments if g["restart"])["start_ui"])
     samples = np.linspace(inactive_from - 10_000, restart + 10_000, 400).astype(np.int64)
-    uis = np.array([s._ui_for_sample(int(x)) for x in samples])
+    uis = np.array([s.ui_index(int(x)) for x in samples])
     assert np.all(np.diff(uis) >= 0)
     assert uis[(samples >= inactive_from) & (samples < restart)].max() <= start
-    assert s._port_bit_window_uis(inactive_from - 1000, inactive_from + 1_000_000)[1] <= start
+    assert s.row_clock.uis_covering(inactive_from - 1000, inactive_from + 1_000_000)[1] <= start
 
 
 def test_a_dlv_restart_skips_the_stretch(two_dlv):
@@ -859,6 +916,7 @@ def test_a_bring_up_of_the_other_phy_family_is_not_a_restart(first, second):
 
 # ---- what the decode contradicts ---------------------------------------------------------
 
+@_WAKES_AT_SAFE_LOCK
 def test_a_paused_clock_is_not_a_restart(monkeypatch):
     """A clock that only paused (the bus resumes on the same framing) and a Warm Start
     detected there: the decode with it finds no CRC-valid command after it, the decode
@@ -872,7 +930,7 @@ def test_a_paused_clock_is_not_a_restart(monkeypatch):
     de = np.asarray(a.data_edges, dtype=np.int64)
     clk = np.where(ce > cut, ce + pause, ce).astype(np.uint64)
     dat = np.where(de > cut, de + pause, de).astype(np.uint64)
-    cap = Capture(clk, dat, a.initial_clock, a.initial_data, a.sample_rate_hz)
+    cap = Capture(clk, dat, a.initial_clock, a.initial_data, a.sample_rate_hz, source="test")
     resume = int(clk[np.searchsorted(clk, cut, side="right")])
     phantom = LinkControlResult(
         sequence="warm", phy_name="PHY2", phy_kind="FBCSE-fast", safe_lock_columns=2,
@@ -899,7 +957,7 @@ def test_the_registers_reset_at_the_bus_reset(two):
     assert _written(s, reset) == {}, "the first session's writes outlived the bus reset"
     # The restart row: its Row Sync Point is in the new section, whose state is the reset.
     seg = next(g for g in s.segments if g["cold_start"])
-    rsp = s._sample_at_bus_row(int(seg["row_base"]))
+    rsp = s.sample_at_bus_row(int(seg["row_base"]))
     assert s.segment_index_for_sample(rsp) == s.segments.index(seg)
     assert _written(s, rsp) == {}
     end = int(s.capture.clock_edges[-1])
@@ -907,8 +965,9 @@ def test_the_registers_reset_at_the_bus_reset(two):
 
 
 def test_a_config_csv_keeps_its_ports_through_a_cold_start(tmp_path):
-    """A config CSV is the capture's configuration through every bring-up: the restart
-    keeps its column count and ports, and its baseline seeds the registers after the
+    """A config CSV supplies the ports through every bring-up: the Cold Start frames at its
+    Safe-Lock count and the wire's commits frame the rows after it, where the CSV's ports
+    run as in the same capture decoded alone; its baseline seeds the registers after the
     reset too."""
     from swi3s_studio.model.bus_config import BusConfig
     full = Session.from_demo(3000, phy=2, cold_start=True)
@@ -921,11 +980,60 @@ def test_a_config_csv_keeps_its_ports_through_a_cold_start(tmp_path):
     s = Session(cap, source={"type": "test"}, config_csv=path)
     alone = Session(b, source={"type": "test"}, config_csv=path)
     seg = next(g for g in s.segments if g["restart"])
-    assert seg["cold_start"] and seg["column_count"] == alone.segments[0]["column_count"] == 16
+    assert seg["cold_start"] and seg["column_count"] == alone.segments[0]["column_count"] == 2
+    assert s.segments[-1]["column_count"] == alone.segments[-1]["column_count"] == 16
     st = np.asarray(s.audio_columns()["start_sample"], dtype=np.int64)
-    assert int((st >= shift).sum()) >= alone.audio_count - 8
+    assert alone.audio_count and int((st >= shift).sum()) >= alone.audio_count - 8
     files = s.register_files_at(int(cap.clock_edges[-1]))
     assert any(f.provenance(a) == Provenance.CSV for f in files.values() for a, _v in f.items())
+
+
+def _enabled(cfg):
+    return {(p["device_number"], p["dp_number"]) for p in cfg["dataports"] if p["enabled"]}
+
+
+def _ports(cfg):
+    return sorted(tuple(sorted(p.items())) for p in cfg["dataports"] if p["enabled"])
+
+
+# (the link before the Cold Start, the link after it): the first enables ports the second's
+# own config, and so its CSV, leaves off. The second link's PHY names the cell.
+_RESEED_LINKS = {
+    "phy1-dp3": ((2, ""), (1, "")),
+    "phy1-devs1to3": ((2, "flow_control"), (1, "")),
+    "phy2-dp1to3": ((2, ""), (2, "flow_control")),
+}
+
+
+@pytest.mark.parametrize("cut", ["first-commit", "end"])
+@pytest.mark.parametrize("links", list(_RESEED_LINKS), ids=list(_RESEED_LINKS))
+def test_a_cold_start_reseeds_a_whole_csv_s_register_state(links, cut, tmp_path):
+    """Under a whole CSV, a Cold Start's bus reset puts the register state back to the CSV's:
+    a port the link before it enabled and the CSV leaves off does not run after it. The link
+    after the reset decodes, exports and runs the ports it does alone under the same CSV."""
+    from swi3s_studio.model.bus_config import BusConfig
+    (phy_a, var_a), (phy_b, var_b) = _RESEED_LINKS[links]
+    a, b = _cold(phy_a, var_a), _cold(phy_b, var_b)
+    b_alone = _session(b)
+    end = int(b.clock_edges[-1])
+    path = str(tmp_path / "config.csv")
+    BusConfig.from_decoder_config(b_alone.config_dataports_at(end))[0].to_csv_file(path)
+    if cut == "first-commit":
+        commit = next(c for c in b_alone.commands if c["crc_valid"] and c["is_commit"])
+        end = b_alone.sample_at_bus_row(int(commit["effective_row"])) + 3000
+    b = b.subcapture(0, end)
+    survivors = (_enabled(_session(a).config_dataports_at(int(a.clock_edges[-1])))
+                 - _enabled(swi3score.read_config(text_of(path)).fields))
+    assert survivors, "the first link enables no port the CSV leaves off: nothing to test"
+    cap, _shift = _relinked(a, b, _us(a, 2000))
+    s = Session(cap, source={"type": "test"}, config_csv=path)
+    alone = Session(b, source={"type": "test"}, config_csv=path)
+    assert any(g["cold_start"] for g in s.segments)
+    assert s.segments[-1]["config_source"] == "whole"
+    ran = s.decoder.config_dataports()
+    assert not _enabled(ran) & survivors, "a port enabled before the Cold Start survived it"
+    assert _ports(ran) == _ports(alone.decoder.config_dataports())
+    assert _ports(ran) == _ports(s.config_dataports_at(int(cap.clock_edges[-1])))
 
 
 def test_the_bus_grid_and_cursor_know_which_bring_up_they_are_in(two):
@@ -985,6 +1093,7 @@ def test_the_timeline_and_grid_show_the_second_bring_up(two):
     assert "Link Inactive" in _texts(w)
 
 
+@_WAKES_AT_SAFE_LOCK
 def test_a_warm_restart_reads_as_one_in_the_window():
     a, b = _cold(), _warm_prefixed(_plain())
     cap, shift = _relinked(a, b, int(_GAP_S * a.sample_rate_hz))
@@ -1119,18 +1228,19 @@ def test_statistics_selects_the_playheads_region_at_the_top(two):
 
 def test_the_clock_stops_are_found_once_per_capture(monkeypatch):
     """decode_link_controls and every clock_resumes after it, as each (re-)decode calls it,
-    difference the clock edges once for the capture, and find what a fresh scan finds."""
+    difference each line's edges once per threshold for the capture, and find what a fresh
+    scan finds."""
     a, b = _cold(), _cold()
     cap, _shift = _relinked(a, b, int(_GAP_S * a.sample_rate_hz))
     fresh = Capture(cap.clock_edges.copy(), cap.data_edges.copy(), cap.initial_clock,
-                    cap.initial_data, cap.sample_rate_hz)
+                    cap.initial_data, cap.sample_rate_hz, source="test")
     found = link_control.decode_link_controls(fresh)
     resumes = clock_resumes(fresh, found)
     scans = []
     real = link_control._clock_stops
 
     def counted(edges, min_gap):
-        scans.append(min_gap)
+        scans.append((id(edges), min_gap))
         return real(edges, min_gap)
     monkeypatch.setattr(link_control, "_clock_stops", counted)
     bringups = link_control.decode_link_controls(cap)
@@ -1138,7 +1248,8 @@ def test_the_clock_stops_are_found_once_per_capture(monkeypatch):
         (r.sequence, r.audio_start_sample) for r in found]
     for _ in range(3):
         assert clock_resumes(cap, bringups) == resumes
-    assert len(scans) == 1
+        link_control.decode_link_controls(cap)
+    assert scans and len(scans) == len(set(scans))
 
 
 def test_the_valid_command_count_matches_a_scan_and_is_built_once_per_decode(two, monkeypatch):

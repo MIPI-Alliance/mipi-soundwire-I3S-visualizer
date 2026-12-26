@@ -11,14 +11,10 @@ import struct
 
 import numpy as np
 import pytest
+from v3_oracle import decode_v3_deltas
 
 from swi3s_studio.ingest import saleae_binary as sb
-
-try:
-    import swi3score
-    _NATIVE = getattr(swi3score, "decode_saleae_v3_deltas", None)
-except Exception:                                  # pragma: no cover - native optional
-    _NATIVE = None
+from swi3s_studio.ingest import saleae_v3
 
 _INT64_MAX = (1 << 63) - 1
 
@@ -42,15 +38,14 @@ def _reference_code(delta: int) -> bytes:
     return bytes(out)
 
 
-def _reference_blocks(init: int, deltas: np.ndarray, block_size: int,
-                      per_block_level: bool) -> bytes:
+def _reference_blocks(init: int, deltas: np.ndarray, block_size: int) -> bytes:
     step = block_size if block_size and block_size > 0 else max(deltas.size, 1)
     starts = list(range(0, deltas.size, step)) or [0]
     out = bytearray()
     a = 0
     for i in starts:
         chunk = deltas[i:i + step]
-        level = (init ^ (i & 1)) if per_block_level else (init if i == 0 else 0)
+        level = init ^ (i & 1)
         b_end = a + int(chunk.sum())
         body = b"".join(_reference_code(int(d)) for d in chunk.tolist())
         out += struct.pack("<QQHQ", a, b_end, level, len(body))
@@ -84,12 +79,9 @@ def _every_length(n_per_length: int, seed: int, top: int = _INT64_MAX) -> np.nda
 
 
 def _decoded_by_every_decoder(body: bytes) -> list:
-    """The deltas each available decoder reads from `body`; all must agree."""
-    scalar = sb.decode_v3_deltas(body, 0, len(body))
-    array = sb._v3_decode_deltas_np(body, 0, len(body), _chunk=1 << 10).tolist()
-    assert array == scalar
-    if _NATIVE is not None:
-        assert _NATIVE(np.frombuffer(body, np.uint8), 0, len(body)).tolist() == scalar
+    """The deltas the decoder reads from `body`, which the scalar oracle reads too."""
+    scalar = decode_v3_deltas(body, 0, len(body))
+    assert saleae_v3.decode_deltas(np.frombuffer(body, np.uint8)).tolist() == scalar
     return scalar
 
 
@@ -146,25 +138,23 @@ def test_a_run_longer_than_one_encode_pass_is_the_reference_run(monkeypatch):
 
 
 @pytest.mark.parametrize("block_size", [0, 1, 3, 7, 4096])
-@pytest.mark.parametrize("per_block_level", [False, True])
 @pytest.mark.parametrize("init", [0, 1])
-def test_the_block_chain_is_the_reference_chain(block_size, per_block_level, init,
-                                                monkeypatch):
+def test_the_block_chain_is_the_reference_chain(block_size, init, monkeypatch):
     # A small encode pass, so groups of blocks split the deltas at block boundaries.
     monkeypatch.setattr(sb, "_V3_ENCODE_CHUNK", 50)
     d = _every_length(40, seed=5, top=1 << 50)     # block sums stay inside a u64
     for deltas in (d, d[:1], np.zeros(0, dtype=np.int64)):
-        assert (sb._emit_v3_blocks(init, deltas, block_size, per_block_level)
-                == _reference_blocks(init, deltas, block_size, per_block_level))
+        assert (sb._emit_v3_blocks(init, deltas, block_size)
+                == _reference_blocks(init, deltas, block_size))
 
 
 @pytest.mark.parametrize("chunk_size", [0, 1, 2, 1000])
 def test_a_blob_with_one_transition_round_trips(chunk_size):
     for s in (1, 63, 64, 65, 127, 128, 1 << 40):
         blob = sb.build_channel_v3(True, np.array([s], dtype=np.uint64), chunk_size)
-        got = sb.parse_channel_v3(blob)
-        assert got.initial_state is True
-        assert got.transition_samples.tolist() == [s]
+        got = saleae_v3.read_bytes(blob)
+        assert got.level_at_start is True
+        assert got.samples.tolist() == [s]
     with pytest.raises(ValueError, match=">= 1"):     # no gap from capture start
         sb.build_channel_v3(True, np.array([0], dtype=np.uint64), chunk_size)
 
@@ -176,11 +166,11 @@ def test_a_large_capture_round_trips_through_both_writers():
     rng.shuffle(gaps)
     s = np.cumsum(gaps).astype(np.uint64)
     blob = sb.build_channel_v3(False, s, chunk_size=100_000)
-    assert np.array_equal(sb.parse_channel_v3(blob).transition_samples, s)
+    assert np.array_equal(saleae_v3.read_bytes(blob).samples, s)
     end = int(s[-1]) + 17
     blob = sb.build_logic2_channel_v3(True, s, sample_rate_hz=500e6, unix_ms=1, frac_ms=0.5,
                                       capture_end=end)
-    got = sb.parse_channel_v3(blob)
-    assert got.initial_state is True and np.array_equal(got.transition_samples, s)
+    got = saleae_v3.read_bytes(blob)
+    assert got.level_at_start is True and np.array_equal(got.samples, s)
     deltas = np.diff(np.concatenate(([0], s.astype(np.int64), [end])))
-    assert blob[51:] == _reference_blocks(1, deltas, sb.V3_LOGIC_BLOCK_DELTAS, True)
+    assert blob[51:] == _reference_blocks(1, deltas, sb.V3_LOGIC_BLOCK_DELTAS)

@@ -3,7 +3,7 @@
 - A re-decode the memory watchdog stops or the user cancels, or an input the binding
   refuses, or a source or decoder that fails to build, leaves the decode inputs, the source
   and the decode as they were, and a later valid input decodes; the SSP row and whether it
-  was derived from an SSPA are restored too (set_ssp_row, lock_ssp_from_sspa);
+  was derived from an SSPA are restored too (set_ssp_row, the Auto anchor a re-decode derives);
   apply_config_csv also undoes a CSV that does not read, a decode that fails and a stop of
   the SSP re-phase that follows the CSV's decode, and removes the upgrade temp copy it
   made; a constructor that fails, a cancelled one included, removes the upgrade temp copy
@@ -61,24 +61,27 @@
   not parse.
 """
 import copy
-import os
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import swi3score
+from test_config_csv import _past_the_setup
+from test_session_guessed_framing_warning import _noise_capture
 
 import swi3s_studio.session as S
 from swi3s_studio import import_notes
 from swi3s_studio.analysis.link_control import LinkControlResult
 from swi3s_studio.ingest import transitions
 from swi3s_studio.model.bus_config import demo_config
+from swi3s_studio.row_clock import Segment
 from swi3s_studio.session import DecodeCancelled, DecodeMemoryError, Session
 
 
 def _state(s):
     return (copy.deepcopy(s.source), dict(s.forced_column_sections),
             dict(s.scrambler_overrides), dict(s.hub_depths), dict(s.register_overrides),
-            dict(s.csv_sections), s._config_csv, s._csv_seed_key, s._ssp_row)
+            dict(s.csv_sections), s.config_csv, s._csv_seed_key, s.ssp_row, s.ssp_locked_from_sspa)
 
 
 def _stopped(monkeypatch, exc=None):
@@ -120,36 +123,39 @@ def test_a_stopped_re_decode_restores_every_input(monkeypatch, csv_path, call, e
 @pytest.mark.parametrize("exc", [DecodeMemoryError(1, 2, 0.5), DecodeCancelled()],
                          ids=["memory", "cancelled"])
 def test_a_stopped_ssp_re_decode_restores_the_ssp_inputs(monkeypatch, csv_path, exc):
-    """set_ssp_row and lock_ssp_from_sspa write the SSP row and whether it was derived by
-    assignment; a stopped re-decode puts both back, with the decode they were made with."""
-    s = Session.from_demo(48, phy=2, cold_start=True)
+    """set_ssp_row writes the SSP choice, and a re-decode under Auto the anchor it derives;
+    a stopped re-decode puts both back, with the decode they were made with."""
+    s = _past_the_setup()
     s.apply_config_csv(csv_path)
-    before = (_state(s), s._ssp_from_sspa)
+    before = _state(s)
     decoder, commands, segments = s.decoder, s.commands, s.segments
-    assert s._ssp_row == -1 and s._ssp_from_sspa is False
+    assert s.ssp_row == -1 and "ssp_row" not in s.source
     with monkeypatch.context() as m:
         _stopped(m, exc)
         with pytest.raises(type(exc)):
             s.set_ssp_row(7)
-        m.setattr(Session, "_wire_supplies_an_ssp", lambda self: False)
-        m.setattr(Session, "sspa_ssp_row", lambda self: 100)
+        m.setattr(Session, "_sspa_anchor", lambda self: 100)
         with pytest.raises(type(exc)):
-            s.lock_ssp_from_sspa()
-    assert (_state(s), s._ssp_from_sspa) == before
+            s.set_hub_depths({1: 2})
+    assert _state(s) == before
     assert s.decoder is decoder and s.commands is commands and s.segments is segments
 
 
 def test_a_later_bring_up_of_the_other_family_costs_no_second_decode(monkeypatch):
     s = Session.from_demo(48, phy=2, cold_start=True)
-    first = LinkControlResult(sequence="cold")                    # names no PHY: unsteered
+    first = LinkControlResult(sequence="warm")                    # sets no decode input
     other = LinkControlResult(sequence="cold", phy_name="PHY3", audio_start_sample=100)
     s._link_control, s._later_link_controls = first, [other]
     s._dlv_forced = False
     decodes = []
-    monkeypatch.setattr(s, "_decode_with", lambda *a, **k: decodes.append(1))
+
+    def decode(*a, **k):
+        decodes.append(1)
+        s._decoded_bringup = s._prepare_decode(settings)
+    monkeypatch.setattr(s, "_decode_with", decode)
     monkeypatch.setattr(s, "_valid_commands_inside", lambda lc: 3)
     monkeypatch.setattr(S, "decode_link_controls", lambda capture, first: [first, other])
-    settings = SimpleNamespace(forced_column_count=0, dlv=False, cds_horizontal_start=0)
+    settings = swi3score.DecoderSettings()
     s._check_first_bringup(settings)
     assert len(decodes) == 1
 
@@ -213,14 +219,14 @@ def test_run_watched_raises_when_the_decode_was_cancelled(monkeypatch, floor):
 
 
 def test_the_window_reads_the_decode_inputs_through_public_accessors(csv_path):
-    s = Session.from_demo(48, phy=2, cold_start=True)
+    s = Session(_noise_capture(), source={"type": "test"})
     assert s.config_csv == ""
     before = s.tx_persist_key(None)
     s.apply_config_csv(csv_path)
-    assert s.config_csv and s.config_csv == s._config_csv
+    assert s.config_csv == csv_path
     origin, cols, end_ui = s.tx_persist_key(None)
     assert 0 <= origin < end_ui and cols >= 2
-    assert (origin, cols, end_ui) != before      # the CSV frames the capture from row 0
+    assert (origin, cols, end_ui) != before      # the CSV frames a capture with no command
 
 
 # ---- apply_config_csv on a failure that is not a stop -----------------------------------
@@ -235,23 +241,11 @@ def test_a_config_csv_that_does_not_read_changes_nothing(tmp_path):
     assert _state(s) == before
 
 
-def open_bytes(path):
-    with open(path, "rb") as f:
-        return f.read()
-
-
 @pytest.mark.platform
-def test_a_failed_decode_undoes_the_csv_and_removes_its_temp(monkeypatch, csv_path, tmp_path):
-    from swi3s_studio.ingest import visualizer_csv
+def test_a_failed_decode_undoes_the_csv(monkeypatch, csv_path):
     s = Session.from_demo(48, phy=2, cold_start=True)
     before = _state(s)
     decoder = s.decoder
-    tmp = tmp_path / "upgraded.cur.csv"
-
-    def upgraded(path):
-        tmp.write_bytes(open_bytes(path))
-        return str(tmp)
-    monkeypatch.setattr(visualizer_csv, "normalized_path", upgraded)
 
     def fail(decoder):
         raise RuntimeError("decode failed")
@@ -260,27 +254,6 @@ def test_a_failed_decode_undoes_the_csv_and_removes_its_temp(monkeypatch, csv_pa
         s.apply_config_csv(csv_path)
     assert _state(s) == before
     assert s.decoder is decoder
-    assert not os.path.exists(tmp)
-
-
-@pytest.mark.platform
-@pytest.mark.parametrize("exc", [DecodeCancelled(), DecodeMemoryError(1, 2, 0.5),
-                                 RuntimeError("decode failed")],
-                         ids=["cancelled", "memory", "error"])
-def test_a_failed_constructor_removes_its_config_csv_temp(monkeypatch, csv_path, tmp_path,
-                                                          exc):
-    from swi3s_studio.ingest import visualizer_csv
-    cap = Session.from_demo(48, phy=2, cold_start=True).capture
-    tmp = tmp_path / "upgraded.cur.csv"
-
-    def upgraded(path):
-        tmp.write_bytes(open_bytes(path))
-        return str(tmp)
-    monkeypatch.setattr(visualizer_csv, "normalized_path", upgraded)
-    _stopped(monkeypatch, exc)
-    with pytest.raises(type(exc)):
-        Session(cap, config_csv=csv_path)
-    assert not os.path.exists(tmp)
 
 
 # ---- a window cut from a capture read whole ---------------------------------------------
@@ -473,7 +446,7 @@ def test_a_malformed_source_field_raises_naming_it(source, field):
 def test_an_input_the_binding_refuses_leaves_the_session_as_it_was(call):
     s = Session.from_demo(48, phy=2, cold_start=True)
     before, decoder = _state(s), s.decoder
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError, match=r"address .* is not a whole number in 0\.\."):
         call(s)
     assert _state(s) == before and s.decoder is decoder
     s.set_hub_depths({1: 2})                     # a later valid input decodes
@@ -496,19 +469,11 @@ def test_a_key_past_the_cores_range_is_left_out_before_the_decode(call):
 
 
 @pytest.mark.platform
-def test_a_stopped_ssp_re_phase_after_a_config_csv_undoes_the_csv(monkeypatch, csv_path,
-                                                                    tmp_path):
-    """apply_config_csv's second decode, the SSP re-phase, is stopped: the CSV, its decode
-    and its upgrade temp copy go too, and the Session keeps its decode from before."""
-    from swi3s_studio.ingest import visualizer_csv
-    s = Session.from_demo(48, phy=2, cold_start=True)
+def test_a_stopped_ssp_re_phase_after_a_config_csv_undoes_the_csv(monkeypatch, csv_path):
+    """apply_config_csv's second decode, the SSP re-phase, is stopped: the CSV and its
+    decode go too, and the Session keeps its decode from before."""
+    s = _past_the_setup()
     before, decoder, commands = _state(s), s.decoder, s.commands
-    tmp = tmp_path / "upgraded.cur.csv"
-
-    def upgraded(path):
-        tmp.write_bytes(open_bytes(path))
-        return str(tmp)
-    monkeypatch.setattr(visualizer_csv, "normalized_path", upgraded)
     monkeypatch.setattr(Session, "_wire_supplies_an_ssp", lambda self: False)
     monkeypatch.setattr(Session, "sspa_ssp_row", lambda self: 100)
     real = S.run_watched
@@ -525,7 +490,6 @@ def test_a_stopped_ssp_re_phase_after_a_config_csv_undoes_the_csv(monkeypatch, c
     assert len(runs) == 2
     assert _state(s) == before
     assert s.decoder is decoder and s.commands is commands and s.config_csv == ""
-    assert not os.path.exists(tmp)
 
 
 def test_a_column_pin_outside_the_range_is_left_out_with_a_note():
@@ -565,10 +529,13 @@ def test_an_analog_csv_channel_the_file_lacks_names_the_file_and_its_channels(mo
 # ---- geometry accessors at their edges -------------------------------------------------
 
 def test_the_last_sample_is_the_last_edge_on_either_line():
-    cap = SimpleNamespace(clock_edges=np.array([10, 20, 30]), data_edges=np.array([5, 45]))
-    assert Session.last_sample(SimpleNamespace(capture=cap)) == 45
-    cap.data_edges = np.array([5])
-    assert Session.last_sample(SimpleNamespace(capture=cap)) == 30
+    from swi3s_studio.ingest.capture import Capture
+
+    def cap(clock, data):
+        return Capture(np.array(clock, dtype=np.uint64), np.array(data, dtype=np.uint64),
+                       False, False, 1000, source="test")
+    assert Session.last_sample(SimpleNamespace(capture=cap([10, 20, 30], [5, 45]))) == 45
+    assert Session.last_sample(SimpleNamespace(capture=cap([10, 20, 30], [5]))) == 30
 
 
 def test_the_row_count_covers_the_row_of_the_last_sample():
@@ -584,8 +551,12 @@ def _rate_region_fake(row_opens, segments, audio_start=0):
     def row_for(sample):
         return int(np.searchsorted(opens, sample, side="right")) - 1
 
+    clock = SimpleNamespace(segments=[
+        Segment(index=i, row_base=0, rows=0, columns=int(g["column_count"]), cds=0, first_ui=0,
+                start_ui=0, start_sample=int(g["start_sample"])) for i, g in enumerate(segments)])
     return SimpleNamespace(
         last_sample=lambda: int(opens[-1]), sample_rate_hz=1_000_000, segments=segments,
+        row_clock=clock,
         link_control=SimpleNamespace(audio_start_sample=audio_start),
         bus_row_for_sample=row_for, sample_at_bus_row=lambda r: int(opens[r]))
 
@@ -675,22 +646,6 @@ def test_a_source_or_decoder_that_fails_to_build_leaves_the_decode(monkeypatch):
     assert s.hub_depths == {0: 1}
 
 
-def test_a_dlv_row_with_no_recovered_row_sync_counts_from_column_0():
-    """With the recovered Row Sync Points empty, bus_row_for_sample counts a DLV sample's
-    row from its segment's anchor UI with the CDS column added back: a sample in Column 0
-    or 1 of a row (before the CDS column) is that row, as the Row Sync Points give it."""
-    s = Session.from_demo(32, phy=3, cold_start=True)
-    rsp = s._recovered_row_syncs()
-    seg = s.segments[-1]
-    assert s.is_dlv and s._seg_cds(seg) == 2
-    k0 = int(np.searchsorted(rsp, seg["start_sample"])) + 5
-    ui = (int(rsp[k0 + 1]) - int(rsp[k0])) / seg["column_count"]
-    samples = [int(rsp[k] + ui * c) for k in range(k0, k0 + 40, 3) for c in (0.5, 1.5, 8.5)]
-    want = [s.bus_row_for_sample(x) for x in samples]
-    s._rec_syncs_cache = np.zeros(0, dtype=np.int64)
-    assert [s.bus_row_for_sample(x) for x in samples] == want
-
-
 @pytest.mark.parametrize("bits", [2, 8, 16, 24])
 def test_the_signed_value_is_twos_complement_at_the_most_negative(bits):
     half = 1 << (bits - 1)
@@ -758,7 +713,11 @@ def test_the_demo_cap_is_the_native_generators_bound():
         args = (Session.DEMO_SAMPLES_MAX + 1,)
         if name == "make_running_port_write_levels":
             args += (0, 0)                     # offset and value have no default
-        with pytest.raises(ValueError, match="is above 48000"):
+        if name == "make_running_join_levels":
+            args = (16, 0, 0) + args           # width, flow mode, delay come first
+        if name == "make_column_change_levels":
+            args = (2, 16) + args              # the two counts come first
+        with pytest.raises(ValueError, match=r"is outside \d+\.\.48000"):
             getattr(swi3score, name)(*args)
 
 
@@ -914,7 +873,7 @@ def test_section_ui_stats_leaves_out_idle_gaps(idle):
     burst = np.arange(200) * 10
     period = burst[-1] + idle * 10
     edges = np.concatenate([burst + k * period for k in range(6)]).astype(np.uint64)
-    s.capture = Capture(edges, edges.copy(), False, False, 1_000_000_000)
+    s.capture = Capture(edges, edges.copy(), False, False, 1_000_000_000, source="test")
     s.segments = [{"start_sample": 0, "column_count": 4}]
     s._dlv_forced = False
     [row] = s.section_ui_stats()

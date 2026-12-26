@@ -49,7 +49,7 @@ def _descramble(received, seed=0x154, no_toggle=16):
 
 def _demo(samples=40, **settings):
     levels = swi3score.make_demo_levels(samples)
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     for k, v in settings.items():
         setattr(st, k, v)
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, _RATE, _SAMPLES_PER_UI), st)
@@ -243,7 +243,7 @@ def _dlv_decode():
     nominal = cap.sample_rate_hz / (3_072_000.0 * 4)
     src = swi3score.DlvSampleSource(cap.clock_edges.astype(np.uint64),
                                     bool(cap.initial_clock), int(cap.sample_rate_hz), 4, nominal)
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.dlv = True
     st.cds_horizontal_start = 2
     st.forced_column_count = 4

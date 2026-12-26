@@ -20,9 +20,9 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from ..fsutil import write_whole
 from ..model import viz_engine
-from ..model.bus_config import BusConfig, cds_symbol, demo_config
-from ..model.viz_engine import MAX_AUTHORED_ROWS
-from . import view_state
+from ..model.bus_config import BusConfig, Target, cds_symbol, demo_config
+from ..model.viz_engine import authored_rows
+from . import plain, view_state
 from .mode_controller import ANALYSIS, VISUALIZATION
 
 if TYPE_CHECKING:
@@ -31,20 +31,6 @@ if TYPE_CHECKING:
 # NumColumns_REG's range: the register holds the column count less one, over the core's
 # column-count range.
 NUM_COLUMNS_REG = (swi3score.min_column_count - 1, swi3score.max_column_count - 1)
-
-
-def authored_rows(wanted: int) -> tuple:
-    """(rows to build, the Issue naming the limit or None) for a Rows To Draw value. The
-    authored Bus Grid and the JSON export build at most `viz_engine.MAX_AUTHORED_ROWS` rows,
-    the headless export's limit too; the Rows To Draw field accepts more, and a larger value
-    is drawn to that limit with an Issue saying so."""
-    from ..analysis.issues import WARNING, Issue
-    rows = max(1, min(int(wanted), MAX_AUTHORED_ROWS))
-    if int(wanted) <= MAX_AUTHORED_ROWS:
-        return rows, None
-    return rows, Issue(WARNING, "Rows To Draw",
-                       f"Rows To Draw is {int(wanted)}; the Bus Grid and the JSON export "
-                       f"build the first {rows} rows.")
 
 
 def _app_home() -> str:
@@ -121,7 +107,7 @@ class AuthoringController:
         rows, rows_note = authored_rows(cfg.rows_to_draw)
         try:
             with tempfile.TemporaryDirectory() as d:
-                path = cfg.to_csv_file(os.path.join(d, "authored.csv"))
+                path = cfg.to_csv_file(os.path.join(d, "authored.csv"), Target.VISUALIZER)
                 cells, clashes, issues, ncols, nrows = viz_engine.render_payload(path, rows)
         except Exception as exc:  # noqa: BLE001 — surface engine errors as an issue
             from ..analysis.issues import ERROR, Issue
@@ -136,7 +122,10 @@ class AuthoringController:
                                           slot_names=_authored_slot_names(cfg),
                                           cds_symbol=cds_symbol(cfg.cds_drive_type,
                                                                 cfg.cds_end_drive_early))
-        self._win._authoring.set_issues(list(issues) + ([rows_note] if rows_note else []))
+        from ..analysis.issues import WARNING, Issue
+        replaced = [Issue(WARNING, "Visualizer", note) for note in cfg.visualizer_notes()]
+        self._win._authoring.set_issues(list(issues) + ([rows_note] if rows_note else [])
+                                        + replaced)
 
     def _on_issue_activated(self, _cells: list) -> None:
         self.refresh_grid()
@@ -169,7 +158,7 @@ class AuthoringController:
     def open_csv(self) -> None:
         """File ▸ Open Visualizer CSV: load a Visualizer config CSV into the authoring
         panel, switching to Visualizer mode if we're elsewhere. Legacy / v2.0 CSVs are
-        upgraded to the current format on the way in (visualizer_csv.normalized_path)."""
+        upgraded to the current format on the way in (visualizer_csv.current_text)."""
         path, _ = QFileDialog.getOpenFileName(
             self._win, "Open Visualizer CSV", self._win._last_capture_dir("visualizer"),
             "Visualizer CSV (*.csv);;All files (*)")
@@ -195,25 +184,15 @@ class AuthoringController:
                 cfg = self.config_from_csv(path)
             self._win._authoring.set_config(cfg)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self._win, "Load config", f"Couldn't read that CSV: {exc}")
+            plain.warning(self._win, "Load config", f"Couldn't read that CSV: {exc}")
             return
         self._win._status.setText(f"Loaded config: {path}")
         self._win._authoring.set_file_status(f"Loaded: {os.path.basename(path)}")
 
     def config_from_csv(self, path: str) -> "BusConfig":
-        """Read a BusConfig from a Visualizer CSV, upgrading any legacy/v2.0 format and
-        removing the temp file normalized_path may create, so repeated loads of an old
-        config don't leak temps into the OS temp dir. Import warnings name `path`."""
-        from ..ingest import visualizer_csv
-        cfg_path = visualizer_csv.normalized_path(path)   # upgrade any legacy/v2.0 CSV
-        try:
-            return BusConfig.from_csv(cfg_path, source=path)   # holds NumColumns_REG in range
-        finally:
-            if cfg_path != path:
-                try:
-                    os.remove(cfg_path)
-                except OSError:
-                    pass
+        """Read a BusConfig from a Visualizer CSV (`BusConfig.from_csv`, which upgrades a
+        legacy or v2.0 file). Import warnings name `path`."""
+        return BusConfig.from_csv(path)
 
     def save_csv(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -230,7 +209,7 @@ class AuthoringController:
         try:
             self._win._authoring.config().to_csv_file(path)
         except OSError as exc:
-            QMessageBox.critical(self._win, "Save config", str(exc))
+            plain.critical(self._win, "Save config", str(exc))
             return
         self._win._status.setText(f"Config saved: {path}")
         self._win._authoring.set_file_status(f"Saved: {os.path.basename(path)}")
@@ -261,10 +240,11 @@ class AuthoringController:
                 f.write(text)
             write_whole(path, put, mode="w", encoding="utf-8")
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self._win, "Export JSON", str(exc))
+            plain.critical(self._win, "Export JSON", str(exc))
             return
         limit = f" (limited to {rows} rows)" if rows_note else ""
-        self._win._status.setText(f"Bus model exported: {path}{limit}")
+        replaced = "".join(f". {note}" for note in cfg.visualizer_notes())
+        self._win._status.setText(f"Bus model exported: {path}{limit}{replaced}")
         self._win._authoring.set_file_status(f"Exported: {os.path.basename(path)}{limit}")
 
     def use_as_expected(self) -> None:
@@ -276,8 +256,6 @@ class AuthoringController:
                                     "the Visualizer config against it.")
             return
         self._win._authoring.commit_edits()
-        cfg = self._win._authoring.config()
-        with tempfile.TemporaryDirectory() as d:
-            path = cfg.to_csv_file(os.path.join(d, "expected.csv"))
-            self._win._mode_mgr.switch_to(ANALYSIS)
-            self._win._for_group("right", lambda: self._win._run_compare(path))()
+        text = self._win._authoring.config().to_csv()
+        self._win._mode_mgr.switch_to(ANALYSIS)
+        self._win._for_group("right", lambda: self._win._run_compare(text))()

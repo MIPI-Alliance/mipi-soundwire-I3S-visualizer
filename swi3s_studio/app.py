@@ -98,6 +98,8 @@ def main(argv=None) -> int:
     _set_regular_activation_policy()   # become a normal GUI app BEFORE QApplication
     _set_qt_log_rules()
     app = QApplication(qt_argv)
+    from .fsutil import Scratch
+    Scratch.sweep_stale()              # the scratch folders of runs that were killed
     from .ui.singleton_pin import pin_singletons
     pin_singletons()                   # again, now Qt is up: it pins only what is not pinned
     app.setApplicationName(_APP_NAME)
@@ -229,9 +231,9 @@ def _set_regular_activation_policy() -> None:
         return
     try:
         from AppKit import NSApplication, NSApplicationActivationPolicyRegular
-        NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyRegular)
-    except Exception:  # noqa: BLE001 - PyObjC absent
-        pass
+    except ImportError:                    # PyObjC absent
+        return
+    NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyRegular)
 
 
 def _activate(win, cocoa: bool = True) -> None:
@@ -256,18 +258,18 @@ def _activate(win, cocoa: bool = True) -> None:
             NSApplicationActivationPolicyRegular,
             NSRunningApplication,
         )
-        ns = NSApp()
-        if ns is not None:
-            ns.setActivationPolicy_(NSApplicationActivationPolicyRegular)
-            if hasattr(ns, "activate"):
-                ns.activate()                          # macOS 14+ preferred API
-            else:
-                ns.activateIgnoringOtherApps_(True)
-        cur = NSRunningApplication.currentApplication()
-        if cur is not None:
-            cur.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
-    except Exception:  # noqa: BLE001 - PyObjC absent / non-macOS; window focus above suffices
-        pass
+    except ImportError:                    # PyObjC absent: the window focus above suffices
+        return
+    ns = NSApp()
+    if ns is not None:
+        ns.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+        if hasattr(ns, "activate"):
+            ns.activate()                              # macOS 14+ preferred API
+        else:
+            ns.activateIgnoringOtherApps_(True)
+    cur = NSRunningApplication.currentApplication()
+    if cur is not None:
+        cur.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
 
 
 def _name_macos_app_menu() -> None:
@@ -277,13 +279,13 @@ def _name_macos_app_menu() -> None:
     so patch the bundle's info dictionary directly (PyObjC), before QApplication."""
     try:
         from Foundation import NSBundle, NSProcessInfo
-        bundle = NSBundle.mainBundle()
-        info = bundle.localizedInfoDictionary() or bundle.infoDictionary()
-        if info is not None:
-            info["CFBundleName"] = _APP_NAME
-        NSProcessInfo.processInfo().setProcessName_(_APP_NAME)
-    except Exception:                      # noqa: BLE001 - PyObjC absent / not macOS
-        pass
+    except ImportError:                    # PyObjC absent / not macOS
+        return
+    bundle = NSBundle.mainBundle()
+    info = bundle.localizedInfoDictionary() or bundle.infoDictionary()
+    if info is not None:
+        info["CFBundleName"] = _APP_NAME
+    NSProcessInfo.processInfo().setProcessName_(_APP_NAME)
 
 
 if __name__ == "__main__":

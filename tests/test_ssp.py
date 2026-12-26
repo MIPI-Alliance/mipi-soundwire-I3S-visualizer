@@ -124,10 +124,11 @@ def test_ssp_redecode_keeps_audio_view():
     keep = {lanes[0]}
     av.set_channel_selection(keep)                      # hide all but one
     assert av.channel_selection() == keep
-    av.set_visible_index_range((100, 200))              # zoom to a window
+    t0, t1 = av.x_range_seconds()
+    av.set_x_range_seconds(t0 + (t1 - t0) * 0.4, t0 + (t1 - t0) * 0.41)   # zoom to a window
+    window = av.x_range_seconds()
     win.step_ssp_row(+1)                                # re-decode (async)
     pump_loads(win)
     assert win._session.ssp_row >= 0                    # the re-decode actually ran
     assert av.channel_selection() == keep               # selection preserved
-    x0, x1 = av.visible_index_range()
-    assert (x0, x1) != (0, 0) and x1 - x0 < 10_000      # still zoomed, not full-scale
+    assert av.x_range_seconds() == pytest.approx(window)   # the same window, not refit

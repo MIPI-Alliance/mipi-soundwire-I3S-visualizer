@@ -20,6 +20,7 @@ from ..model.registers import commit_takes_effect
 from .grid_view import bookmark_pair_color as _bookmark_pair_color
 from .row_origin import RowOriginMixin
 from .theme import VizTheme
+from .time_ticks import by_duration, time_ticks
 
 
 def _diamond(cx: float, cy: float, r: float) -> QPolygonF:
@@ -748,79 +749,27 @@ class TimelineRibbon(RowOriginMixin, QWidget):
         p.end()
 
     def _draw_axis(self, p: QPainter, tr: QRectF) -> None:
-        """Draw a time ruler beneath the track: evenly spaced ticks at 'nice'
-        intervals, labelled in seconds (or sample index if the rate is unknown)."""
+        """A time ruler beneath the track, ticked and labelled by `time_ticks` in the unit
+        the capture's whole duration reads in (`by_duration`), or in samples when the rate
+        is unknown; only ticks inside the view and the capture are drawn."""
         y = tr.bottom() + 4
         p.setPen(QPen(_C_AXIS))
         p.drawLine(int(tr.left()), int(y), int(tr.right()), int(y))
-        # Aim for ~8 ticks across the VISIBLE window; snap the interval to a
-        # 1/2/5×10^n value in the axis unit (seconds when a rate is known).
-        per_px = self._view_span() / max(1.0, tr.width())    # axis-units per pixel
-        unit = (1.0 / self._rate) if self._rate else 1.0     # samples -> seconds
-        target = per_px * 90 * unit                          # ~90 px between ticks
-        step_u = self._nice(target)                          # in axis units (s or samples)
-        if step_u <= 0:
-            return
-        step_samples = step_u / unit
-        if step_samples < 1.0:                               # never sub-sample (deep zoom):
-            step_samples = 1.0                               # otherwise the tick loop explodes
-        import math
-        first = math.floor(self._view_lo / step_samples)
-        last = math.ceil(self._view_hi / step_samples)
-        if last - first > 200:                               # hard cap — never iterate forever
-            return
-        for i in range(first, last + 1):
-            s = i * step_samples
-            if s < 0 or s > self._total:
+        unit = by_duration(self._total / self._rate) if self._rate else None
+        fm = p.fontMetrics()
+        ticks = time_ticks(self._view_lo, self._view_lo + self._view_span(), rate_hz=self._rate,
+                           px=tr.width(), width=lambda t: fm.horizontalAdvance(t) + 2,
+                           unit=(lambda _step: unit) if unit else None)
+        for t in ticks:
+            if not 0 <= t.pos <= self._total:
                 continue
-            x = self._x_for(s)
+            x = self._x_for(t.pos)
             p.setPen(QPen(_C_AXIS))
             p.drawLine(int(x), int(y), int(x), int(y) + 4)
-            p.setPen(QPen(QColor(VizTheme.GRID_TEXT)))
-            # Centred on its tick, except where that would cut it at the widget's edge
-            # (the "0 ms" at the start): there it is pinned to the edge instead.
-            rect, align = QRectF(x - 44, y + 4, 88, _AXIS_H - 4), Qt.AlignHCenter
-            text = self._fmt_axis(s, step_u)
-            half = p.fontMetrics().horizontalAdvance(text) / 2 + 1
-            if x - half < 0:
-                rect, align = QRectF(0, y + 4, 88, _AXIS_H - 4), Qt.AlignLeft
-            elif x + half > self.width():
-                rect, align = QRectF(self.width() - 88, y + 4, 88, _AXIS_H - 4), Qt.AlignRight
-            p.drawText(rect, align | Qt.AlignTop, text)
-
-    @staticmethod
-    def _nice(x: float) -> float:
-        """Round x up to the nearest 1/2/5 × 10^n (a 'nice' tick interval)."""
-        import math
-        if x <= 0:
-            return 0.0
-        exp = math.floor(math.log10(x))
-        base = 10 ** exp
-        for m in (1, 2, 5, 10):
-            if m * base >= x:
-                return m * base
-        return 10 * base
-
-    def _fmt_axis(self, sample: float, step_u: float) -> str:
-        """Label a tick: seconds in a unit chosen by the capture's total duration
-        (so labels read 0..N in one consistent unit), with decimals from the tick
-        spacing. Falls back to the raw sample index when no rate is known."""
-        if not self._rate:
-            return f"{sample:,.0f}"
-        total_s = self._total / self._rate
-        if total_s >= 1.0:
-            scale, unit = 1.0, "s"
-        elif total_s >= 1e-3:
-            scale, unit = 1e3, "ms"
-        elif total_s >= 1e-6:
-            scale, unit = 1e6, "µs"
-        else:
-            scale, unit = 1e9, "ns"
-        t = (sample / self._rate) * scale             # value in the chosen unit
-        step = step_u * scale                         # tick spacing in that unit
-        import math
-        dec = 0 if step >= 1 else int(min(6, max(0, math.ceil(-math.log10(step)))))
-        return f"{t:,.{dec}f} {unit}"
+            if t.text:
+                p.setPen(QPen(QColor(VizTheme.GRID_TEXT)))
+                p.drawText(QRectF(tr.left() + t.left, y + 4, fm.horizontalAdvance(t.text) + 2,
+                                  _AXIS_H - 4), Qt.AlignLeft | Qt.AlignTop, t.text)
 
     def _bookmark_at(self, x: float, px: float = 6.0):
         """Label of the visible bookmark whose vertical line is within `px` of x, or
@@ -986,10 +935,7 @@ class TimelineRibbon(RowOriginMixin, QWidget):
         if cp is not None:
             row = ""
             if self._row_label is not None:
-                try:
-                    row = f" · row {int(self._row_label(cp)):,}"
-                except Exception:                       # noqa: BLE001 - never break hover
-                    row = ""
+                row = f" · row {int(self._row_label(cp)):,}"
             return f"Commit Sync Point{row} · {when(cp)}"
         sec = self._link_section_at(sample)
         if sec is not None:

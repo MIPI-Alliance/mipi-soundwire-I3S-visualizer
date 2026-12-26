@@ -62,14 +62,14 @@ def test_bin_export_rejects_same_channel():
 def test_csv_export_refuses_two_edges_of_one_line_at_one_sample(tmp_path):
     from swi3s_studio.ingest.capture import Capture
     cap = Capture(clock_edges=[10, 20, 20, 30, 40], data_edges=[15], initial_clock=False,
-                  initial_data=False, sample_rate_hz=1_000_000)
+                  initial_data=False, sample_rate_hz=1_000_000, source="test")
     p = tmp_path / "dup.csv"
     with pytest.raises(ValueError, match="two edges at sample 20"):
         raw_export.export_csv(cap, str(p))
     assert not p.exists()
     raw_export.export_csv(cap, str(p), include_clock=False)        # data alone is clean
     assert p.read_text(encoding="utf-8").splitlines() == [
-        "Time [s],Channel 1", "0,0", "1.5e-05,1"]                   # the data edge at sample 15
+        "Time [s],Channel 1", "0.000000000,0", "0.000015000,1"]     # the data edge at sample 15
 
 
 
@@ -97,3 +97,63 @@ def test_a_failed_raw_export_keeps_the_previous_files(tmp_path, monkeypatch):
     raw_export.export_bin(cap, bin_base, clock_channel=0, data_channel=1)
     assert csv_path.read_bytes().startswith(b"Time [s]")
     assert bin_path.read_bytes().startswith(b"<SALEAE>")
+
+
+@pytest.mark.parametrize("rate, decimals", [(1, 3), (10, 4), (11, 5), (1000, 6),
+                                            (12_288_000, 11), (500_000_000, 12),
+                                            (1_000_000_000, 12)])
+def test_exported_times_have_three_decimals_past_the_sample_period(rate, decimals):
+    assert raw_export.time_decimals(rate) == decimals
+
+
+def test_a_csv_export_shows_its_precision_and_reopens_at_its_rate_untyped(tmp_path):
+    """Every Time cell has `time_decimals` decimals, so the reader's precision holds a
+    sample to a thousandth and the export reopens at its own rate, the first cell an exact 0
+    included, with only the note every rate read from times has: the rate may be a whole
+    multiple of it."""
+    from swi3s_studio import import_notes
+    from swi3s_studio.ingest.capture import Capture
+    rng = np.random.default_rng(2)
+    ce = np.cumsum(rng.integers(9, 31, 5_000)).astype(np.uint64) + 1_000_000
+    de = np.sort(rng.choice(ce, 1_000, replace=False)) + np.uint64(3)
+    cap = Capture(ce, de, False, False, 500_000_000, source="t")
+    p = tmp_path / "c.csv"
+    raw_export.export_csv(cap, str(p))
+    cells = [ln.split(",")[0] for ln in p.read_text().splitlines()[1:]]
+    assert cells[0] == "0.000000000000"
+    assert {len(c.split(".")[1]) for c in cells} == {12}
+    with import_notes.collect() as notes:
+        got = digital_csv.load_capture(str(p), 1, 2)
+    assert got.sample_rate_hz == 500_000_000
+    texts = [str(n) for n in notes]
+    assert len(texts) == 1 and "any whole multiple of 500,000,000 Hz" in texts[0], texts
+    _assert_edges_equal(cap, got)
+
+
+@pytest.mark.parametrize("rate", [100_000_000, 500_000_000, 1_000_000_000])
+def test_a_csv_export_with_an_idle_lead_in_reopens_at_its_rate_or_its_edges_coarsest_grid(
+        tmp_path, rate):
+    """A capture whose first edge is past sample 0 (a lead-in of up to 50 ms, a clock with a
+    half period of 2, 4, 5 or 8 samples, 25 lead-ins) is exported with its capture-start
+    row at 0 and reopens untyped at its own rate or the coarsest grid its edges hold, every
+    edge at its sample of that rate."""
+    from swi3s_studio.ingest.capture import Capture
+    rng = np.random.default_rng(5)
+    wrong = []
+    for trial in range(25):
+        half = int(rng.choice([2, 4, 5, 8]))
+        lead = int(rng.integers(1, int(rate * 0.05)))
+        clk = lead + half * np.arange(2000, dtype=np.int64)
+        dat = np.sort(rng.choice(clk[1::2], size=300, replace=False))
+        cap = Capture(clk.astype(np.uint64), dat.astype(np.uint64), False, False, rate,
+                      source="t")
+        p = tmp_path / f"lead{trial}.csv"
+        raw_export.export_csv(cap, str(p))
+        got = digital_csv.load_capture(str(p), 1, 2)
+        r = got.sample_rate_hz
+        ce = got.clock_edges.astype(np.int64)
+        de = got.data_edges.astype(np.int64)
+        if (rate % r or not np.array_equal((ce - ce[0]) * (rate // r), clk - clk[0])
+                or not np.array_equal((de - ce[0]) * (rate // r), dat - clk[0])):
+            wrong.append((trial, half, lead, r, got.rate_how))
+    assert not wrong, wrong

@@ -29,7 +29,8 @@ def _bar_extent(plot):
 
 
 def test_a_side_narrower_than_two_sample_periods_is_drawn_over_its_real_extent():
-    """One bin spans [0, the side's largest margin under the filter]."""
+    """The bars span [0, the first sample-period edge past the side's largest margin under
+    the filter]: whole sample periods, the largest margin inside the last."""
     ev = _view()
     ev._rate = 1e6                                         # 1000 ns resolution: one bin a side
     ev._redraw()
@@ -38,7 +39,7 @@ def test_a_side_narrower_than_two_sample_periods_is_drawn_over_its_real_extent()
                           (ev._hold_plot, ev._timing.tr_hold_ns)):
         largest = float(margins[mask].max())
         lo, hi = _bar_extent(plot)
-        assert lo == 0.0 and hi == pytest.approx(largest), (hi, largest)
+        assert lo == 0.0 and hi == pytest.approx((np.floor(largest / 1000.0) + 1) * 1000.0)
         assert largest > 1.0
 
 

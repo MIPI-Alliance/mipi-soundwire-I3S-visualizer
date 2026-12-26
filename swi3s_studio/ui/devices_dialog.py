@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from .. import import_notes
 from ..session import MAX_HUB_DEPTH
+from . import plain
 from .theme import VizTheme, analyzer_stylesheet
 
 # The per-device aspects this dialog can edit. Each Devices menu item opens it
@@ -88,7 +89,7 @@ class DevicesDialog(QDialog):
             blurb = (f"{link}'s devices; each Link has its own. The Registers pane's Link "
                      "picker chooses the Link." + (f"\n{blurb}" if blurb else ""))
         if blurb:
-            root.addWidget(QLabel(blurb))
+            root.addWidget(plain.label(blurb))
 
         # Scrollable grid (up to 12 device rows). Use the app's grey border +
         # rounded corners (not Qt's default dark engraved frame).
@@ -107,16 +108,16 @@ class DevicesDialog(QDialog):
         if "maps" in col_of:
             grid.setColumnStretch(col_of["maps"], 2)
         for c, title in enumerate(headers):
-            lab = QLabel(title)
+            lab = plain.label(title)
             lab.setStyleSheet("font-weight: bold;")
             lab.setAlignment(Qt.AlignCenter)             # centred over its section
             grid.addWidget(lab, 0, c)
 
         for r, dev in enumerate(self._devices, start=1):
-            dev_lbl = QLabel(f"Device {dev}")
+            dev_lbl = plain.label(f"Device {dev}")
             dev_lbl.setAlignment(Qt.AlignCenter)
             grid.addWidget(dev_lbl, r, 0)
-            on_bus = QLabel("✓" if dev in self._seen else "")
+            on_bus = plain.label("✓" if dev in self._seen else "")
             on_bus.setAlignment(Qt.AlignCenter)
             on_bus.setToolTip("Answers this Link's Pings" if dev in self._seen
                               else "Never answers this Link's Pings")
@@ -139,7 +140,7 @@ class DevicesDialog(QDialog):
                     f"border-radius: {VizTheme.SMALL_RADIUS}px; }}")
                 cl = QHBoxLayout(cell)
                 cl.setContentsMargins(6, 2, 6, 2)
-                map_lbl = QLabel(self._map_text(dev))
+                map_lbl = plain.label(self._map_text(dev))
                 map_lbl.setStyleSheet("border: none;")          # children inherit no border
                 self._map_labels[dev] = map_lbl
                 set_btn = QPushButton("Set…")

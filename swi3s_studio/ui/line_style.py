@@ -24,10 +24,14 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import untrusted
+from ..model.registers import DEVICE_COUNT
 from .theme import _PALETTES, VizTheme
 
 COLOR_KEY = "waveforms/colors"      # QSettings: JSON {mode: {kind: [hex or null, ...]}}
 WEIGHT_KEY = "waveforms/weights"    # QSettings: JSON {kind: px}
+MAX_SETTING_CHARS = 1 << 16         # the longest stored setting read; longer reads as unset
+DP_MAX = 15                          # the highest data-port number an override names
 
 KINDS = ("dp", "bookmark", "capture", "timing")
 WEIGHT_KINDS = ("audio", "capture")
@@ -42,7 +46,7 @@ _prefs: Optional[dict] = None        # {"colors": {mode: {kind: [...]}}, "weight
 
 def defaults(kind: str, mode: Optional[str] = None) -> List[str]:
     """The theme's default colours for `kind`, in order."""
-    pal: Dict[str, Any] = _PALETTES[mode or VizTheme.MODE]   # values mix str/list/float
+    pal: Dict[str, Any] = _PALETTES[VizTheme.MODE if mode is None else mode]
     if kind in ("dp", "bookmark"):
         return list(pal["DP_LINE_PALETTE"])
     if kind == "capture":
@@ -82,16 +86,22 @@ def _clean(raw) -> dict:
     return {"colors": colors, "weights": weights}
 
 
+def _stored(settings, key: str):
+    """The JSON value stored under `key`, read by `untrusted.loads`; {} when it is unset,
+    over MAX_SETTING_CHARS characters, too deep or not JSON."""
+    try:
+        return untrusted.loads(str(settings.value(key, "{}")), source=key,
+                               max_chars=MAX_SETTING_CHARS)[0]
+    except ValueError:
+        return {}
+
+
 def _load() -> dict:
     global _prefs
     if _prefs is None:
-        try:
-            from PySide6.QtCore import QSettings
-            s = QSettings()
-            _prefs = _clean({"colors": json.loads(str(s.value(COLOR_KEY, "{}"))),
-                             "weights": json.loads(str(s.value(WEIGHT_KEY, "{}")))})
-        except Exception:
-            _prefs = _clean({})
+        from PySide6.QtCore import QSettings
+        s = QSettings()
+        _prefs = _clean({"colors": _stored(s, COLOR_KEY), "weights": _stored(s, WEIGHT_KEY)})
     return _prefs
 
 
@@ -118,13 +128,10 @@ def set_preferences(prefs: dict) -> None:
             del clean["colors"][mode]
     clean["weights"] = {k: v for k, v in clean["weights"].items() if v != DEFAULT_WEIGHTS[k]}
     _prefs = clean
-    try:
-        from PySide6.QtCore import QSettings
-        s = QSettings()
-        s.setValue(COLOR_KEY, json.dumps(clean["colors"]))
-        s.setValue(WEIGHT_KEY, json.dumps(clean["weights"]))
-    except Exception:
-        pass
+    from PySide6.QtCore import QSettings
+    s = QSettings()
+    s.setValue(COLOR_KEY, json.dumps(clean["colors"]))
+    s.setValue(WEIGHT_KEY, json.dumps(clean["weights"]))
 
 
 def reset_cache() -> None:
@@ -169,13 +176,15 @@ def overrides_to_json(overrides: Overrides) -> list:
 
 
 def overrides_from_json(entries) -> Overrides:
-    """The inverse of overrides_to_json; malformed entries are skipped."""
+    """The inverse of overrides_to_json. An entry is read by `untrusted.row`: a device
+    0..DEVICE_COUNT-1, a data port 0..DP_MAX, a theme name and a "#rrggbb" colour; any other
+    entry is left out, so the caller counts it as unread."""
     out: Overrides = {}
     for e in entries if isinstance(entries, list) else []:
-        try:
-            d, p, m, c = e
-            if m in _PALETTES and _valid_hex(c):
-                out[(int(d), int(p), str(m))] = c.lower()
-        except (TypeError, ValueError):
-            continue
+        r = untrusted.row(e, lambda d: untrusted.whole(d, 0, DEVICE_COUNT - 1),
+                          lambda p: untrusted.whole(p, 0, DP_MAX),
+                          lambda m: m if isinstance(m, str) and m in _PALETTES else None,
+                          lambda c: c.lower() if _valid_hex(c) else None)
+        if r is not None:
+            out[(r[0], r[1], r[2])] = r[3]
     return out

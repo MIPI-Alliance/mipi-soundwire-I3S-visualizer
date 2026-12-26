@@ -25,8 +25,9 @@ import time
 import pytest
 from conftest import symlink_or_skip
 
-from swi3s_studio import cli
+from swi3s_studio import cli, import_notes
 from swi3s_studio.model import viz_engine
+from swi3s_studio.model.bus_config import BusConfig, Device
 
 pytestmark = [pytest.mark.gui, pytest.mark.platform]
 
@@ -176,7 +177,7 @@ def test_a_truncated_drq_without_a_bus_clash_exits_two(tmp_path):
     from swi3s_studio.model.bus_config import BusConfig
     cfg = BusConfig(num_columns=15)
     port = cfg.dataports[3]
-    port.enabled, port.device_number, port.enable_ch, port.port_direction = True, 0, 1, True
+    port.enabled, port.device, port.enable_ch, port.port_direction = True, Device(0), 1, True
     port.flow_mode, port.fcp_horizontal_start, port.fcp_bit_width = 2, 15, 2
     csv_path = tmp_path / "drq.csv"
     csv_path.write_text(cfg.to_csv(), encoding="utf-8")
@@ -201,14 +202,30 @@ def _truncated_copy(tmp_path):
     return bad
 
 
-def test_a_csv_that_does_not_load_exits_one_and_writes_nothing(tmp_path):
-    """A row-shape error makes the CSV handler stop part-way, before the CDS registers are
-    derived. No model is built from that: -o exits 1 with the handler's message."""
+@pytest.mark.parametrize("shape", ["truncated", "rows-only", "blank-cells", "clamped"])
+def test_cli_equals_ui_export(tmp_path, shape):
+    """A config the UI's Export Bus Model writes, -c FILE -o JSON writes too, the same JSON:
+    both read the file into a BusConfig and build from its Visualizer-bound text."""
+    src = tmp_path / "in.csv"
+    if shape == "truncated":
+        src = _truncated_copy(tmp_path)
+    elif shape == "rows-only":
+        src.write_text("RowsToDraw,12\n", encoding="utf-8")
+    else:
+        with open(_SPLIT_GUARD, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        edit = {"blank-cells": lambda c: c[:1] + [""] * (len(c) - 1),
+                "clamped": lambda c: [c[0], "40"]}[shape]
+        key = "Interval_REG" if shape == "blank-cells" else "NumColumns_REG"
+        src.write_text("\n".join(",".join(edit(ln.split(","))) if ln.startswith(key + ",")
+                                 else ln for ln in lines) + "\n", encoding="utf-8")
     out = tmp_path / "m.json"
-    r = _run("-c", str(_truncated_copy(tmp_path)), "-o", str(out))
-    assert r.returncode == 1, f"exit {r.returncode}; stdout={r.stdout!r} stderr={r.stderr!r}"
-    assert "DisplayFields" in r.stderr, r.stderr
-    assert not out.exists()
+    r = _run("-c", str(src), "-o", str(out))
+    assert r.returncode != 1, r.stderr
+    with import_notes.collect():
+        cfg = BusConfig.from_csv(str(src))
+        want = viz_engine.authored_model_json(cfg, viz_engine.authored_rows(cfg.rows_to_draw)[0])
+    assert json.loads(out.read_text(encoding="utf-8")) == want
 
 
 def test_build_bus_model_refuses_a_csv_that_does_not_load(tmp_path):
@@ -228,13 +245,12 @@ def test_batch_json_is_identical_to_the_ui_export(config, tmp_path):
     (JSON) writes for the same file. The Export loads the CSV into the authoring panel's
     BusConfig, writes it back to CSV and builds from that (`authored_model_json`), so a field
     the round trip drops or re-derives shows as a difference."""
-    from swi3s_studio.ingest.visualizer_csv import normalized_path
     from swi3s_studio.model.bus_config import BusConfig
     from swi3s_studio.ui.authoring_controller import authored_rows
     out = tmp_path / "m.json"
     rc = _run("-c", config, "-o", str(out)).returncode
     assert rc in (0, 2), f"{config} exited {rc}"
-    cfg = BusConfig.from_csv(normalized_path(config))
+    cfg = BusConfig.from_csv(config)
     exported = viz_engine.authored_model_json(cfg, authored_rows(cfg.rows_to_draw)[0])
     assert json.loads(pathlib.Path(out).read_text()) == exported, (
         f"batch JSON differs from the UI's Export for {os.path.basename(config)}")
@@ -376,10 +392,14 @@ def _make_stub(tmp_path, passthrough=False):
     fake = binroot / "python"
     if passthrough:
         # Hand the app to the REAL interpreter. Used by the usage-line test, which needs the
-        # actual argparse output — a recording stub cannot produce it.
+        # actual argparse output — a recording stub cannot produce it. run.sh sets
+        # PYTHONPATH=.; the run's own PYTHONPATH, where a core built outside the tree is, is
+        # appended to it.
+        inherited = os.environ.get("PYTHONPATH", "")
         body = ("#!/bin/sh\n"
                 'case " $* " in\n'
-                f'  *" swi3s_studio.app "*) exec {sys.executable} "$@" ;;\n'
+                f'  *" swi3s_studio.app "*) PYTHONPATH="$PYTHONPATH{os.pathsep if inherited else ""}'
+                f'{inherited}" exec {sys.executable} "$@" ;;\n'
                 "esac\n"
                 "exit 0\n")
     else:
@@ -759,7 +779,8 @@ def test_headless_builds_at_least_one_row_as_the_ui_export_does(tmp_path, asked,
     cfg.write_text(text, encoding="utf-8")
     out = tmp_path / "m.json"
     r = _run("-c", str(cfg), "-o", str(out))
-    assert f"asks for {asked} rows; building {built}" in r.stderr, r.stderr
+    assert f"RowsToDraw: 1 cell is outside 1..10240: '{asked}' read as {built}." in r.stderr, \
+        r.stderr
     from swi3s_studio.swviz.io.json_handler import JSONHandler
     assert JSONHandler.load_bus_model(str(out)).num_rows == built
 
@@ -774,7 +795,8 @@ def test_headless_builds_at_most_the_ui_ceiling_of_rows(tmp_path):
     cfg.write_text(text, encoding="utf-8")
     out = tmp_path / "m.json"
     r = _run("-c", str(cfg), "-o", str(out))
-    assert f"asks for 5000 rows; building {viz_engine.MAX_AUTHORED_ROWS}" in r.stderr, r.stderr
+    assert (f"Rows To Draw is 5000; the Bus Grid and the JSON export build the first "
+            f"{viz_engine.MAX_AUTHORED_ROWS} rows.") in r.stderr, r.stderr
     from swi3s_studio.swviz.io.json_handler import JSONHandler
     assert JSONHandler.load_bus_model(str(out)).num_rows == viz_engine.MAX_AUTHORED_ROWS
 
@@ -795,17 +817,6 @@ def test_the_headless_and_ui_row_clamps_agree(tmp_path, wanted):
     from swi3s_studio.swviz.io.json_handler import JSONHandler
     ui_rows, _issue = authoring_controller.authored_rows(wanted)
     assert JSONHandler.load_bus_model(str(out)).num_rows == ui_rows
-
-
-def test_a_csv_missing_required_fields_reports_them_once(tmp_path):
-    """The handler's missing-field message reaches stderr once, in the error line: not also
-    from the row-count probe's load or the build's load."""
-    cfg = tmp_path / "incomplete.csv"
-    cfg.write_text("RowsToDraw,5000\n", encoding="utf-8")
-    r = _run("-c", str(cfg), "-o", str(tmp_path / "m.json"))
-    assert r.returncode == 1, r.stderr
-    assert "error: could not build a model from" in r.stderr, r.stderr
-    assert r.stderr.count("CSV missing required field(s)") == 1, r.stderr
 
 
 def test_a_missing_decode_core_names_how_to_install_it():

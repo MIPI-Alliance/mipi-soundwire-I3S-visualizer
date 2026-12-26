@@ -11,7 +11,7 @@ export (it reports "an older version … could not be opened") and validates
 ``meta.json`` against a schema before opening; a native project uses the
 **version-3** compressed internal blob (``type=100``) and a ``meta.json`` with
 ``version: 22`` carrying a full set of ``data`` keys. This writer emits both (see
-``saleae_binary.parse_channel_v3``).
+``saleae_v3``).
 
 Version-3 blob header, exactly as Logic writes it (little-endian)::
 
@@ -49,6 +49,7 @@ project with "Failed to load file", even with a valid ``meta.json`` and blobs.
 from __future__ import annotations
 
 import json
+import os
 import struct
 import uuid
 import zipfile
@@ -235,7 +236,7 @@ def export_sal(capture: Capture, path: str, *,
     ValueError for equal channels, a sample rate of 0 or less, an edge at or past sample
     2**62, or two edges of one channel on one sample. The project is written to a
     temporary file beside `path` and replaces it only when complete, so a failure leaves
-    an existing `path` as it was.
+    an existing `path` as it was. A folder of `path` that does not exist is created.
     """
     if clock_channel == data_channel:
         raise ValueError(f"clock_channel and data_channel must differ (both {clock_channel})")
@@ -280,5 +281,6 @@ def _write_sal(path: str, rate: int, channels) -> None:
                                unix_ms=unix_ms, frac_ms=frac_ms, capture_end=capture_end))
             z.writestr("trigger-store.bin", _TRIGGER_STORE)   # required by Logic to open
 
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     write_whole(path, write)
 

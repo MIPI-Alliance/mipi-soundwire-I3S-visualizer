@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import swi3score
 
+from swi3s_studio.analysis import subcapture
 from swi3s_studio.analysis.subcapture import capture_to_symbols, locate_subcapture
 from swi3s_studio.ingest import transitions
 from swi3s_studio.ingest.capture import Capture
@@ -25,16 +26,16 @@ def test_low_entropy_sub_is_bounded_not_a_hang():
     clk = (np.arange(1, n + 1, dtype=np.int64) * 2).astype(np.uint64)
     # data never toggles -> every clock edge samples data level 0 (a constant pattern)
     main = Capture(clock_edges=clk, data_edges=np.zeros(0, dtype=np.uint64),
-                   initial_clock=False, initial_data=False, sample_rate_hz=1_000_000)
+                   initial_clock=False, initial_data=False, sample_rate_hz=1_000_000, source="test")
     sub = Capture(clock_edges=(np.arange(1, 601, dtype=np.int64) * 2).astype(np.uint64),
                   data_edges=np.zeros(0, dtype=np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000)
+                  initial_clock=False, initial_data=False, sample_rate_hz=1_000_000, source="test")
     t0 = time.time()
     matches = locate_subcapture(main, sub)          # constant sub -> matches (capped/collapsed)
     # A sub whose sampled data alternates every clock edge (main's is constant 0) cannot
-    # match, and exercises the seed path.
+    # match, and exercises the seed path. Its lines start at one level, so it is no pair.
     sub2 = Capture(clock_edges=sub.clock_edges, data_edges=sub.clock_edges - 1,
-                   initial_clock=False, initial_data=True, sample_rate_hz=1_000_000)
+                   initial_clock=False, initial_data=False, sample_rate_hz=1_000_000, source="test")
     assert locate_subcapture(main, sub2) == []
     # A LOOSE BOUND HERE, THE TIGHT ONE IN THE PERF LANE. Wall-clock CEILINGS belong behind
     # the `perf` marker (docs/TESTING.md); this bound only catches an O(N * hits) hang, which
@@ -108,7 +109,7 @@ def _slice_capture(main: Capture, clock_lo_idx: int, clock_hi_idx: int) -> tuple
         data_edges=sub_dat.astype(np.uint64),
         initial_clock=initial_clock,
         initial_data=initial_data,
-        sample_rate_hz=main.sample_rate_hz,
+        sample_rate_hz=main.sample_rate_hz, source="test"
     )
     return sub, origin
 
@@ -128,7 +129,7 @@ def _rescale_capture(cap: Capture, new_rate: int) -> Capture:
     dat = np.unique(dat)
     return Capture(clock_edges=clk, data_edges=dat,
                   initial_clock=cap.initial_clock, initial_data=cap.initial_data,
-                  sample_rate_hz=new_rate)
+                  sample_rate_hz=new_rate, source="test")
 
 
 def _make_main() -> Capture:
@@ -181,7 +182,7 @@ def test_unrelated_subcapture_does_not_match():
     dat = np.sort(dat_positions).astype(np.uint64)
     bogus = Capture(clock_edges=clk, data_edges=dat,
                     initial_clock=False, initial_data=bool(rng.integers(0, 2)),
-                    sample_rate_hz=RATE)
+                    sample_rate_hz=RATE, source="test")
 
     matches = locate_subcapture(main, bogus)
     assert matches == [], matches
@@ -223,7 +224,7 @@ def test_matches_with_swapped_clock_data_orientation():
     sub, origin = _slice_capture(main, n_edges // 2, n_edges // 2 + 3000)
     swapped = Capture(clock_edges=sub.data_edges, data_edges=sub.clock_edges,
                       initial_clock=sub.initial_data, initial_data=sub.initial_clock,
-                      sample_rate_hz=sub.sample_rate_hz)
+                      sample_rate_hz=sub.sample_rate_hz, source="test")
     diag = {}
     matches = locate_subcapture(main, swapped, diagnostics=diag)
     assert matches, "swapped-orientation sub should still be located"
@@ -237,7 +238,7 @@ def _unrelated_pair():
     clk = np.cumsum(rng.integers(2, 8, size=3000)).astype(np.uint64)
     dat = np.sort(rng.choice(clk[:-1], size=1000, replace=False)).astype(np.uint64)
     bogus = Capture(clock_edges=clk, data_edges=dat, initial_clock=False,
-                    initial_data=True, sample_rate_hz=RATE)
+                    initial_data=True, sample_rate_hz=RATE, source="test")
     return main, bogus
 
 
@@ -315,7 +316,7 @@ def _make_multirate(gaps_by_region, seed=3):
     dat = (clk[chg] - 1).astype(np.uint64)            # data edge just before a changing bit
     cap = Capture(clock_edges=clk.astype(np.uint64), data_edges=dat,
                   initial_clock=False, initial_data=bool(bits[0]),
-                  sample_rate_hz=1_000_000)
+                  sample_rate_hz=1_000_000, source="test")
     return cap, clk
 
 
@@ -335,7 +336,7 @@ def test_locates_slice_in_a_multi_rate_main():
                     .astype(np.int64) - s0).astype(np.uint64),
         initial_clock=bool(main.initial_clock) ^ bool(np.count_nonzero(ce < s0) & 1),
         initial_data=bool(main.initial_data) ^ bool(np.count_nonzero(de.astype(np.int64) < s0) & 1),
-        sample_rate_hz=main.sample_rate_hz)
+        sample_rate_hz=main.sample_rate_hz, source="test")
     diag = {}
     matches = locate_subcapture(main, sub, diagnostics=diag)
     assert matches, diag
@@ -358,7 +359,7 @@ def _dlv(n, seed):
     gaps = np.random.default_rng(seed).integers(8, 40, n)
     e = np.cumsum(gaps).astype(np.uint64)
     return Capture(clock_edges=e, data_edges=e.copy(), initial_clock=False,
-                   initial_data=True, sample_rate_hz=1_000_000)
+                   initial_data=True, sample_rate_hz=1_000_000, source="test")
 
 
 def test_a_dlv_capture_is_refused_not_matched_everywhere():
@@ -378,7 +379,7 @@ def test_empty_or_oversized_sub_returns_no_matches():
     main = _make_main()
     empty = Capture(clock_edges=np.asarray([], dtype=np.uint64),
                     data_edges=np.asarray([], dtype=np.uint64),
-                    initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                    initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     assert locate_subcapture(main, empty) == []
 
     # A "sub" bigger than main can't match anywhere.
@@ -402,7 +403,7 @@ def _cap_from_bits(bits, gap: int = 4) -> Capture:
     prev = np.concatenate([[0], bits[:-1]])
     dat = clk[bits != prev] - 1
     return Capture(clock_edges=clk.astype(np.uint64), data_edges=dat.astype(np.uint64),
-                   initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                   initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
 
 
 def test_a_data_edge_on_a_clock_edge_sample_is_read_before_it_as_the_decoder_does():
@@ -413,7 +414,7 @@ def test_a_data_edge_on_a_clock_edge_sample_is_read_before_it_as_the_decoder_doe
     def cap(scale, data_at):
         return Capture(clock_edges=np.array([10, 20, 30, 40], dtype=np.uint64) * scale,
                        data_edges=np.array([data_at], dtype=np.uint64),
-                       initial_clock=False, initial_data=False, sample_rate_hz=RATE * scale)
+                       initial_clock=False, initial_data=False, sample_rate_hz=RATE * scale, source="test")
     assert capture_to_symbols(cap(1, 20)).syms.tolist() == [0, 0, 1, 1]
     # One sample earlier the edge is seen by the clock edge at 20 (symbol 1 at index 1).
     assert capture_to_symbols(cap(1, 19)).syms.tolist() == [0, 1, 1, 1]
@@ -422,7 +423,7 @@ def test_a_data_edge_on_a_clock_edge_sample_is_read_before_it_as_the_decoder_doe
     # Sample 0 has no earlier sample: it reads itself.
     first = Capture(clock_edges=np.array([0, 10], dtype=np.uint64),
                     data_edges=np.array([0], dtype=np.uint64), initial_clock=False,
-                    initial_data=False, sample_rate_hz=RATE)
+                    initial_data=False, sample_rate_hz=RATE, source="test")
     assert capture_to_symbols(first).syms.tolist() == [1, 1]
 
 
@@ -580,3 +581,216 @@ def test_the_exact_search_path_collapses_overlapping_hits_to_one_match(monkeypat
     assert matches[0]["start_sample"] == 4
     # A sub as long as the main matches it on this path too.
     assert len(locate_subcapture(_cap_from_bits(sub), _cap_from_bits(sub))) == 1
+
+
+# ---- a match agrees on the clock's timing and the data activity between clock edges --------
+#
+# The waveforms are built in continuous time, one clock phase per unit, and each capture samples
+# them at its own rate (S samples per unit) and its own phase, as two acquisitions of one signal
+# do. The tolerance is one sample of each capture plus a jitter budget of one sample of the
+# coarser capture per edge (subcapture's module header): 4 samples at equal rates.
+
+_BITS = np.random.default_rng(128).integers(0, 2, 6000)
+_S0, _S1 = 2000, 2400                    # the reference is _BITS[_S0:_S1]
+
+
+def _wave(bits, *, stop_at=None, stop_len=0.0, ui_change_at=None, factor=1.0, duty=0.5,
+          glitch_at=None, glitch=(0.55, 0.45), ramp=False):
+    """(clock edge times, data edge times) in clock phases: a clock edge per bit, the data
+    settling half a phase before it. Options add a clock stop of `stop_len` phases before edge
+    `stop_at`; scale every gap from edge `ui_change_at` on by `factor`; split each clock period
+    `duty`:`1 - duty`; put a data pulse in the gap before edge `glitch_at`, its edges `glitch`
+    (fractions of that gap) before the edge, when the data level holds across the gap; or
+    scale the gaps by 1.1 every three edges up to 10 (`ramp`)."""
+    clk, dat, t, level, prev, scale = [], [], 3.0, 0, 1.0, 1.0
+    for k, b in enumerate(bits):
+        if ramp and k and k % 3 == 0:
+            scale = min(scale * 1.1, 10.0)
+        f = factor if ui_change_at is not None and k >= ui_change_at else scale
+        g = f * 2 * (duty if k % 2 else 1 - duty)
+        if stop_at is not None and k == stop_at:
+            t += stop_len
+        if b != level:
+            dat.append(t - prev / 2)
+            level = b
+        elif glitch_at is not None and k == glitch_at:
+            dat += [t - prev * glitch[0], t - prev * glitch[1]]
+        clk.append(t)
+        t += g
+        prev = g
+    return np.asarray(clk), np.asarray(dat)
+
+
+def _sampled(wave, S, *, phase=0.0, jitter_seed=None):
+    """`wave` sampled at S samples per clock phase from `phase`, with each clock and data edge
+    moved by up to one sample at random when `jitter_seed` is given."""
+    def at(times):
+        e = np.floor(times * S + phase).astype(np.int64)
+        if jitter_seed is not None:
+            e = e + np.random.default_rng(jitter_seed + e.size).integers(-1, 2, e.size)
+        return np.unique(e)
+    rate = int(round(S * 1_000_000))
+    return Capture(at(wave[0]).astype(np.uint64), at(wave[1]).astype(np.uint64), False, False,
+                   rate, source="test")
+
+
+def _found(main, sub, plant, monkeypatch=None, exact=False):
+    if exact:
+        monkeypatch.setattr(subcapture, "_CONVOLVE_BUDGET", 0)
+    hits = locate_subcapture(main, sub)
+    return [h for h in hits if abs(h["start_sample"] - plant) <= 2 * main.sample_rate_hz // 1_000_000
+            and h["score"] >= subcapture.DEFAULT_SCORE_THRESHOLD]
+
+
+_DIFFS = ([(f"ref-stop-{n}", dict(stop_at=200, stop_len=2.0 * n), None) for n in (1, 10, 1000, 100000)]
+          + [(f"main-stop-{n}", None, dict(stop_at=_S0 + 200, stop_len=2.0 * n))
+             for n in (1, 10, 1000, 100000)]
+          + [(f"ref-ui-x{f:g}", dict(ui_change_at=200, factor=f), None) for f in (1.5, 2.0, 10.0)]
+          + [(f"ref-duty-{d:g}", dict(duty=d), None) for d in (0.25, 0.1)]
+          + [("ref-data-glitch", dict(glitch_at=200), None)])
+
+
+@pytest.mark.parametrize("exact", [False, True], ids=["convolve", "exact"])
+@pytest.mark.parametrize("name,ref_kw,main_kw", _DIFFS, ids=[d[0] for d in _DIFFS])
+def test_a_clock_difference_is_no_match(name, ref_kw, main_kw, exact, monkeypatch):
+    """The data bits at the clock edges agree, but the clock's timing or the data activity
+    between clock edges differs: no match, on both search paths (20 samples per phase)."""
+    main = _sampled(_wave(_BITS, **(main_kw or {})), 20, phase=0.3)
+    sub = _sampled(_wave(_BITS[_S0:_S1], **(ref_kw or {})), 20, phase=0.7)
+    assert not _found(main, sub, int(main.clock_edges[_S0]), monkeypatch, exact)
+
+
+# At 40 samples per phase the tolerance (4 samples) is 0.1 of a phase.
+_GLITCH_NEAR = [(f"{side}-{where}", side, where) for side in ("closing", "opening")
+                for where in ("inside", "past-twice")]
+
+
+@pytest.mark.parametrize("exact", [False, True], ids=["convolve", "exact"])
+@pytest.mark.parametrize("name,side,where", _GLITCH_NEAR, ids=[g[0] for g in _GLITCH_NEAR])
+def test_a_data_glitch_near_a_clock_edge_matches_within_the_tolerance(name, side, where,
+                                                                      exact, monkeypatch):
+    """A data pulse 0.1 of a phase wide, only in the reference, whose nearer edge lies 3
+    samples from the clock edge closing or opening its gap (inside the 4-sample tolerance)
+    matches on both search paths; at 9 samples (past twice the tolerance) it is refused."""
+    near = {"inside": 0.075, "past-twice": 0.225}[where]
+    pulse = (near + 0.1, near) if side == "closing" else (1 - near, 1 - near - 0.1)
+    main = _sampled(_wave(_BITS), 40, phase=0.3)
+    plain = _sampled(_wave(_BITS[_S0:_S1]), 40, phase=0.7)
+    sub = _sampled(_wave(_BITS[_S0:_S1], glitch_at=200, glitch=pulse), 40, phase=0.7)
+    assert sub.data_edges.size == plain.data_edges.size + 2
+    assert bool(_found(main, sub, int(main.clock_edges[_S0]), monkeypatch, exact)) == (
+        where == "inside")
+
+
+_UI_CHANGE = [(f, S) for f in (1.1, 1.25, 1.4) for S in (4, 8, 24, 48)
+              if (f - 1) * S <= 2 or (f - 1) * S > 6]
+
+
+@pytest.mark.parametrize("f,S", _UI_CHANGE, ids=[f"x{f:g}-S{S}" for f, S in _UI_CHANGE])
+def test_a_ui_change_beyond_the_tolerance_is_no_match(f, S):
+    """A UI change of factor f moves each gap by (f - 1) * S samples: within 2 it matches (the
+    quantisation leaves it inside the tolerance), beyond 6 it does not (beyond it however the
+    two captures' phases fall)."""
+    main = _sampled(_wave(_BITS), S, phase=0.25)
+    sub = _sampled(_wave(_BITS[_S0:_S1], ui_change_at=200, factor=f), S, phase=0.75)
+    assert bool(_found(main, sub, int(main.clock_edges[_S0]))) == ((f - 1) * S <= 2)
+
+
+@pytest.mark.parametrize("S", [4, 24])
+def test_a_ramp_is_no_match(S):
+    main = _sampled(_wave(_BITS), S, phase=0.1)
+    sub = _sampled(_wave(_BITS[_S0:_S1], ramp=True), S, phase=0.6)
+    assert not _found(main, sub, int(main.clock_edges[_S0]))
+
+
+@pytest.mark.parametrize("S", [6, 8, 24])
+def test_jitter_within_the_budget_is_the_same_shape(S):
+    """The reference sampled at its own phase with every edge moved by up to one sample matches."""
+    main = _sampled(_wave(_BITS), S, phase=0.2)
+    for seed in range(5):
+        sub = _sampled(_wave(_BITS[_S0:_S1]), S, phase=0.2 + 0.13 * (seed + 1),
+                       jitter_seed=seed)
+        assert _found(main, sub, int(main.clock_edges[_S0])), seed
+
+
+@pytest.mark.parametrize("factor", [0.5, 3, 4, 7.3])
+def test_the_same_waveform_at_another_rate_matches(factor):
+    main = _sampled(_wave(_BITS), 20, phase=0.4)
+    sub = _sampled(_wave(_BITS[_S0:_S1]), 20 * factor, phase=0.9)
+    hits = _found(main, sub, int(main.clock_edges[_S0]))
+    assert hits and hits[0]["score"] == 1.0
+
+
+def test_a_data_edge_across_a_clock_edge_is_the_same_activity():
+    """A data edge moved across a clock edge changes one data bit and no gap's activity: a
+    match."""
+    main = _sampled(_wave(_BITS), 20, phase=0.4)
+    clk, dat = _wave(_BITS[_S0:_S1])
+    k = int(np.searchsorted(dat, clk[200]))
+    dat = dat.copy()
+    dat[k] = clk[200] + 0.4                       # from before clock edge 200 to after it
+    sub = _sampled((clk, np.sort(dat)), 20, phase=0.9)
+    assert _found(main, sub, int(main.clock_edges[_S0]))
+
+
+def test_the_debug_timing_names_each_stage_and_its_size(monkeypatch, capsys):
+    """With SWI3S_LOCATE_DEBUG set, each locate stage prints its time, and the symbol count
+    of a stage that reduces to symbols."""
+    monkeypatch.setattr(subcapture, "_DEBUG", True)
+    main = _make_main()
+    sub, _origin = _slice_capture(main, 400, 900)
+    assert locate_subcapture(main, sub)
+    err = capsys.readouterr().err
+    assert "[locate] reduce main:" in err and "[locate] search as-loaded:" in err
+
+
+# ---- a data edge near a clock edge, at independent phases and rates --------------------------
+
+_HALF = 40e-9                               # a 12.5 MHz clock's half period
+
+
+def _tight_wave(stop=None):
+    """(clock times, data times) in seconds: a toggle in half of the gaps, mid-gap, except 1 % of
+    them 0.5 ns before the clock edge that ends the gap. `stop` lengthens the gap after clock
+    edge `stop` by one whole gap."""
+    rng = np.random.default_rng(5)
+    n = 20000
+    c = 1e-6 + np.arange(n) * _HALF
+    tog = np.flatnonzero(rng.uniform(size=n - 1) < 0.5)
+    tight = rng.uniform(size=tog.size) < 0.01
+    d = np.where(tight, c[tog + 1] - 0.5e-9, c[tog] + _HALF / 2)
+    if stop is not None:
+        c, d = c.copy(), d.copy()
+        c[stop + 1:] += _HALF
+        d[d > c[stop]] += _HALF
+    return c, np.sort(d)
+
+
+def _at_rate(times, lo, hi, rate, phase, initial=False):
+    k = np.searchsorted(times, lo), np.searchsorted(times, hi)
+    s = np.floor((times[k[0]:k[1]] - lo) * rate + phase).astype(np.int64)
+    return np.unique(s).astype(np.uint64), bool(initial) ^ bool(k[0] & 1)
+
+
+def _tight_capture(wave, rate, phase, lo=0.0, hi=1.0):
+    (ce, ic), (de, idt) = (_at_rate(t, lo, hi, rate, phase) for t in wave)
+    return Capture(ce, de, ic, idt, int(rate), source="test")
+
+
+@pytest.mark.parametrize("r_main,r_sub", [(500e6, 100e6), (500e6, 250e6), (100e6, 500e6)],
+                         ids=["500-100", "500-250", "100-500"])
+def test_a_data_edge_near_a_clock_edge_may_fall_on_either_side(r_main, r_sub):
+    """A data edge 0.5 ns before a clock edge falls before it in one capture and on it in the
+    other, at independent phases and rates: the recurrence is found at every phase. One gap a
+    whole gap longer in the sub is no recurrence."""
+    rng = np.random.default_rng(1)
+    wave = _tight_wave()
+    hit = lambda main, sub, want: any(  # noqa: E731
+        abs(int(m["start_sample"]) - want) < 0.2e-6 * r_main for m in locate_subcapture(main, sub))
+    for _trial in range(8):
+        i0 = int(rng.integers(1000, wave[0].size - 2000))
+        lo, hi = wave[0][i0] - 5e-9, wave[0][i0 + 1000] + 5e-9
+        main = _tight_capture(wave, r_main, rng.uniform())
+        assert hit(main, _tight_capture(wave, r_sub, rng.uniform(), lo, hi), lo * r_main), i0
+        stopped = _tight_capture(_tight_wave(stop=i0 + 300), r_sub, rng.uniform(), lo, hi)
+        assert not hit(main, stopped, lo * r_main), i0

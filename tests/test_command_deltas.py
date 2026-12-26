@@ -379,14 +379,14 @@ def test_a_re_decode_keeps_the_commands_column_widths():
     win = _win()
     view = win._cmd_view
     view.setColumnWidth(_col(view, "Opcode"), 151)
-    win._redecode_preserving(lambda fork: fork)
+    win._load_async(lambda fork: fork, kind="redecode")
     pump_loads(win)
     assert view.columnWidth(_col(view, "Opcode")) == 151
     win = _two_links()
     win.set_group_link("commands", 0)
     win.links[1].view.col_widths = {"Opcode": 152}      # as a workspace restores them
     with win._as_link(1):
-        win._redecode_preserving(lambda fork: fork)
+        win._load_async(lambda fork: fork, kind="redecode")
     pump_loads(win)
     win.set_group_link("commands", 1)
     assert win._cmd_view.columnWidth(_col(win._cmd_view, "Opcode")) == 152

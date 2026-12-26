@@ -1,17 +1,14 @@
 """The command lines and listings of the small tools: a mistyped option is refused, a
 non-ASCII path is read, a bad tree is an error, and the launchers and the bundle spec carry
 what they promise. Every tree and repository here is synthetic."""
-import importlib.metadata
 import os
 import pathlib
 import re
-import subprocess
 import sys
-import time
 import types
 
 import pytest
-from conftest import commit_files, git_in, load_tool
+from conftest import commit_files, git_in, load_tool, write_junit_report
 
 pytestmark = pytest.mark.platform
 
@@ -19,6 +16,13 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 _tool = load_tool
+
+
+def _child(cmd, code=0, out="", err="", timed_out=False):
+    """What tools/proctree.py's run returns for a child `cmd` that ended with `code`, having
+    written the JUnit XML report `cmd` asks for."""
+    write_junit_report(cmd)
+    return _tool("proctree").Run(list(cmd), code, out, err, timed_out, out.encode("utf-8"))
 
 
 # Private-range addresses are assembled at run time so this file carries none for the scan.
@@ -61,31 +65,30 @@ def test_the_gate_accepts_every_option_it_documents():
 def test_the_native_cpp_suite_runner_comes_from_the_environment(monkeypatch):
     g = _tool("gate")
     monkeypatch.delenv("SWI3S_NATIVE_CPP_SUITE", raising=False)
-    g._NOT_RUN[:] = []
-    g.check_native_cpp()
-    assert len(g._NOT_RUN) == 1 and "SWI3S_NATIVE_CPP_SUITE" in g._NOT_RUN[0]
+    result = g.check_native_cpp()
+    assert result.outcome is g.Outcome.NO_RESULT
+    assert len(result.notes) == 1 and "SWI3S_NATIVE_CPP_SUITE" in result.notes[0]
 
 
-@pytest.mark.parametrize("script, rc, failed, not_run", [
-    ("runner.sh", 0, [], 0), ("runner.sh", 1, ["native C++ suite"], 0),
-    ("absent.sh", 0, [], 1)])
+@pytest.mark.parametrize("script, rc, want", [
+    ("runner.sh", 0, "PASS"), ("runner.sh", 1, "FAIL"), ("runner.sh", 2, "ERROR"),
+    ("absent.sh", 0, "NO_RESULT")])
 def test_the_native_cpp_suite_runs_the_script_the_variable_names(tmp_path, monkeypatch, script,
-                                                                  rc, failed, not_run):
-    """The runner $SWI3S_NATIVE_CPP_SUITE names is run with bash and its exit status is the
-    check's; a variable naming no file is NOT RUN and runs nothing."""
+                                                                  rc, want):
+    """The runner $SWI3S_NATIVE_CPP_SUITE names is run with bash and its exit status decides
+    the check (tools/outcome.py, a checker: 1 found a problem); a variable naming no file has no
+    result and runs nothing."""
     g = _tool("gate")
     (tmp_path / "runner.sh").write_text("exit 0\n", encoding="utf-8")
     runner = str(tmp_path / script)
     monkeypatch.setenv("SWI3S_NATIVE_CPP_SUITE", runner)
     monkeypatch.setattr(g, "_WINDOWS", False)
     ran = []
-    monkeypatch.setattr(g, "_run", lambda cmd, **k: ran.append(cmd)
-                        or subprocess.CompletedProcess(cmd, rc))
-    g._FAILED[:] = []
-    g._NOT_RUN[:] = []
-    g.check_native_cpp()
-    assert g._FAILED == failed and len(g._NOT_RUN) == not_run
-    assert ran == ([] if not_run else [["bash", runner]])
+    monkeypatch.setattr(g, "_run", lambda cmd, **k: ran.append(cmd) or _child(cmd, rc))
+    result = g.check_native_cpp()
+    assert result.outcome is g.Outcome[want], result
+    assert want == "PASS" or result.notes[0].startswith("native C++ suite"), result
+    assert ran == ([] if want == "NO_RESULT" else [["bash", runner]])
 
 
 # ------------------------------------------------------------------------- tools/leak_scan.py
@@ -146,7 +149,7 @@ def test_without_git_a_revision_exits_two_and_the_working_tree_is_walked(
     def no_git(cmd, **kw):
         raise FileNotFoundError(cmd[0])
     monkeypatch.setattr(ls, "_ROOT", str(tmp_path))
-    monkeypatch.setattr(ls.subprocess, "run", no_git)
+    monkeypatch.setattr(ls, "proctree", types.SimpleNamespace(run=no_git))
     monkeypatch.delenv("SWI3S_LEAK_PATTERNS", raising=False)
     monkeypatch.setattr(sys, "argv", ["leak_scan.py", "HEAD"])
     assert ls.main() == 2
@@ -166,24 +169,19 @@ def test_a_listed_file_that_cannot_be_read_is_a_failure(tmp_path, monkeypatch, c
     monkeypatch.setattr(ls, "_ROOT", str(repo))
     monkeypatch.delenv("SWI3S_LEAK_PATTERNS", raising=False)
     monkeypatch.setattr(sys, "argv", ["leak_scan.py", "HEAD"])
-    real = subprocess.run
 
-    def refuse_show(cmd, *a, **k):
-        if cmd[:2] == ["git", "show"]:
-            return subprocess.CompletedProcess(cmd, 128, b"", b"fatal")
-        return real(cmd, *a, **k)
+    def refuse(ids, cwd, names=None):
+        raise ls.Unreadable(f"{names[0]}: git cat-file did not return blob {ids[0]}")
 
-    monkeypatch.setattr(ls.subprocess, "run", refuse_show)
-    assert ls.main() == 1
-    assert "COULD NOT BE READ" in capsys.readouterr().out
+    monkeypatch.setattr(ls, "git_blobs", refuse)
+    assert ls.main() == 2
+    assert "a.md: git cat-file did not return blob" in capsys.readouterr().err
 
 
 def test_the_private_address_patterns_separate_addresses_from_citations():
     ls = _tool("leak_scan")
-    hit = [re.compile(rx) for rx, _ in ls._STRUCTURAL]
-
     def found(text):
-        return any(r.search(text) for r in hit)
+        return any(match.find(text) for match, _ in ls._STRUCTURAL)
 
     assert found(f"a host at {_PRIVATE_10}.") and found(_PRIVATE_192B)
     assert found(f"a host at {_PRIVATE_172}")
@@ -206,11 +204,28 @@ def test_native_coverage_reports_only_this_checkouts_native_sources(tmp_path, mo
                 "native/CMakeLists.txt"):
         (root / rel).write_text("", encoding="utf-8")
     monkeypatch.setattr(nc, "_ROOT", str(root))
-    assert [os.path.relpath(p, root) for p in nc._native_sources()] == \
-        [os.path.join("native", "swi3score", "a.cpp"), os.path.join("native", "swi3score", "a.h")]
+    # Paths from the checkout's root, where llvm-cov runs, so the command line does not grow
+    # with the checkout's own path.
+    assert nc._native_sources() == ["native/swi3score/a.cpp", "native/swi3score/a.h"]
     header = "Filename   Regions  Missed Regions\n-----------------\n"
     assert nc._lists_native_source(header + "Decoder.cpp   10  0\nTOTAL  10  0\n")
     assert not nc._lists_native_source(header + "TOTAL  0  0\n")
+
+
+def test_native_coverage_runs_llvm_cov_at_the_checkouts_root(tmp_path, monkeypatch):
+    """Both llvm-cov calls run in the checkout's root with $PWD set to it, where the relative
+    SOURCES name this checkout's files."""
+    nc = _tool("native_coverage")
+    calls = []
+
+    def run(argv, **kw):
+        calls.append((list(argv), kw))
+        return nc.proctree.Run(list(argv), 0, ".so\n", "", False)
+    monkeypatch.setattr(nc.proctree, "run", run)
+    nc._measure(str(tmp_path / "out"), str(tmp_path), "clang++", ["llvm-profdata"], ["llvm-cov"])
+    cov = [kw for argv, kw in calls if argv[0] == "llvm-cov"]
+    assert len(cov) == 2, calls
+    assert all(kw["cwd"] == nc._ROOT and kw["env"]["PWD"] == nc._ROOT for kw in cov), cov
 
 
 @pytest.mark.parametrize("argv", [["--out"], ["--outt", "x"], ["--out", "a", "b"],
@@ -291,22 +306,33 @@ def _changed_tests_in(tmp_path, monkeypatch, files):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(text, encoding="utf-8")
     monkeypatch.setattr(ct, "_ROOT", str(tmp_path))
+    monkeypatch.setattr(ct, "_files", lambda: sorted(
+        p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()))
     return ct
 
 
 def test_a_module_imported_by_name_from_the_package_maps_to_its_tests(tmp_path, monkeypatch):
-    assert "tests/test_cli.py" in _tool("changed_tests").tests_for(["swi3s_studio/cli.py"])
-    ct = _changed_tests_in(tmp_path, monkeypatch, {
+    """In a git checkout holding this tree's cli.py and test_cli.py, listed by git as the tool
+    lists any checkout, the module maps to its test file; the test makes the checkout, so it
+    runs in a tree without git (a guest's)."""
+    ct = _tool("changed_tests")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_in(repo, "init", "-q")
+    commit_files(repo, {rel: pathlib.Path(_ROOT, rel).read_bytes() for rel in (
+        "swi3s_studio/__init__.py", "swi3s_studio/cli.py", "tests/test_cli.py")})
+    monkeypatch.setattr(ct, "_ROOT", str(repo))
+    assert ct.tests_for(["swi3s_studio/cli.py"]) == ["tests/test_cli.py"]
+    ct = _changed_tests_in(tmp_path / "synthetic", monkeypatch, {
         "tests/test_cli.py": "from swi3s_studio import cli\n",
         "tests/test_launch.py": "import swi3s_studio.app\n",
         "tests/test_exit.py": "def f():\n    from swi3s_studio.app import main\n",
         "tests/test_other.py": "x = 1\n"})
     assert ct.tests_for(["swi3s_studio/cli.py"]) == ["tests/test_cli.py"]
     assert ct.tests_for(["swi3s_studio/app.py"]) == ["tests/test_exit.py", "tests/test_launch.py"]
-    assert ct.imported_modules("from swi3s_studio import cli, session\n") >= \
+    assert ct.pysource.references("from swi3s_studio import cli, session\n",
+                                  path="tests/t.py").modules >= \
         {"swi3s_studio.cli", "swi3s_studio.session"}
-    assert "swi3s_studio.model.registers" in ct.imported_modules(
-        "from swi3s_studio.model import registers\n")
 
 
 def test_a_module_the_suite_support_files_import_maps_to_the_tests_they_serve(tmp_path,
@@ -366,20 +392,19 @@ def test_run_fails_when_a_changed_package_or_native_file_has_no_test(tmp_path, m
     assert ct.main(["--run"]) == 0
 
 
-def test_an_uncovered_package_file_exits_3_whatever_the_picked_tests_do(tmp_path, monkeypatch,
-                                                                        capsys):
-    """The status is 3 when a picked test fails as it is when the picked tests pass, and the
-    output names the file."""
-    import subprocess
+def test_an_uncovered_package_file_exits_3_unless_a_picked_test_fails(tmp_path, monkeypatch,
+                                                                      capsys):
+    """With the picked tests passing the status is 3 (no result for the uncovered file); a
+    failing picked test makes it 1. Either way the output names the file."""
     ct = _changed_tests_in(tmp_path, monkeypatch, {
         "swi3s_studio/__init__.py": "", "swi3s_studio/alone.py": "Y = 2\n",
         "swi3s_studio/session.py": "Z = 3\n", "tests/test_s.py": "import swi3s_studio.session\n"})
     monkeypatch.setattr(ct, "changed_files",
                         lambda base: ["swi3s_studio/alone.py", "swi3s_studio/session.py"])
-    for status in (0, 1):
-        monkeypatch.setattr(ct.subprocess, "run",
-                            lambda cmd, status=status, **k: subprocess.CompletedProcess(cmd, status))
-        assert ct.main(["--run"]) == 3, status
+    for status, want in ((0, 3), (1, 1)):
+        monkeypatch.setattr(ct.proctree, "run",
+                            lambda cmd, status=status, **k: _child(cmd, status))
+        assert ct.main(["--run"]) == want, status
         assert "no test file covers swi3s_studio/alone.py" in capsys.readouterr().out
 
 
@@ -410,8 +435,8 @@ def test_run_gives_pytest_the_environment_the_gate_gives_it(tmp_path, monkeypatc
     for name in ("PYQTGRAPH_QT_LIB", "PYTHONUTF8"):
         monkeypatch.setenv(name, "other")
     seen: list = []
-    monkeypatch.setattr(ct.subprocess, "run", lambda cmd, **kw: seen.append(kw["env"]) or
-                        subprocess.CompletedProcess(cmd, 0))
+    monkeypatch.setattr(ct.proctree, "run", lambda cmd, **kw: seen.append(kw["env"]) or
+                        _child(cmd))
     assert ct.main(["--run"]) == 0
     gate_env = _tool("gate")._env()
     for name in ("PYTHONPATH", "QT_QPA_PLATFORM", "PYQTGRAPH_QT_LIB", "PYTHONUTF8"):
@@ -476,9 +501,9 @@ def test_a_changed_fixture_or_data_file_maps_to_the_tests_naming_it_or_its_reade
 
 def test_any_other_changed_file_outside_docs_maps_to_the_tests_naming_it(
         tmp_path, monkeypatch, capsys):
-    """Example data, package data, workflow files and top-level files run the test files
-    naming their file name or path; docs/ and a file no test names run nothing and are listed
-    as not mapped."""
+    """Example data, package data, workflow files, top-level files and docs run the test files
+    naming their file name or path; a file no test names runs nothing and is listed as not
+    mapped."""
     ct = _changed_tests_in(tmp_path, monkeypatch, {
         "tests/test_examples.py": "open('visualizer_examples/spec/x.csv')\n",
         "tests/test_assets.py": "name = 'check.svg'\n",
@@ -489,33 +514,46 @@ def test_any_other_changed_file_outside_docs_maps_to_the_tests_naming_it(
     assert ct.tests_for(["swi3s_studio/ui/assets/check.svg"]) == ["tests/test_assets.py"]
     assert ct.tests_for([".github/workflows/ci.yml"]) == ["tests/test_ci.py"]
     assert ct.tests_for(["README.md"]) == ["tests/test_readme.py"]
-    assert ct.tests_for(["docs/README.md"]) == []
+    assert ct.tests_for(["docs/README.md"]) == ["tests/test_readme.py"]
+    assert ct.tests_for(["docs/guide.md"]) == []
     monkeypatch.setattr(ct, "changed_files", lambda base: ["docs/a.md", "other.txt"])
     assert ct.main([]) == 0
     assert "not mapped (no test file selected): docs/a.md, other.txt" in capsys.readouterr().out
 
 
-def test_the_importing_tests_follow_a_chain_and_every_spelling_of_an_import():
-    ct = _tool("changed_tests")
-    text = {"tests/test_a.py": "import helper\n",
-            "tests/test_b.py": "def f():\n    from test_a import x\n",
-            "tests/test_c.py": "from tests import helper, other\n",
-            "tests/test_d.py": "from tests.test_b import y\n",
-            "tests/test_e.py": "import helper_two\n"}
-    assert ct.importing_tests({"helper"}, text) == {
-        "tests/test_a.py", "tests/test_b.py", "tests/test_c.py", "tests/test_d.py"}
-    assert ct.importing_tests({"nothing"}, text) == set()
+def test_the_importing_tests_follow_a_chain_and_four_spellings_of_an_import(tmp_path,
+                                                                           monkeypatch):
+    ct = _changed_tests_in(tmp_path, monkeypatch, {
+        "tests/helper.py": "", "tests/other.py": "", "tests/helper_two.py": "",
+        "tests/test_a.py": "import helper\n",
+        "tests/test_b.py": "def f():\n    from test_a import x\n",
+        "tests/test_c.py": "from tests import other, helper\n",
+        "tests/test_d.py": "from tests.test_b import y\n",
+        "tests/test_e.py": "import helper_two\n"})
+    assert ct.tests_for(["tests/helper.py"]) == [
+        "tests/test_a.py", "tests/test_b.py", "tests/test_c.py", "tests/test_d.py"]
 
 
 def _pytest_workers(ct, monkeypatch, argv, env=None):
     """The `-n` value `ct.main(argv)` hands pytest, with $SWI3S_TEST_WORKERS set to `env` (unset
-    for None); the exit status when it refuses the command line."""
+    for None); the exit status when it refuses the command line. An `@path` argument stands
+    for the arguments its file lists."""
     monkeypatch.delenv("SWI3S_TEST_WORKERS", raising=False)
     if env is not None:
         monkeypatch.setenv("SWI3S_TEST_WORKERS", env)
     seen: list = []
-    monkeypatch.setattr(ct.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or
-                        subprocess.CompletedProcess(cmd, 0))
+
+    def run(cmd, **kw):
+        listed = []
+        for a in cmd:
+            if a.startswith("@"):
+                with open(a[1:], encoding="utf-8") as f:
+                    listed += f.read().splitlines()
+            else:
+                listed.append(a)
+        seen.append(listed)
+        return _child(cmd)
+    monkeypatch.setattr(ct.proctree, "run", run)
     code = ct.main(argv)
     if not seen:
         return code
@@ -605,10 +643,15 @@ def _convert(conv, capsys, *argv):
 def test_the_converter_names_a_file_once_and_reports_each_failure_as_an_error_line(
         tmp_path, capsys):
     conv = _tool(os.path.join("csv_converter", "convert_174"))
+    bad = tmp_path / "bad.csv"
+    bad.write_text("Columns per Row,24\nS0 Width,x\n", encoding="utf-8")
+    code, got = _convert(conv, capsys, str(bad))
+    assert code == 1 and got.err.count("bad.csv") == 1 and got.err.startswith("error: bad.csv: ")
     binary = tmp_path / "bin.csv"
     binary.write_bytes(b"\xff\xfe\x00\x80\x81")
     code, got = _convert(conv, capsys, str(binary))
-    assert code == 1 and got.err.count("bin.csv") == 1 and got.err.startswith("error: bin.csv: ")
+    assert code == 0 and "warning: bin.csv: the file is not UTF-8: read as latin-1" in got.err
+    assert "ImportIssueWarning" not in got.err
     ok = tmp_path / "ok.csv"
     ok.write_text("Columns per Row,24\n", encoding="utf-8")
     code, got = _convert(conv, capsys, str(ok), "-o", str(ok / "x" / "y.csv"))
@@ -670,226 +713,18 @@ def test_run_ps1_does_not_send_users_to_the_debug_binaries_for_headers():
     assert "debug binaries" not in _text("run.ps1")
 
 
-def test_the_bundle_carries_the_licences_and_a_real_identifier():
+def test_the_bundle_spec_names_no_placeholder_identifier():
     spec = _text("swi3s-studio.spec")
-    assert '"LICENSE.md"' in spec and "_notice_datas()" in spec
     assert "com.example" not in spec and "collect_dynamic_libs" not in spec
 
 
-# Library and plugin paths as macOS, Windows and Linux bundles name them: those the spec leaves
-# out, and those the app or pyqtgraph loads.
-_UNSHIPPED_QT_PATHS = (
-    "PySide6/Qt/lib/QtVirtualKeyboard.framework/QtVirtualKeyboard",
-    "PySide6/Qt/lib/QtQuick.framework/QtQuick", "PySide6/Qt/lib/libQt6Qml.so.6",
-    "PySide6/Qt6Pdf.dll", "PySide6/Qt/plugins/imageformats/libqpdf.dylib",
-    "PySide6/plugins/imageformats/qpdf.dll",
-    "PySide6/Qt/plugins/platforminputcontexts/libqtvirtualkeyboardplugin.dylib",
-    "PySide6/Qt/plugins/generic/libqtuiotouchplugin.dylib")
-_SHIPPED_QT_PATHS = tuple(f"PySide6/Qt/lib/Qt{m}.framework/Qt{m}" for m in (
-    "Core", "Gui", "Widgets", "Svg", "Multimedia", "Network", "OpenGL", "OpenGLWidgets",
-    "Test", "DBus")) + ("Qt6Core.dll", "libQt6XcbQpa.so.6", "plugins/platforms/libqcocoa.dylib",
-                        "plugins/multimedia/libffmpegmediaplugin.dylib", "libavcodec.61.dylib")
-
-
-def test_the_bundle_leaves_out_the_qt_modules_the_app_does_not_load():
-    """`_UNSHIPPED_QT` names the virtual-keyboard and PDF plugins and QtVirtualKeyboard,
-    QtQuick, QtQml and QtPdf, and none of the Qt modules the app or pyqtgraph loads; the spec
-    applies it to the binaries and the data."""
-    import re
-    spec = _text("swi3s-studio.spec")
-    m = re.search(r"_UNSHIPPED_QT = re\.compile\(\s*(r\"[^\"]+\")\)", spec)
-    assert m, "the spec's _UNSHIPPED_QT was not found"
-    pattern = re.compile(eval(m.group(1)))
-    assert all(pattern.search(p) for p in _UNSHIPPED_QT_PATHS)
-    assert not [p for p in _SHIPPED_QT_PATHS if pattern.search(p)]
-    assert "a.binaries = [b for b in a.binaries if not _UNSHIPPED_QT.search(" in spec
-    assert "a.datas = [d for d in a.datas if not _UNSHIPPED_QT.search(" in spec
-
-
-def _spec_notices():
-    """The spec's notice collection, as a namespace holding its functions."""
-    src = _text("swi3s-studio.spec")
-    ns = {"HERE": _ROOT}
-    exec("import importlib.metadata, os, re\n"
-         + src[src.index("_REQUIREMENTS ="):src.index("datas += _notice_datas()")], ns)
-    return ns
-
-
-_QT_LICENCE = "LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only"
-
-
-class _Wheel:
-    """A distribution as the spec reads it: its name, version, licence statement, and the
-    files its metadata lists."""
-
-    def __init__(self, name, files=(), version="6.11.1", licence=_QT_LICENCE):
-        self.metadata = {"Name": name, "License": licence}
-        self.version = version
-        self.files = list(files)
-        self.requires = []
-
-
-# The wheels each PySide6 release installs, none of which carries a notice file, and the
-# version of each release that the notice was reviewed for.
-_QT_WHEELS = {"6.11": ("PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6"),
-              "6.12": ("PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6",
-                       "PySide6_WebEngine", "PySide6_Pdf")}
-_REVIEWED = {"6.11": "6.11.1"}
-
-
-def _shipped_paths(shipped):
-    return [os.path.join(dest, os.path.basename(src)) for src, dest in shipped
-            if os.path.isfile(src)]
-
-
-def test_the_bundle_ships_every_notice_file_of_the_runtime_distributions_under_its_own_path():
-    ns = _spec_notices()
-    ns["_runtime_closure"] = lambda: ([importlib.metadata.distribution("numpy")]
-                                      + [_Wheel(n) for n in _QT_WHEELS["6.11"]])
-    shipped = ns["_notice_datas"]()
-    sources = [s for s, _dest in shipped]
-    assert len(set(sources)) == len(sources)
-    # No two notices land on one path: a distribution that bundles the licences of several
-    # components carries same-named files, each of which ships.
-    paths = _shipped_paths(shipped)
-    assert len(set(paths)) == len(paths)
-    numpy_files = [p for p in paths if p.startswith(os.path.join("licenses", "numpy", ""))]
-    metadata = [f for f in importlib.metadata.distribution("numpy").files
-                if ns["_NOTICE_FILE"].search(str(f))
-                and f.suffix.lower() in ("", ".txt", ".md", ".rst")]
-    assert len(numpy_files) == len(metadata) >= 1
-
-
-class _Unpacked(_Wheel):
-    """A distribution whose files are on disk under `root`."""
-
-    def __init__(self, name, root, files):
-        super().__init__(name, [pathlib.PurePosixPath(f) for f in files])
-        self.root = root
-
-    def locate_file(self, f):
-        return self.root / f
-
-
-def test_same_named_notice_files_of_one_distribution_each_ship_under_their_own_path(tmp_path):
-    files = ["pkg-1.0.dist-info/licenses/LICENSE.txt", "pkg/_vendor/a/LICENSE.txt",
-             "pkg/_vendor/b/LICENSE.txt", "pkg/_vendor/b/NOTICE", "pkg/module.py",
-             "pkg/licenses/logo.png"]
-    for rel in files:
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / rel).write_text("x", encoding="utf-8")
-    ns = _spec_notices()
-    ns["_runtime_closure"] = lambda: [_Unpacked("pkg", tmp_path, files)]
-    ns["_imports_qt_multimedia"] = lambda: False
-    ns["_python_licence"] = lambda: str(tmp_path / files[0])
-    paths = sorted(os.path.normpath(p) for p in _shipped_paths(ns["_notice_datas"]()))
-    assert paths == sorted([os.path.join("licenses", "pkg", *pathlib.PurePosixPath(f).parts)
-                            for f in files[:4]] + [os.path.join("licenses", "Python",
-                                                                "LICENSE.txt")])
-
-
-@pytest.mark.parametrize("release", sorted(_REVIEWED))
-def test_the_bundle_ships_the_notices_the_qt_for_python_wheels_do_not_carry(release):
-    ns = _spec_notices()
-    ns["_runtime_closure"] = lambda: [_Wheel(n, version=_REVIEWED[release])
-                                      for n in _QT_WHEELS[release]]
-    shipped = ns["_notice_datas"]()
-    assert (os.path.join(_ROOT, "data", "licenses", "Qt-for-Python"),
-            os.path.join("licenses", "Qt-for-Python")) in shipped
-    assert [s for s, d in shipped if d not in (os.path.join("licenses", "FFmpeg"),
-                                                os.path.join("licenses", "Python"))] == [
-        os.path.join(_ROOT, "data", "licenses", "Qt-for-Python")]
-    names = set(os.listdir(os.path.join(_ROOT, "data", "licenses", "Qt-for-Python")))
-    assert {"NOTICE.txt", "LGPL-3.0.txt", "GPL-3.0.txt", "THIRD-PARTY.txt"} <= names
-
-
-@pytest.mark.parametrize("release", sorted(_REVIEWED))
-def test_the_bundle_ships_the_ffmpeg_notice_and_lgpl_2_1_text_with_qt_multimedia(release):
-    ns = _spec_notices()
-    assert ns["_imports_qt_multimedia"]()
-    ns["_runtime_closure"] = lambda: [_Wheel(n, version=_REVIEWED[release])
-                                      for n in _QT_WHEELS[release]]
-    shipped = ns["_notice_datas"]()
-    assert (os.path.join(_ROOT, "data", "licenses", "FFmpeg"),
-            os.path.join("licenses", "FFmpeg")) in shipped
-    held = os.path.join(_ROOT, "data", "licenses", "FFmpeg")
-    assert {"NOTICE.txt", "LGPL-2.1.txt"} <= set(os.listdir(held))
-    with open(os.path.join(held, "LGPL-2.1.txt"), encoding="utf-8") as f:
-        assert "Version 2.1, February 1999" in f.read()
-
-
-def test_the_bundle_ships_no_ffmpeg_notice_without_a_qt_multimedia_import(tmp_path):
-    ns = _spec_notices()
-    package = tmp_path / "swi3s_studio"
-    package.mkdir()
-    (package / "view.py").write_text("from PySide6.QtCore import QObject\n", encoding="utf-8")
-    assert not ns["_imports_qt_multimedia"](str(tmp_path))
-    (package / "audio.py").write_text("try:\n    from PySide6.QtMultimedia import QAudio\n"
-                                      "except ImportError:\n    pass\n", encoding="utf-8")
-    assert ns["_imports_qt_multimedia"](str(tmp_path))
-
-
-def test_the_installed_runtime_closure_has_a_notice_for_every_distribution():
-    """The installed environment's notices; its Qt for Python release is a development one,
-    which tools/bundle_constraints.txt pins for a bundle."""
-    ns = _spec_notices()
-    ns["_unreviewed_qt"] = lambda dists: []
-    shipped = ns["_notice_datas"]()
-    paths = _shipped_paths(shipped)
-    assert len(set(paths)) == len(paths)
-    assert (os.path.join(_ROOT, "data", "licenses", "Qt-for-Python"),
-            os.path.join("licenses", "Qt-for-Python")) in shipped
-
-
-def test_the_bundle_ships_the_licence_of_the_interpreter_it_freezes():
-    ns = _spec_notices()
-    licence = ns["_python_licence"]()
-    assert licence is not None and os.path.isfile(licence)
-    with open(licence, encoding="utf-8", errors="replace") as f:
-        assert "PYTHON SOFTWARE FOUNDATION LICENSE" in f.read()
-    ns["_runtime_closure"] = lambda: []
-    ns["_imports_qt_multimedia"] = lambda: False
-    assert ns["_notice_datas"]() == [(licence, os.path.join("licenses", "Python"))]
-    ns["_python_licence"] = lambda: None
-    with pytest.raises(SystemExit, match="Python"):
-        ns["_notice_datas"]()
-
-
-def test_a_runtime_distribution_with_no_notice_file_stops_the_bundle_build():
-    ns = _spec_notices()
-    ns["_runtime_closure"] = lambda: [_Wheel("bare-distribution")]
-    with pytest.raises(SystemExit, match="bare-distribution"):
-        ns["_notice_datas"]()
-
-
-def test_a_runtime_requirement_that_is_not_installed_stops_the_bundle_build():
-    ns = _spec_notices()
-    ns["_RUNTIME"] = ("numpy", "no-such-distribution-here")
-    with pytest.raises(SystemExit, match="no-such-distribution-here"):
-        ns["_runtime_closure"]()
-
-
-def test_the_bundle_takes_its_runtime_requirements_from_requirements_txt(tmp_path):
-    import tomllib
-    ns = _spec_notices()
-    listed = tmp_path / "requirements.txt"
-    listed.write_text("# runtime\n-r other.txt\nnumpy>=1.24  # data\n\n"
-                      "pkg-a[extra]>=2; sys_platform == 'win32'\nPkg_B~=1.0\nplain\n",
-                      encoding="utf-8")
-    assert ns["_runtime_requirements"](str(listed)) == ("numpy", "pkg-a", "Pkg_B", "plain")
-    canon = ns["_canon"]
-    project = tomllib.loads(_text("pyproject.toml"))["project"]["dependencies"]
-    declared = {canon(re.split(r"[\s;<>=!~(\[]", d, maxsplit=1)[0]) for d in project}
-    assert {canon(n) for n in ns["_RUNTIME"]} == declared
-
-
-def test_pybind11_is_a_build_requirement_with_one_floor():
+def test_pybind11_is_a_build_requirement_with_one_bound():
     runtime = _text("requirements.txt")
     dev = _text("requirements-dev.txt")
     toml = _text("native/pyproject.toml")
     assert "pybind11" not in runtime
-    floor = re.search(r"pybind11>=([\d.]+)", toml).group(1)
-    assert f"pybind11>={floor}" in dev
+    bound = re.search(r'"pybind11(>=[\d.]+,<[\d.]+)"', toml).group(1)
+    assert f"pybind11{bound}\n" in dev
 
 
 def test_a_split_register_field_is_excess_one_on_its_least_significant_part_only():
@@ -1052,10 +887,6 @@ def test_the_powershell_launcher_opens_no_window_for_the_same_spellings_as_the_s
         assert any(fnmatch.fnmatchcase(arg, p) for p in ps_flags), f"run.ps1: {arg}"
 
 
-def test_the_bundle_spec_ships_the_example_register_map():
-    assert '"data", "regmaps"' in _text("swi3s-studio.spec")
-
-
 def test_a_base_ref_that_does_not_resolve_is_an_error_not_a_smaller_list(capsys):
     assert _tool("changed_tests").main(["--base", "no-such-ref-for-this-test"]) == 2
     captured = capsys.readouterr()
@@ -1066,66 +897,21 @@ def test_a_test_file_that_outlives_its_time_limit_is_a_failure_with_a_name(monke
     g = _tool("gate")
     seen = {}
 
-    def hang(cmd, timeout):
-        seen["timeout"] = timeout
-        raise subprocess.TimeoutExpired(cmd, timeout, output="partial output")
+    def hang(cmd, **kw):
+        seen["timeout"] = kw.get("timeout")
+        return _child(cmd, -9, "partial output", "", timed_out=True)
 
-    monkeypatch.setattr(g, "_run_bounded", hang)
+    monkeypatch.setattr(g.proctree, "run", hang)
     rel, done, _took = g._run_file("tests/test_x.py", "not perf", "unused-basetemp")
     assert seen["timeout"] == g._FILE_TIMEOUT > 0
-    assert rel == "tests/test_x.py" and done.returncode == g._TIMED_OUT
-    assert "timed out" in done.stderr and "partial output" in done.stdout
-
-
-def _gone(pid):
-    """True when process `pid` no longer runs: it does not exist, or it is a zombie no init
-    process has reaped yet (Linux, read from /proc). Windows asks the task list, since
-    os.kill there terminates the process it names."""
-    if sys.platform == "win32":
-        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-                                capture_output=True, text=True)
-        return f'"{pid}"' not in listed.stdout
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:                  # the number now names another user's process
-        return True
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
-    except (OSError, IndexError):
-        return False
-
-
-# Seconds the child of the kill test has to start an interpreter, start its own child and
-# say so, on a machine running the whole suite at once.
-_START_BUDGET = 10
-
-
-def test_a_timed_out_file_is_killed_with_every_process_it_started(tmp_path):
-    g = _tool("gate")
-    pid_file = tmp_path / "grandchild.pid"
-    # A child that starts a grandchild holding the same output pipes, then both sleep.
-    script = ("import os, subprocess, sys, time\n"
-              "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
-              f"open({str(pid_file)!r}, 'w').write(str(c.pid))\n"
-              "print('started', flush=True)\n"
-              "time.sleep(120)\n")
-    with pytest.raises(subprocess.TimeoutExpired) as raised:
-        g._run_bounded([sys.executable, "-c", script], timeout=_START_BUDGET)
-    assert "started" in raised.value.stdout
-    grandchild = int(pid_file.read_text())
-    deadline = time.monotonic() + 10
-    while not _gone(grandchild):
-        if time.monotonic() > deadline:
-            pytest.fail("the grandchild outlived the timeout")
-        time.sleep(0.05)
+    assert rel == "tests/test_x.py" and done.timed_out
+    assert "timed out" in done.err and "partial output" in done.out
+    assert g.outcome.from_exit(done, tool=rel, child=g.Child.PYTEST).outcome is g.Outcome.FAIL
 
 
 def test_a_check_whose_process_outlives_the_stage_limit_is_a_named_failure(monkeypatch,
                                                                             capsys):
-    """A process a check runs past `_STAGE_TIMEOUT` is killed and the check is named as
+    """A process a check runs past `_STAGE_TIMEOUT` is ended and the check is named as
     failed, and the gate goes on to the next check; within the limit, `_run` returns the
     process's status and captured output."""
     g = _tool("gate")
@@ -1133,55 +919,73 @@ def test_a_check_whose_process_outlives_the_stage_limit_is_a_named_failure(monke
     hang = [sys.executable, "-c", "import time; time.sleep(120)"]
     monkeypatch.setattr(g, "_STAGE_TIMEOUT", 2)
     monkeypatch.setattr(g, "_CHECKS", {
-        "hung": (lambda: g._run(hang), ("commit",), False),
-        "after": (lambda: ran.append("after"), ("commit",), False)})
+        "hung": (lambda: g.outcome.from_exit(g._run(hang), tool="hung", child=g.Child.COMMAND),
+                 ("commit",), False),
+        "after": (lambda: ran.append("after") or g.Result(g.Outcome.PASS), ("commit",), False)})
     monkeypatch.setattr(sys, "argv", ["tools/gate.py"])
-    g._FAILED[:] = []
-    g._NOT_RUN[:] = []
     assert g.main() == 1
     out = capsys.readouterr().out
-    assert "    - hung: timed out after 2 s" in out and ran == ["after"], out
+    assert "    - hung: hung: timed out" in out and ran == ["after"], out
     done = g._run([sys.executable, "-c", "import sys; print('done'); sys.exit(3)"],
-                  capture_output=True, encoding="utf-8", errors="replace")
-    assert done.returncode == 3 and done.stdout == "done\n"
+                  capture=True)
+    assert done.returncode == 3 and done.out.replace("\r\n", "\n") == "done\n"
 
 
-def test_an_interrupted_suite_kills_the_files_still_running(monkeypatch):
+def test_the_single_process_run_is_the_gui_scope_under_its_own_cap(monkeypatch):
+    """The single-process check runs pytest `-m "gui and not perf"` past
+    `_SINGLE_PROCESS_TIMEOUT`, which is not `_STAGE_TIMEOUT`; the perf check, a tool check and
+    a bare `_run` keep `_STAGE_TIMEOUT`."""
     g = _tool("gate")
-    running, killed = object(), []
+    calls = []
 
-    def interrupted(rel, marker, basetemp):
-        raise KeyboardInterrupt
+    def run(argv, **kw):
+        calls.append((list(argv), kw.get("timeout")))
+        return g.proctree.Run(list(argv), 0, "", "", False)
+    monkeypatch.setattr(g.proctree, "run", run)
+    assert g._SINGLE_PROCESS_SCOPE == "gui and not perf"
+    assert g._SINGLE_PROCESS_TIMEOUT == 10200 != g._STAGE_TIMEOUT
 
-    monkeypatch.setattr(g, "_suite_files", lambda guest: [("tests/test_x.py", "not perf")])
-    monkeypatch.setattr(g, "_run_file", interrupted)
-    monkeypatch.setattr(g, "_LIVE", {running})
-    monkeypatch.setattr(g, "_kill_tree", killed.append)
-    with pytest.raises(KeyboardInterrupt):
-        g.check_suite()
-    assert killed == [running]
+    def ran(check):
+        calls.clear()
+        g._CHECKS[check][0]()
+        return list(calls)
+    [(argv, timeout)] = ran("single-process")
+    assert argv[1:3] == ["-m", "pytest"] and argv[argv.index("-m", 3) + 1] == "gui and not perf"
+    assert timeout == g._SINGLE_PROCESS_TIMEOUT
+    [(argv, timeout)] = ran("perf")
+    assert argv[argv.index("-m", 3) + 1] == "perf" and timeout == g._STAGE_TIMEOUT
+    assert {t for _a, t in ran("ruff")} == {g._STAGE_TIMEOUT}
+    calls.clear()
+    g._run(["x"])
+    assert calls == [(["x"], g._STAGE_TIMEOUT)]
 
 
-def test_a_files_output_is_decoded_as_utf8_and_a_bad_byte_is_replaced(monkeypatch):
-    """The children write UTF-8 (the gate sets PYTHONUTF8); the gate decodes their output as
-    UTF-8 by name, not by the locale, and a byte that is not UTF-8 is replaced, not raised
-    out of the suite run. Every capture of the gate reads so."""
-    import types
+def test_a_single_process_run_past_its_own_cap_is_a_named_failure(monkeypatch, capsys):
+    """The single-process run past `_SINGLE_PROCESS_TIMEOUT` is ended and named as failed,
+    though `_STAGE_TIMEOUT` has not passed."""
     g = _tool("gate")
-    asked = []
+    real = g.proctree.run
+    hang = [sys.executable, "-c", "import time; time.sleep(20)"]
+    monkeypatch.setattr(g.proctree, "run", lambda argv, **kw: real(hang, **kw))
+    monkeypatch.setattr(g, "_STAGE_TIMEOUT", 600)
+    monkeypatch.setattr(g, "_SINGLE_PROCESS_TIMEOUT", 2)
+    monkeypatch.setattr(g, "_CHECKS", {"single-process": g._CHECKS["single-process"]})
+    monkeypatch.setattr(sys, "argv", ["tools/gate.py", "--release"])
+    assert g.main() == 1
+    out = capsys.readouterr().out
+    assert "    - single-process: pytest single-process: timed out" in out, out
 
-    def recording_popen(*a, **k):
-        asked.append((k.get("encoding"), k.get("errors"), k.get("text")))
-        return subprocess.Popen(*a, **k)
 
-    monkeypatch.setattr(g, "subprocess",
-                        types.SimpleNamespace(**{**vars(subprocess), "Popen": recording_popen}))
-    done = g._run_bounded([sys.executable, "-c",
-                           "import sys; sys.stdout.buffer.write('t\u207b \u221d caf\u00e9\\n'"
-                           ".encode('utf-8') + b'\\xff\\x81\\n')"], timeout=60)
-    assert asked == [("utf-8", "replace", None)]
+def test_a_childs_output_is_decoded_as_utf8_and_a_bad_byte_is_replaced():
+    """The children write UTF-8 (the gate sets PYTHONUTF8); a captured child's output is
+    decoded as UTF-8 by name, not by the locale, and a byte that is not UTF-8 is replaced,
+    not raised out of the suite run."""
+    g = _tool("gate")
+    done = g._run([sys.executable, "-c",
+                   "import sys; sys.stdout.buffer.write('t\u207b \u221d caf\u00e9\\n'"
+                   ".encode('utf-8') + b'\\xff\\x81\\n')"], capture=True)
     assert done.returncode == 0
-    assert done.stdout.splitlines() == ["t\u207b \u221d caf\u00e9", "\ufffd\ufffd"]
+    assert done.out.splitlines() == ["t\u207b \u221d caf\u00e9", "\ufffd\ufffd"]
     assert "text=True" not in _text("tools/gate.py")
 
 
@@ -1211,31 +1015,37 @@ def test_the_durations_record_is_kept_per_scope_and_a_bad_line_is_skipped(tmp_pa
     assert record.read_text(encoding="utf-8") == "file 1.000 tests/test_b.py\n"
 
 
-def test_a_file_within_its_time_limit_returns_its_output_and_status():
-    done = _tool("gate")._run_bounded(
+def test_a_file_within_its_time_limit_returns_its_output_and_status(monkeypatch):
+    g = _tool("gate")
+    monkeypatch.setattr(g, "_FILE_TIMEOUT", 60)
+    real = g.proctree.run
+    monkeypatch.setattr(g.proctree, "run", lambda cmd, **kw: real(
         [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); "
-                               "sys.exit(3)"], timeout=60)
-    assert (done.returncode, done.stdout.strip(), done.stderr.strip()) == (3, "out", "err")
+                               "sys.exit(3)"], **kw))
+    _rel, done, _took = g._run_file("tests/test_x.py", "not perf", "unused-basetemp")
+    assert (done.returncode, done.out.strip(), done.err.strip(), done.timed_out) == \
+        (3, "out", "err", False)
 
 
-@pytest.mark.parametrize("rc", [1, 2])
-def test_a_native_coverage_failure_is_not_blamed_on_the_build_alone(monkeypatch, rc):
+@pytest.mark.parametrize("rc, want", [(1, "FAIL"), (2, "ERROR")])
+def test_a_native_coverage_failure_is_not_blamed_on_the_build_alone(monkeypatch, rc, want):
     g = _tool("gate")
-    monkeypatch.setattr(g, "_run", lambda *a, **k: subprocess.CompletedProcess(a[0], rc))
-    monkeypatch.setattr(g, "_FAILED", [])
-    g.check_native_coverage()
-    assert len(g._FAILED) == 1 and "empty report" in g._FAILED[0]
+    monkeypatch.setattr(g, "_run", lambda *a, **k: _child(a[0], rc))
+    result = g.check_native_coverage()
+    assert result.outcome is g.Outcome[want]
+    assert len(result.notes) == 1 and result.notes[0].startswith("native coverage")
+    assert "build" not in result.notes[0], result
 
 
-@pytest.mark.parametrize("rc, not_run", [(0, 0), (3, 1)])
+@pytest.mark.parametrize("rc, want", [(0, "PASS"), (3, "NO_RESULT")])
 def test_native_coverage_that_cannot_run_here_is_not_run_and_a_pass_is_neither(monkeypatch, rc,
-                                                                                not_run):
+                                                                                want):
     g = _tool("gate")
-    monkeypatch.setattr(g, "_run", lambda *a, **k: subprocess.CompletedProcess(a[0], rc))
-    monkeypatch.setattr(g, "_FAILED", [])
-    monkeypatch.setattr(g, "_NOT_RUN", [])
-    g.check_native_coverage()
-    assert g._FAILED == [] and len(g._NOT_RUN) == not_run
+    monkeypatch.setattr(g, "_run", lambda *a, **k: _child(a[0], rc))
+    result = g.check_native_coverage()
+    assert result.outcome is g.Outcome[want]
+    assert (result.notes == []) == (want == "PASS"), result
+    assert want == "PASS" or "not run" in result.notes[0], result
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the coverage tools are not run on Windows")
@@ -1253,8 +1063,7 @@ def test_native_coverage_removes_its_working_directory_whatever_the_outcome(
     monkeypatch.setattr(nc.tempfile, "mkdtemp", mkdtemp)
     monkeypatch.setattr(nc, "_llvm", lambda name: [name])
     monkeypatch.setattr(nc.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(nc.subprocess, "run",
-                        lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", ""))
+    monkeypatch.setattr(nc.proctree, "run", lambda cmd, **k: _child(cmd, 1))
 
     def measure(out, work, *_tools):
         assert os.path.isdir(work)
@@ -1281,9 +1090,9 @@ def test_a_failed_llvm_cov_step_is_named_with_its_diagnostic(tmp_path, monkeypat
     def run(cmd, **k):
         step = cmd[1] if cmd[0] == "llvm-cov" else ""
         rc = 1 if step == failing else 0
-        return subprocess.CompletedProcess(cmd, rc, "", f"{step} diagnostic" if rc else "")
+        return _child(cmd, rc, "", f"{step} diagnostic" if rc else "")
 
-    monkeypatch.setattr(nc.subprocess, "run", run)
+    monkeypatch.setattr(nc.proctree, "run", run)
     assert nc._measure(str(tmp_path / "out"), str(tmp_path), "clang++", ["llvm-profdata"],
                        ["llvm-cov"]) == 1
     out = capsys.readouterr().out
@@ -1312,10 +1121,10 @@ def test_a_suite_that_cannot_start_against_the_instrumented_core_shows_its_stder
 
     def run(cmd, **k):
         if "pytest" in cmd:
-            return subprocess.CompletedProcess(cmd, 4, "", "pytest: unrecognized arguments: -n")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+            return _child(cmd, 4, "", "pytest: unrecognized arguments: -n")
+        return _child(cmd)
 
-    monkeypatch.setattr(nc.subprocess, "run", run)
+    monkeypatch.setattr(nc.proctree, "run", run)
     assert nc._measure(str(tmp_path / "out"), str(tmp_path), "clang++", ["llvm-profdata"],
                        ["llvm-cov"]) == 1
     out = capsys.readouterr().out
@@ -1367,17 +1176,18 @@ def test_a_renamed_file_is_listed_under_its_old_path_and_its_new_one(tmp_path, i
 
 def test_changed_files_decodes_git_output_as_utf8_whatever_the_locale(tmp_path, monkeypatch):
     """The locale's code page (cp1252 on Windows without PYTHONUTF8) would mis-decode a UTF-8
-    path, or raise on a byte it has no character for, so the capture names its encoding."""
+    path, or raise on a byte it has no character for, so git's output is captured through
+    proctree.run, which decodes it as UTF-8
+    (`test_a_childs_output_is_decoded_as_utf8_and_a_bad_byte_is_replaced`)."""
     ct = _tool("changed_tests")
     asked = []
 
     def fake_run(cmd, **kw):
-        asked.append((kw.get("encoding"), kw.get("errors"), kw.get("text"),
-                      kw.get("universal_newlines")))
-        return subprocess.CompletedProcess(cmd, 0, "caf\u00e9.txt\0", "")
-    monkeypatch.setattr(ct, "subprocess", types.SimpleNamespace(run=fake_run))
+        asked.append((cmd[0], kw.get("capture")))
+        return _child(cmd, 0, "caf\u00e9.txt\0")
+    monkeypatch.setattr(ct.proctree, "run", fake_run)
     assert ct.changed_files("HEAD") == ["caf\u00e9.txt"]
-    assert asked == [("utf-8", "replace", None, None)] * 3
+    assert asked == [("git", True)] * 3
 
 
 @pytest.mark.parametrize("script", sorted(p.name for p in pathlib.Path(_ROOT, "tools").glob("*.py")))
@@ -1392,15 +1202,14 @@ def test_no_tool_decodes_a_child_process_with_the_locales_code_page(script):
     assert not locale_decoded, f"tools/{script} lines {locale_decoded}"
 
 
-@pytest.mark.parametrize("pytest_status, expected", [(5, 0), (0, 0), (1, 1), (2, 2)])
-def test_a_run_whose_picked_files_are_all_perf_exits_zero_and_says_nothing_ran(
+@pytest.mark.parametrize("pytest_status, expected", [(5, 3), (0, 0), (1, 1), (2, 2)])
+def test_a_run_whose_picked_files_are_all_perf_exits_three_and_says_nothing_ran(
         tmp_path, monkeypatch, capsys, pytest_status, expected):
-    """pytest exits 5 when `-m "not perf"` deselects every test of the picked files; that is
-    no failure. Any other status is pytest's own."""
+    """pytest exits 5 when `-m "not perf"` deselects every test of the picked files: nothing
+    was compared, no result. Any other status is pytest's own."""
     ct = _changed_tests_in(tmp_path, monkeypatch, {"tests/test_perf.py": "x = 1\n"})
     monkeypatch.setattr(ct, "changed_files", lambda base: ["tests/test_perf.py"])
-    monkeypatch.setattr(ct.subprocess, "run",
-                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, pytest_status))
+    monkeypatch.setattr(ct.proctree, "run", lambda cmd, **kw: _child(cmd, pytest_status))
     assert ct.main(["--run"]) == expected
     out = capsys.readouterr().out
     assert ("hold no test outside the perf scope" in out) == (pytest_status == 5), out
@@ -1411,8 +1220,8 @@ def test_changed_tests_reads_the_test_files_once_however_many_paths_changed(
     ct = _changed_tests_in(tmp_path, monkeypatch, {
         "tests/test_a.py": "x = 1\n", "tests/test_b.py": "x = 2\n"})
     reads = []
-    real = ct._read
-    monkeypatch.setattr(ct, "_read", lambda path: reads.append(path) or real(path))
+    real = ct.pysource.read
+    monkeypatch.setattr(ct.pysource, "read", lambda path: reads.append(path) or real(path))
     paths = [f"docs/n{i}.md" for i in range(20)] + ["tests/test_a.py"]
     monkeypatch.setattr(ct, "changed_files", lambda base: paths)
     assert ct.main([]) == 0
@@ -1431,86 +1240,14 @@ def _signal_handlers_restored():
     return restore
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
-@pytest.mark.parametrize("tool", ["gate", "publish_tree"])
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
-def test_a_terminated_tool_is_interrupted_so_its_children_are_killed(tool, name):
-    """SIGTERM and SIGHUP raise KeyboardInterrupt in the main thread, which runs the same
-    kill and cleanup paths as ^C (each child is in a session of its own)."""
-    import signal
-    restore = _signal_handlers_restored()
-    try:
-        _tool(tool)._terminate_as_interrupt()
-        with pytest.raises(KeyboardInterrupt):
-            os.kill(os.getpid(), getattr(signal, name))
-            time.sleep(1)
-    finally:
-        restore()
-
-
 def test_a_failed_native_build_prints_the_end_of_its_output(monkeypatch, capsys):
     g = _tool("gate")
     out = "\n".join(f"line {i}" for i in range(100)) + "\n"
-    monkeypatch.setattr(g, "_run", lambda cmd, **kw: subprocess.CompletedProcess(
-        cmd, 1, out, "error: no such header\n"))
-    g._FAILED[:] = []
-    g._NOT_RUN[:] = []
-    g.check_native()
+    monkeypatch.setattr(g, "_run", lambda cmd, **kw: _child(cmd, 1, out, "error: no such header\n"))
+    result = g.check_native()
     shown = capsys.readouterr().out
     assert "error: no such header" in shown and "line 99" in shown and "line 10\n" not in shown
-    assert g._FAILED == ["native build"]
-    g._FAILED[:] = []
-    g._NOT_RUN[:] = []
-
-
-def test_the_qt_notice_names_the_pinned_series_and_the_wheels_licence_statement():
-    ns = _spec_notices()
-    series, text = ns["_qt_reviewed"]()
-    assert series == {(6, 11)}
-    assert _QT_LICENCE in text
-    assert {ns["_repo_notices"](ns["_canon"](n)) for n in _QT_WHEELS["6.12"]} == {
-        "Qt-for-Python"}
-
-
-def test_a_qt_for_python_wheel_of_an_unreviewed_series_stops_the_bundle_build():
-    ns = _spec_notices()
-    ns["_runtime_closure"] = lambda: ([_Wheel(n, version="6.12.0") for n in _QT_WHEELS["6.12"]]
-                                      + [_Wheel("numpy", version="2.4.6", licence="BSD")])
-    with pytest.raises(SystemExit) as e:
-        ns["_notice_datas"]()
-    message = str(e.value)
-    assert all(f"{n} 6.12.0 (release series not reviewed)" in message
-               for n in _QT_WHEELS["6.12"]) and "numpy" not in message
-
-
-def test_a_qt_for_python_wheel_stating_another_licence_stops_the_bundle_build():
-    ns = _spec_notices()
-    wheels = [_Wheel(n) for n in _QT_WHEELS["6.11"]]
-    wheels[1] = _Wheel("PySide6_Essentials", licence="LicenseRef-Qt-Commercial")
-    ns["_runtime_closure"] = lambda: wheels
-    with pytest.raises(SystemExit, match=r"PySide6_Essentials 6\.11\.1 \(licence "
-                                         r"'LicenseRef-Qt-Commercial' not in the notice\)"):
-        ns["_notice_datas"]()
-    wheels[1] = _Wheel("PySide6_Essentials", licence=None)
-    with pytest.raises(SystemExit, match="licence None"):
-        ns["_notice_datas"]()
-
-
-@pytest.mark.parametrize("line, series", [("6.11", {(6, 11)}), ("6.11, 6.12", {(6, 11), (6, 12)})])
-def test_the_qt_notice_line_names_release_series(tmp_path, line, series):
-    ns = _spec_notices()
-    notice = tmp_path / "NOTICE.txt"
-    notice.write_text(f"Qt for Python versions reviewed for this notice: {line}\n",
-                      encoding="utf-8")
-    assert ns["_qt_reviewed"](str(notice))[0] == series
-    for bad in ("6.6 to 6.11\n", "6.11.1\n"):
-        notice.write_text(f"Qt for Python versions reviewed for this notice: {bad}",
-                          encoding="utf-8")
-        with pytest.raises(SystemExit, match="major.minor"):
-            ns["_qt_reviewed"](str(notice))
-    notice.write_text("no line\n", encoding="utf-8")
-    with pytest.raises(SystemExit, match="exactly one"):
-        ns["_qt_reviewed"](str(notice))
+    assert result.outcome is g.Outcome.ERROR and result.notes[0].startswith("native build")
 
 
 # ------------------------------------------------- third-party components of the Qt libraries
@@ -1735,204 +1472,6 @@ def test_each_licence_text_of_the_qt_third_party_notice_appears_once_and_is_refe
 def test_the_qt_notice_names_the_third_party_notice():
     notice = _text(os.path.join("data", "licenses", "Qt-for-Python", "NOTICE.txt"))
     assert "THIRD-PARTY.txt" in notice
-
-
-@pytest.mark.parametrize("project, absent", [("Qt-for-Python", "THIRD-PARTY.txt"),
-                                             ("Qt-for-Python", "NOTICE.txt"),
-                                             ("FFmpeg", "LGPL-2.1.txt")])
-def test_a_notice_project_lacking_a_required_file_stops_the_bundle_build(tmp_path, project,
-                                                                          absent):
-    for name, files in (("Qt-for-Python", ("NOTICE.txt", "LGPL-3.0.txt", "GPL-3.0.txt",
-                                           "THIRD-PARTY.txt")),
-                        ("FFmpeg", ("NOTICE.txt", "LGPL-2.1.txt"))):
-        held = tmp_path / "data" / "licenses" / name
-        held.mkdir(parents=True)
-        for f in files:
-            if (name, f) != (project, absent):
-                (held / f).write_text("x", encoding="utf-8")
-    ns = _spec_notices()
-    ns["HERE"] = str(tmp_path)
-    ns["_runtime_closure"] = lambda: [_Wheel(n) for n in _QT_WHEELS["6.11"]]
-    assert ns["_imports_qt_multimedia"]()
-    with pytest.raises(SystemExit, match=rf"{project} \(data/licenses/{project} lacks {absent}\)"):
-        ns["_notice_datas"]()
-    (tmp_path / "data" / "licenses" / project / absent).write_text("x", encoding="utf-8")
-    assert ns["_notice_datas"]()
-
-
-# ------------------------------------------- the interpreter's OpenSSL and ncurses libraries
-
-_EXTRAS = os.path.join(_ROOT, "data", "licenses", "Python-extras")
-_OPENSSL_NOTICE = (os.path.join(_EXTRAS, "OpenSSL-1.1.txt"), os.path.join("licenses", "Python-extras"))
-_NCURSES_NOTICE = (os.path.join(_EXTRAS, "ncurses.txt"), os.path.join("licenses", "Python-extras"))
-_OPENSSL3_NOTICE = (os.path.join(_EXTRAS, "OpenSSL-3.txt"), os.path.join("licenses", "Python-extras"))
-
-
-def _binaries(*names):
-    """Analysis' binaries entries, (bundle path, source path, kind), for library `names`."""
-    return [(n, os.path.join("/interp", "lib", os.path.basename(n)), "BINARY") for n in names]
-
-
-@pytest.mark.parametrize("names, shipped", [
-    (("libssl.1.1.dylib", "libcrypto.1.1.dylib", "libncursesw.5.dylib",
-      "PySide6/Qt/lib/QtCore.framework/Versions/A/QtCore"), [_OPENSSL_NOTICE, _NCURSES_NOTICE]),
-    (("libssl-1_1-x64.dll", "libcrypto-1_1.dll", "PySide6/Qt6Core.dll"), [_OPENSSL_NOTICE]),
-    (("libssl.so.1.1", "libcrypto.so.1.1", "libtinfo.so.6", "libpanelw.so.6"),
-     [_OPENSSL_NOTICE, _NCURSES_NOTICE]),
-    (("libncursesw.so.6",), [_NCURSES_NOTICE]),
-    (("libssl.3.dylib", "libcrypto.3.dylib", "libncursesw.5.dylib"), [_OPENSSL3_NOTICE, _NCURSES_NOTICE]),
-    (("libssl-3-x64.dll", "libcrypto-3-x64.dll"), [_OPENSSL3_NOTICE]),
-    (("libssl-3.dll", "libcrypto-3.dll"), [_OPENSSL3_NOTICE]),
-    (("libssl.so.3", "libcrypto.so.3", "libtinfo.so.6"), [_OPENSSL3_NOTICE, _NCURSES_NOTICE]),
-    (("libssl.1.1.dylib", "libssl.so.3"), [_OPENSSL_NOTICE, _OPENSSL3_NOTICE]),
-    (("PySide6/Qt/lib/libQt6FFmpegStub-ssl.so.3", "PySide6/Qt/lib/libQt6FFmpegStub-crypto.so.3",
-      "libssl3.so", "libQt6Core.so.6", "libavformat.61.dylib"), []),
-])
-def test_the_bundle_ships_the_notices_of_the_interpreters_openssl_and_ncurses_libraries(
-        names, shipped):
-    ns = _spec_notices()
-    assert ns["_interpreter_notices"](_binaries(*names)) == shipped
-
-
-@pytest.mark.parametrize("name, reason", [("libssl-4-x64.dll", "OpenSSL 4"),
-                                          ("libcrypto.so.4", "OpenSSL 4"),
-                                          ("libssl.so.1.0.0", "OpenSSL 1.0"),
-                                          ("libssl.dylib", "OpenSSL release not identified")])
-def test_an_openssl_release_whose_notice_is_not_held_stops_the_bundle_build(name, reason):
-    ns = _spec_notices()
-    with pytest.raises(SystemExit, match=re.escape(f"{name} ({reason}: data/licenses/Python-extras/")):
-        ns["_interpreter_notices"](_binaries("libncursesw.5.dylib", name))
-
-
-def test_a_missing_interpreter_library_notice_stops_the_bundle_build(tmp_path):
-    ns = _spec_notices()
-    ns["HERE"] = str(tmp_path)
-    with pytest.raises(SystemExit, match=re.escape(
-            "libssl.1.1.dylib (data/licenses/Python-extras/OpenSSL-1.1.txt is missing)")):
-        ns["_interpreter_notices"](_binaries("libssl.1.1.dylib"))
-
-
-def test_the_interpreter_library_notices_hold_the_openssl_and_ncurses_licences():
-    with open(_OPENSSL_NOTICE[0], encoding="utf-8") as f:
-        openssl = f.read()
-    assert "OpenSSL License" in openssl and "Original SSLeay License" in openssl
-    assert "This product includes software developed by the OpenSSL Project" in openssl
-    with open(_NCURSES_NOTICE[0], encoding="utf-8") as f:
-        ncurses = f.read()
-    assert "Free Software Foundation, Inc." in ncurses and "Permission is hereby granted" in ncurses
-    with open(_OPENSSL3_NOTICE[0], encoding="utf-8") as f:
-        openssl3 = f.read()
-    assert "The OpenSSL Project Authors" in openssl3
-    assert "Version 2.0, January 2004" in openssl3
-    assert all(f"   {n}. " in openssl3 for n in range(1, 10))
-    assert openssl3.rstrip().endswith("END OF TERMS AND CONDITIONS")
-
-
-def test_the_spec_ships_the_interpreter_library_notices_from_the_binaries_analysis_collects():
-    spec = _text("swi3s-studio.spec")
-    applied = spec.index("for src, dest in _interpreter_notices(a.binaries)]")
-    assert spec.index("a = Analysis(") < spec.index("a.binaries = [b for b in a.binaries") < applied
-    assert applied < spec.index("coll = COLLECT(exe, a.binaries, a.datas")
-
-
-# ---------------------------------------------------------- the build environment's packages
-
-_BUILD_ENV = [_Wheel(n) for n in ("numpy", "PyInstaller", "pyinstaller-hooks-contrib", "altgraph",
-                                  "packaging", "setuptools", "pip", "wheel", "swi3score",
-                                  "macholib", "pefile", "pywin32_ctypes", "torch", "Tesseract")]
-
-
-@pytest.mark.parametrize("platform, extra", [
-    ("darwin", ["pefile", "pywin32_ctypes", "Tesseract", "torch"]),
-    ("win32", ["macholib", "Tesseract", "torch"]),
-    ("linux", ["macholib", "pefile", "pywin32_ctypes", "Tesseract", "torch"])])
-def test_the_build_environment_may_hold_only_the_runtime_closure_and_the_build_tools(platform,
-                                                                                     extra):
-    ns = _spec_notices()
-    assert ns["_extra_distributions"]([_Wheel("numpy")], _BUILD_ENV, platform, {}) == extra
-
-
-@pytest.mark.parametrize("allow, extra", [("torch,tesseract", []), (" Torch , ", ["Tesseract"]),
-                                          ("*", ["Tesseract", "torch"]),
-                                          ("all", ["Tesseract", "torch"]), ("", ["Tesseract", "torch"])])
-def test_the_allow_extra_variable_accepts_only_the_distributions_it_names(allow, extra):
-    ns = _spec_notices()
-    environ = {"SWI3S_BUNDLE_ALLOW_EXTRA": allow}
-    dists = [_Wheel(n) for n in ("numpy", "torch", "Tesseract")]
-    assert ns["_extra_distributions"]([_Wheel("numpy")], dists, "darwin", environ) == extra
-
-
-def test_the_build_environment_check_reads_the_user_site_packages(tmp_path, monkeypatch):
-    import site
-    info = tmp_path / "user_only_pkg-1.0.dist-info"
-    info.mkdir()
-    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: user-only-pkg\nVersion: 1.0\n",
-                                   encoding="utf-8")
-    monkeypatch.setattr(site, "getusersitepackages", lambda: str(tmp_path))
-    monkeypatch.setattr(site, "ENABLE_USER_SITE", True)
-    ns = _spec_notices()
-    assert str(tmp_path) in ns["_search_path"]()
-    assert "user-only-pkg" in ns["_extra_distributions"]([], None, "darwin", {})
-    monkeypatch.setattr(site, "ENABLE_USER_SITE", False)
-    assert str(tmp_path) not in ns["_search_path"]()
-
-
-def test_an_extra_distribution_stops_the_bundle_build_naming_each_one():
-    ns = _spec_notices()
-    ns["_extra_distributions"] = lambda closure: ["Tesseract", "torch"]
-    with pytest.raises(SystemExit) as e:
-        ns["_refuse_extra_distributions"]([])
-    message = str(e.value)
-    assert "Tesseract, torch." in message and "fresh virtual environment" in message
-    assert "docs/PACKAGING.md, section 3" in message and "SWI3S_BUNDLE_ALLOW_EXTRA" in message
-    ns["_extra_distributions"] = lambda closure: []
-    assert ns["_refuse_extra_distributions"]([]) is None
-
-
-def test_the_spec_checks_the_build_environment_before_analysis():
-    spec = _text("swi3s-studio.spec")
-    assert spec.index("_refuse_extra_distributions(list(_runtime_closure()))") < spec.index(
-        "a = Analysis(")
-
-
-@pytest.mark.parametrize("name", ["libreadline.8.dylib", "libreadline.so.8", "libreadline.so.8.2"])
-def test_a_gnu_readline_library_stops_the_bundle_build(name):
-    ns = _spec_notices()
-    with pytest.raises(SystemExit, match=re.escape(
-            f"the bundle collects GNU readline (GPL): {name}; the interpreter's readline module "
-            "must link libedit, or be excluded")):
-        ns["_interpreter_notices"](_binaries("libssl.1.1.dylib", name))
-    assert ns["_interpreter_notices"](_binaries("libedit.3.dylib")) == []
-
-
-def test_the_bundle_leaves_out_the_readline_module_which_the_app_does_not_import():
-    spec = _text("swi3s-studio.spec")
-    m = re.search(r"excludes=\[([^\]]*)\]", spec[spec.index("a = Analysis("):])
-    assert m and '"readline"' in m.group(1)
-    imports = re.compile(r"^\s*(import|from)\s+(readline|rlcompleter)\b", re.M)
-    for base, _dirs, files in os.walk(os.path.join(_ROOT, "swi3s_studio")):
-        for name in files:
-            if name.endswith(".py"):
-                path = os.path.join(base, name)
-                with open(path, encoding="utf-8") as f:
-                    assert not imports.search(f.read()), path
-
-
-def test_no_file_of_a_qt_for_python_wheel_ships_and_its_notices_come_from_data_licenses(tmp_path):
-    """The Windows wheels carry dist-info/licenses/LicenseRef-Qt-Commercial.txt; the bundle uses
-    the LGPL-3.0 option, so no wheel file ships, whatever its name."""
-    files = ["pyside6_essentials-6.11.1.dist-info/licenses/LicenseRef-Qt-Commercial.txt",
-             "pyside6_essentials-6.11.1.dist-info/licenses/LICENSE.txt", "PySide6/NOTICE"]
-    for rel in files:
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / rel).write_text("x", encoding="utf-8")
-    ns = _spec_notices()
-    ns["_runtime_closure"] = lambda: [_Unpacked("PySide6_Essentials", tmp_path, files)]
-    ns["_imports_qt_multimedia"] = lambda: False
-    shipped = ns["_notice_datas"]()
-    assert not [s for s, _d in shipped if str(tmp_path) in s]
-    assert (os.path.join(_ROOT, "data", "licenses", "Qt-for-Python"),
-            os.path.join("licenses", "Qt-for-Python")) in shipped
 
 
 # ------------------------------------------------------- an option given twice is refused

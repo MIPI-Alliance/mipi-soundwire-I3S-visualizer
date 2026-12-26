@@ -11,16 +11,23 @@
 // the row period, subdivides it into `columns` equal UIs, and samples each UI at its
 // MIDDLE (§12.2.5 {ASW4803}), unlike FBCSE which samples at the UI edge.
 //
-// The clock acquires at the first rising edge, which need not open a row in a capture
-// joined mid-stream. It counts as locked once kLockRows consecutive rows each open on a
-// rising edge (a data edge does not recur at the same row phase for that long), and the
-// source starts from the earliest row the capture holds, found by working back from the
-// lock one row period at a time over the edges before it, at the UI the clock locked to.
-// Every row before the lock is decoded as the rows after it are.
+// The clock runs from the first rising edge to the first stretch of kLockRows consecutive
+// rows each opening on a rising edge (a stretch broken by a gap it relocks across starts the
+// search again after the gap). The row phase is the one, among the rising edges of that
+// locked row period (or of the first row period when the clock never locks), whose CDS (at
+// the CDS column, plain NRZ) reads the most CRC-valid commands over kPhaseScoreRows rows;
+// with none, the lock's own phase, reported as a guess (LockGuesses) except at a later
+// bring-up, whose first Row Sync anchors it. The source starts from the earliest row the
+// capture holds, found by working back from the lock one row period at a time over the
+// edges before it; a row whose Sync1
+// lies within half a UI of the capture's first sample opens there, its Sync edge the
+// initial level. Every row before the lock is decoded as the rows after it are.
 //
-// The column count comes from the snoop (authoritative): the source starts at the
-// Safe-Lock-4 count and the decoder pushes each committed NumColumns change via
-// SetColumns().
+// The source stores the row period (the nominal UI times the initial column count); the UI
+// is the row period over the column count, so a SetColumns() before or after the lock holds
+// the row period. The column count comes from the snoop (authoritative): the source starts at
+// its initial count and the decoder pushes a forced or pinned count, and each committed
+// NumColumns change, via SetColumns().
 //
 // A Link brought up again restarts the clock: the decoder calls Reacquire() where the Link
 // goes inactive and again at the restart, and the DLL locks afresh at the bring-up's first
@@ -48,6 +55,7 @@
 #include <vector>
 
 #include "ISampleSource.h"
+#include "core/CCommandTransportParser.h"
 #include "core/SwI3sProtocolDefs.h"
 
 namespace swi3score {
@@ -60,18 +68,17 @@ public:
     // guarantees it or because `owner` (released when this object is destroyed) keeps
     // them alive. initialDp: DP level before edge 0.
     // initialColumns: Safe-Lock column count to start with (snoop updates it later).
-    // nominalUiSamples: expected UI period in samples for the INITIAL geometry (the PLL's
-    // free-running estimate to acquire from). >0 seeds the loop so it locks to the once-
-    // per-row reference edge instead of guessing the period from the first two rising edges
-    // (which grabs an intra-row CDS/data edge when the first CDS bit is 1). 0 = auto.
+    // nominalUiSamples: expected UI period in samples for the INITIAL geometry, finite and
+    // positive (the binding refuses anything else): the row period the loop acquires with is
+    // nominalUiSamples x the initial count.
     DlvSampleSource(const std::uint64_t* dpEdges, std::size_t dpCount, bool initialDp,
                     std::uint64_t sampleRateHz, int initialColumns,
-                    double nominalUiSamples = 0.0,
+                    double nominalUiSamples,
                     std::shared_ptr<const void> owner = nullptr)
         : mOwner(std::move(owner)), mEdges(dpEdges), mEdgeN(dpCount),
           mInitialDp(initialDp), mRate(sampleRateHz),
           mColumns(validColumns(initialColumns)),
-          mNominalUi(nominalUiSamples), mNominalRow(nominalUiSamples * mColumns)
+          mNominalRow(nominalUiSamples * mColumns)
     {
         init();
     }
@@ -79,11 +86,11 @@ public:
     // Owning convenience (copies) for C++ callers/tests.
     DlvSampleSource(std::vector<std::uint64_t> dpEdges, bool initialDp,
                     std::uint64_t sampleRateHz, int initialColumns,
-                    double nominalUiSamples = 0.0)
+                    double nominalUiSamples)
         : mEdgesOwned(std::move(dpEdges)), mEdges(mEdgesOwned.data()),
           mEdgeN(mEdgesOwned.size()), mInitialDp(initialDp), mRate(sampleRateHz),
           mColumns(validColumns(initialColumns)),
-          mNominalUi(nominalUiSamples), mNominalRow(nominalUiSamples * mColumns)
+          mNominalRow(nominalUiSamples * mColumns)
     {
         init();
     }
@@ -171,7 +178,7 @@ public:
     // estimate follows it and the decoder re-reads it as the decode runs.
     std::uint64_t TotalUiCount() const override
     {
-        const double ui = (mLocked && mUiSamples > 0.0) ? mUiSamples : mNominalUi;
+        const double ui = (mLocked && mUiSamples > 0.0) ? mUiSamples : mNominalRow / mColumns;
         if (ui <= 0.0 || mLastSample == 0) return 0;
         const double at = mLocked ? mRowStart + mCol * ui : 0.0;
         const double rest = static_cast<double>(mLastSample) - at;
@@ -201,9 +208,8 @@ public:
     }
 
     // A later bring-up (see the header comment): lock at the first rising edge at or after
-    // `sample`, as lock() does at the first, at `columns` columns, seeded with the row
-    // period (the tracked one when none was seeded) over them and starting at the UI
-    // acquire() tracks from that edge. The row log stays in UI order for Seek: the UIs
+    // `sample`, as lock() does at the first, at `columns` columns, seeded with the nominal
+    // row period over them and starting at the UI acquire() tracks from that edge. The row log stays in UI order for Seek: the UIs
     // consumed since the last row edge belong to the row the stop cut short.
     // Called twice for one bring-up (where the Link goes inactive, then at the restart
     // with its geometry), the second replaces the first, which consumed no UI.
@@ -226,11 +232,11 @@ public:
         mAlignmentEmitted = false;
         mEnded = (edge == UINT64_MAX);
         if (mEnded) return;
-        const double row = (mNominalRow > 0.0) ? mNominalRow : mUiSamples * mColumns;
+        const double row = mNominalRow;
         if (!(row / columns >= kMinUiSamples)) { mEnded = true; return; }
         mColumns = columns;
         mUiSamples = row / columns;
-        acquire(edge, mUiSamples, columns);
+        choosePhase(edge, mUiSamples, columns, /*bringUp=*/true);
         mRowStart = static_cast<double>(edge);
         mCol = 0;
         mRowSyncs.push_back(edge);
@@ -243,11 +249,47 @@ public:
 
     // The recovered per-row Sync1 sample points (the bit-clock reference), collected as the
     // DLL runs — surfaced to the Raw Capture view to show clock recovery working.
-    const std::vector<std::uint64_t>& RecoveredRowSyncs() const { return mRowSyncs; }
-    double RecoveredUiSamples() const { return mUiSamples; }
+    // The values the decode recovered, fixed by Freeze() at its end; empty before.
+    void Freeze() override
+    {
+        mFrozenRowSyncs = mRowSyncs;
+        mFrozenUiSamples = mUiSamples;
+        mFrozenFirstUi = mRowStartUi;
+        mFrozenRowUi.resize(mRowSyncs.size());
+        for (std::size_t n = 0; n < mRowSyncs.size(); ++n) mFrozenRowUi[n] = rowUiSamples(n);
+        mFrozenUiCount = mUi;
+    }
+    const std::vector<std::uint64_t>& RecoveredRowSyncs() const { return mFrozenRowSyncs; }
+    double RecoveredUiSamples() const { return mFrozenUiSamples; }
+    // The row log the decode recovered, fixed by Freeze(): row n opens at
+    // RecoveredRowSyncs()[n], its Column 0 is source UI FirstUis()[n], and its column c is
+    // sampled at RecoveredRowSyncs()[n] + (c + 0.5) x RowUiSamples()[n], rounded. UiCount() is the number of UIs
+    // the source produced, the decoder's UI numbering.
+    const std::vector<std::uint64_t>& FirstUis() const { return mFrozenFirstUi; }
+    const std::vector<double>& RowUiSamples() const { return mFrozenRowUi; }
+    std::uint64_t UiCount() const { return mFrozenUiCount; }
 
     // The fewest samples per UI the recovered clock decodes (swi3score.dlv_min_ui_samples).
     static constexpr double kMinUiSamples = 1.0;
+    // Below this many samples per UI a data column's sample point may fall outside its UI:
+    // a port decoded below it is noted (the `low-rate` guess).
+    static constexpr double kSampledUiSamples = 3.0;
+    // The UI the logged row holding `sample` places its samples with; 0 before the first row.
+    double UiSamplesAt(std::uint64_t sample) const
+    {
+        auto it = std::upper_bound(mRowSyncs.begin(), mRowSyncs.end(), sample);
+        if (it == mRowSyncs.begin()) return 0.0;
+        return rowUiSamples(static_cast<std::size_t>(it - mRowSyncs.begin()) - 1);
+    }
+    // Rows read to score a candidate row phase: two Ping periods ({ASW2601}).
+    static constexpr int kPhaseScoreRows = 8192;
+
+    int Columns() const override { return mColumns; }
+    void SetCdsColumn(int column) override { mCdsColumn = column; }
+    std::vector<std::pair<std::uint64_t, std::string>> LockGuesses() const override
+    {
+        return mLockGuesses;
+    }
 
 private:
     static constexpr double kMaxCoastRows = 64.0;
@@ -328,23 +370,17 @@ private:
         return best;
     }
 
-    // Acquire: Row 0 opens on the edge acquire() picks, with the UI it picks. Seed the UI
-    // period from the nominal free-running estimate when given (robust: the aperture then
-    // tracks the once-per-row reference, ignoring intra-row CDS/data edges); otherwise fall
-    // back to guessing it from the first two rising edges / columns.
+    // Acquire: Row 0 opens on the edge acquire() picks, with the UI it picks. The UI period
+    // is seeded from the nominal row period over the column count, so the aperture tracks
+    // the once-per-row reference and ignores intra-row CDS/data edges.
     bool lock()
     {
         const std::size_t r0 = firstRising();
         if (r0 >= mEdgeN) return false;
-        if (mNominalUi > 0.0) {
-            mUiSamples = mNominalUi;
-        } else {
-            if (r0 + 2 >= mEdgeN) return false;
-            mUiSamples = static_cast<double>(mEdges[r0 + 2] - mEdges[r0]) / mColumns;
-        }
+        mUiSamples = mNominalRow / mColumns;
         if (!(mUiSamples >= kMinUiSamples) || !std::isfinite(mUiSamples)) return false;
         std::uint64_t edge = mEdges[r0];
-        acquire(edge, mUiSamples, mColumns);
+        choosePhase(edge, mUiSamples, mColumns);
         mRowStart = static_cast<double>(edge);
         mRowStart0 = mRowStart;                // fixed row-0 anchor for Seek()
         mRowSyncs.push_back(edge);
@@ -357,7 +393,9 @@ private:
     }
 
     // The edge the clock's first row opens on and the UI it starts with, given the first
-    // rising edge it may lock at (`edge`), the seeded UI and the column count. The clock
+    // rising edge it may lock at (`edge`), the seeded UI and the column count; `floorFrom`,
+    // when given, is the earliest edge the walk back may reach (else `edge`), and `lockedAt`
+    // and `floorAt` receive the lock's row edge and the floor used. The clock
     // runs on from `edge`, row by row as advanceRow does, to the first row that ends
     // kLockRows consecutive rows each opening on a rising edge: the lock. From the lock it
     // works back, one row period at a time (stepBack), to the earliest row that opens at or
@@ -366,16 +404,24 @@ private:
     // row hold no rows, and the first row is the last one that opened on an edge. With no
     // lock before the capture ends or its rows stop (a relock), the first row opens on
     // `edge` with the seeded UI. Nothing is logged.
-    void acquire(std::uint64_t& edge, double& ui, int columns) const
+    bool acquire(std::uint64_t& edge, double& ui, int columns, std::uint64_t* lockedAt = nullptr,
+                 std::uint64_t* floorAt = nullptr, std::uint64_t floorFrom = UINT64_MAX) const
     {
-        const std::uint64_t floor = edge;
+        std::uint64_t floor = (floorFrom == UINT64_MAX) ? edge : floorFrom;
         double start = static_cast<double>(edge);
         double u = ui;
         int run = 0;
         while (run < kLockRows) {
             std::uint64_t next = 0;
             const Step step = nextRowEdge(start, u, columns, next);
-            if (step == Step::End || step == Step::Relocked) return;
+            if (step == Step::End) return false;
+            if (step == Step::Relocked) {          // no rows across the gap: search again
+                floor = next;
+                edge = next;
+                start = static_cast<double>(next);
+                run = 0;
+                continue;
+            }
             if (step == Step::Snapped) {
                 u = 0.75 * u + 0.25 * (static_cast<double>(next) - start) / columns;
                 ++run;
@@ -384,6 +430,8 @@ private:
             }
             start = static_cast<double>(next);
         }
+        if (lockedAt) *lockedAt = toSample(start);
+        if (floorAt) *floorAt = floor;
         double snapped = start, snappedUi = u;
         std::uint64_t back = 0;
         int coasted = 0;
@@ -402,8 +450,88 @@ private:
             }
             start = static_cast<double>(back);
         }
+        // A row whose Sync1 lies within half a UI of the capture's first sample opens there:
+        // its Sync edge is the level the capture starts at.
+        const double before = start - columns * u;
+        if (floor == mEdges[firstRising()] && std::fabs(before) <= 0.5 * u && mInitialDp)
+            start = 0.0;
         edge = toSample(start);
         ui = u;
+        return true;
+    }
+
+    // The row phase (see the header): acquire from `edge`, then score each rising edge of
+    // the locked row period by the CRC-valid commands its CDS reads; the most wins, ties to
+    // the earliest. With none, the acquire's own phase, recorded in mLockGuesses unless a
+    // bring-up (`bringUp`, Reacquire) anchors the row. `edge` and `ui` return the first row
+    // and its UI, as acquire's.
+    void choosePhase(std::uint64_t& edge, double& ui, int columns, bool bringUp = false)
+    {
+        const std::uint64_t from = edge;
+        const double seed = ui;
+        std::uint64_t locked = 0, floor = from;
+        const bool lockedOk = acquire(edge, ui, columns, &locked, &floor);
+        // The candidates: every rising edge of one row period from the lock, or from the
+        // first rising edge when the clock never locks (a row's Sync1 lies in any period).
+        const std::uint64_t anchor = lockedOk ? locked : from;
+        const double period = columns * seed;
+        int best = 0;
+        std::uint64_t bestEdge = 0;
+        for (std::size_t i = risingAtOrAfter(anchor); i < mEdgeN; i += 2) {
+            if (static_cast<double>(mEdges[i]) >= static_cast<double>(anchor) + period) break;
+            const int n = scorePhase(mEdges[i], seed, columns);
+            if (n > best) { best = n; bestEdge = mEdges[i]; }
+        }
+        if (best == 0) {
+            if (!lockedOk) { edge = from; ui = seed; }
+            if (!bringUp)
+                mLockGuesses.push_back({edge, lockedOk ? "no CRC-valid command in " +
+                                                             std::to_string(kPhaseScoreRows) + " rows"
+                                                       : std::string("no row structure")});
+            return;
+        }
+        if (lockedOk && bestEdge == locked) return;
+        std::uint64_t e = bestEdge;
+        double u = seed;
+        if (acquire(e, u, columns, nullptr, nullptr, floor)) { edge = e; ui = u; }
+        else { edge = bestEdge; ui = seed; }
+    }
+
+    // CRC-valid command phases the CDS reads over kPhaseScoreRows rows from a row opening at
+    // `edge`, at UI `ui` over `columns`, the rows followed as advanceRow follows them.
+    int scorePhase(std::uint64_t edge, double ui, int columns) const
+    {
+        const int cds = (mCdsColumn >= 1 && mCdsColumn <= columns - 2) ? mCdsColumn
+                                                                       : swi3s::kDlvCdsColumn;
+        CCommandTransportParser parser;
+        double start = static_cast<double>(edge), u = ui;
+        int valid = 0;
+        for (int r = 0; r < kPhaseScoreRows; ++r) {
+            const double mid = start + (cds + 0.5) * u;
+            if (!(mid + 0.5 < kSampleLimit)) break;
+            const std::uint64_t s = toSample(mid + 0.5);
+            if (s > mLastSample) break;
+            const bool bit = levelAtCold(s);
+            if (parser.PushCdsBit(bit, s)) {
+                const SwI3sCommand& c = parser.Command();
+                if (c.headerValid && c.hasManagerPacket && c.crcValid) ++valid;
+            }
+            std::uint64_t next = 0;
+            const Step step = nextRowEdge(start, u, columns, next);
+            if (step == Step::End || step == Step::Relocked) break;
+            if (step == Step::Snapped)
+                u = 0.75 * u + 0.25 * (static_cast<double>(next) - start) / columns;
+            start = static_cast<double>(next);
+        }
+        return valid;
+    }
+
+    // DP logical level at `sample`, without the forward cursor levelAt keeps.
+    bool levelAtCold(std::uint64_t sample) const
+    {
+        const std::size_t n = static_cast<std::size_t>(
+            std::upper_bound(mEdges, mEdges + mEdgeN, sample) - mEdges);
+        return mInitialDp ^ ((n & 1u) != 0);
     }
 
     // How the clock reaches a row's opening edge: on a rising edge, on the prediction (no
@@ -523,6 +651,14 @@ private:
         return true;
     }
 
+    // The UI row `n` of the log places its samples with: the one replayRow gives it.
+    double rowUiSamples(std::size_t n) const
+    {
+        if (const Reacquired* k = reacquiredAt(n + 1)) return k->cutUiSamples;
+        if (const Reacquired* k = reacquiredAt(n)) return k->uiSamples;
+        return mRowUi[n];
+    }
+
     // The re-acquisition that opened row `n` of the log, or null.
     const Reacquired* reacquiredAt(std::size_t n) const
     {
@@ -537,14 +673,20 @@ private:
     std::size_t mEdgeN;
     mutable std::size_t mEdgeCursor = 0;    // levelAt forward cursor: #edges <= last sample
     std::vector<std::uint64_t> mRowSyncs;   // recovered Sync1 samples (bit-clock reference)
+    std::vector<std::uint64_t> mFrozenRowSyncs;   // see Freeze()
+    double mFrozenUiSamples = 0.0;
+    std::vector<std::uint64_t> mFrozenFirstUi;    // see Freeze()
+    std::vector<double> mFrozenRowUi;
+    std::uint64_t mFrozenUiCount = 0;
     std::vector<std::uint64_t> mRowStartUi; // source UI index at each row's Column 0 (Seek)
     std::vector<double> mRowUi;             // UI width (samples) each row's samples were placed with
     std::uint64_t mLoggedThroughUi = 0;     // highest row-Column-0 UI logged (no re-append on replay)
     bool mInitialDp;
     std::uint64_t mRate;
     int mColumns;
-    double mNominalUi = 0.0;      // seeded free-running UI estimate (0 = auto-acquire)
-    double mNominalRow = 0.0;     // ...its row period, which a later bring-up locks with too
+    double mNominalRow = 0.0;     // the seeded row period: every lock acquires with it
+    int mCdsColumn = 0;           // the CDS column a row phase is scored at (SetCdsColumn)
+    std::vector<std::pair<std::uint64_t, std::string>> mLockGuesses;   // see LockGuesses()
     std::vector<Reacquired> mReacquired;   // in row order
     std::size_t mRow = 0;         // the log row being emitted (live: the last one logged)
     bool mEnded = false;          // Reacquire found no row edge: the source has ended

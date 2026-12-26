@@ -15,7 +15,7 @@ import pytest
 from conftest import pump_loads
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QProgressDialog
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QProgressDialog
 
 from swi3s_studio import import_notes
 
@@ -174,7 +174,7 @@ def test_compare_reads_the_link_the_registers_pane_shows(monkeypatch):
     win.set_group_link("right", 0)                    # Registers: Link 1
     win.set_group_link("grid", 1)                     # Bus Grid, and the active Link: Link 2
     assert win.links.active_index == 1 and win._pane_link["right"] == 0
-    monkeypatch.setattr(mw.swi3score, "registers_from_csv", lambda _p: [(0, 0, 0)])
+    monkeypatch.setattr(mw.swi3score, "registers_from_config", lambda _p: [(0, 0, 0)])
     seen = []
     monkeypatch.setattr(win._reg_view, "set_expected",
                         lambda _e: seen.append(("overlay", win._session)))
@@ -210,9 +210,9 @@ def test_compare_shows_its_boxes_with_the_active_link_and_cursor_restored(monkey
 
     monkeypatch.setattr(QMessageBox, "exec", note)
     monkeypatch.setattr(QMessageBox, "warning", note)
-    monkeypatch.setattr(mw.swi3score, "registers_from_csv", lambda _p: [(0, 0x30, 5)])
+    monkeypatch.setattr(mw.swi3score, "registers_from_config", lambda _p: [(0, 0x30, 5)])
     win._run_compare("expected.csv")
-    monkeypatch.setattr(mw.swi3score, "registers_from_csv", lambda _p: [])
+    monkeypatch.setattr(mw.swi3score, "registers_from_config", lambda _p: [])
     win._run_compare("empty.csv")
     assert seen == [(1, 200), (1, 200)]
 
@@ -227,7 +227,7 @@ def _compared(monkeypatch, links=1):
                                            register_map=win._rmap), add_link=True)
     if links > 1:
         win.set_group_link("right", 0)
-    monkeypatch.setattr(mw.swi3score, "registers_from_csv", lambda _p: [(0, 0x30, 5)])
+    monkeypatch.setattr(mw.swi3score, "registers_from_config", lambda _p: [(0, 0x30, 5)])
     monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)
     win._run_compare("expected.csv")
     assert win._reg_view.has_expected()
@@ -269,7 +269,7 @@ def _compare_at(monkeypatch, sample):
     win = _win()
     win._show_dock(win._reg_dock)
     win.cursor.set_sample(sample)
-    monkeypatch.setattr(mw.swi3score, "registers_from_csv", lambda _p: [(0, 0x1013, 0xA0)])
+    monkeypatch.setattr(mw.swi3score, "registers_from_config", lambda _p: [(0, 0x1013, 0xA0)])
     texts = []
     monkeypatch.setattr(QMessageBox, "exec", lambda self: texts.append(self.text()) or 0)
     win._run_compare("expected.csv")
@@ -329,7 +329,7 @@ def test_a_wfm_capture_is_opened_with_the_supplied_config(monkeypatch):
 
 def test_rows_over_the_authored_limit_are_named_in_the_notifications(monkeypatch):
     from swi3s_studio.model.viz_engine import MAX_AUTHORED_ROWS as _AUTHORED_ROWS_MAX
-    from swi3s_studio.ui.authoring_controller import authored_rows as _authored_rows
+    from swi3s_studio.model.viz_engine import authored_rows as _authored_rows
     assert _authored_rows(50) == (50, None)
     assert _authored_rows(_AUTHORED_ROWS_MAX) == (_AUTHORED_ROWS_MAX, None)
     rows, note = _authored_rows(5000)
@@ -419,6 +419,55 @@ def test_force_column_count_accepts_a_legal_count_and_0_to_remove_the_pin(monkey
     assert int(win._session.forced_column_sections.get(sect, 0)) == count
 
 
+# The imported CSV: as written, deleted after the import, with a NumColumns_REG past the
+# core's range or not a number, or bytes whose NumColumns_REG cell reads as no number.
+_CSV_STATES = ["8-col", "gone", "40", "abc", "not-text"]
+
+
+@pytest.mark.parametrize("csv_state", _CSV_STATES)
+def test_force_column_count_names_the_imported_csvs_own_count(monkeypatch, tmp_path, csv_state):
+    """The prompt names the column count the imported config CSV is decoded at, wherever the
+    cursor is, and offers it as the default: its NumColumns_REG + 1 clamped to the core's
+    range, read from the text the import read, so a file deleted since still names it. A CSV
+    whose NumColumns_REG is no number names none."""
+    import swi3score
+    from PySide6.QtWidgets import QInputDialog
+
+    from swi3s_studio.model.bus_config import BusConfig
+    win = _win()
+    s = win._session
+    eight = [g for g in s.segments if int(g["column_count"]) == 8][0]
+    cfg, _notes = BusConfig.from_decoder_config(
+        s.config_dataports_at(int(eight["start_sample"]) + 60000))
+    path = str(tmp_path / "eight.csv")
+    cfg.to_csv_file(path)
+    if csv_state == "not-text":
+        with open(path, "wb") as fh:
+            fh.write(b"NumColumns_REG,\xff\xfe\n")
+    elif csv_state in ("40", "abc"):
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().split("\n")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(f"NumColumns_REG,{csv_state}" if ln.startswith("NumColumns_REG,")
+                               else ln for ln in lines))
+    with import_notes.collect():
+        s.apply_config_csv(path)
+    if csv_state == "gone":
+        os.remove(path)          # the decode and the count read the text applied
+    win.cursor.set_sample(int(s.segments[-1]["start_sample"]) + 60000)
+    asked = []
+    monkeypatch.setattr(QInputDialog, "getInt",
+                        lambda *a, **k: asked.append((a[2], a[3])) or (0, False))
+    win.force_column_count()
+    [(label, default)] = asked
+    assert "currently decoding at 16" in label
+    said = {"8-col": 8, "gone": 8, "40": swi3score.max_column_count}.get(csv_state)
+    if said is None:
+        assert "imported CSV" not in label and default == 16
+    else:
+        assert f"imported CSV says {said})" in label and default == said
+
+
 def test_the_register_column_range_is_the_cores_less_one():
     import swi3score
 
@@ -431,17 +480,19 @@ def test_the_register_column_range_is_the_cores_less_one():
                                InterfaceRanges.MAX_COLUMNS_PER_ROW)
 
 
-def test_the_authored_grid_fallback_draws_at_most_the_registers_columns(monkeypatch):
+def test_an_authored_column_count_past_the_register_draws_at_most_its_columns(monkeypatch):
+    """The Visualizer-bound text writes the nearest NumColumns_REG the Visualizer accepts,
+    and the grid's issues say so."""
     win = _win()
     cfg = win._authoring.config()
-    cfg.num_columns = 10 ** 12                 # the engine refuses it: the fallback draws
+    cfg.num_columns = 10 ** 12
     monkeypatch.setattr(win._authoring, "config", lambda: cfg)
     drawn, shown = [], []
     monkeypatch.setattr(win._viz_grid, "set_bus_model", lambda *a, **k: drawn.append(a[2]))
     monkeypatch.setattr(win._authoring, "set_issues", shown.append)
     win._refresh_authored_grid()
     assert drawn == [32]
-    assert [i.source for i in shown[-1]] == ["Engine"]
+    assert [i.source for i in shown[-1]] == ["Visualizer"]
 
 
 @pytest.mark.parametrize("value", [2147483647, 32])
@@ -459,7 +510,7 @@ def test_a_settings_csv_num_columns_outside_the_register_range_is_clamped_with_a
         cfg = win._bus_config_from_csv(str(path))
     assert cfg.num_columns == 31
     assert [n.message for n in notes if "NumColumns_REG" in n.message] == [
-        f"NumColumns_REG {value} is outside 1..31; it is read as 31."]
+        f"NumColumns_REG: 1 cell is outside 1..31: '{value}' read as 31."]
 
 
 @pytest.mark.parametrize("wanted, rows, limited", [(5000, 1024, True), (40, 40, False)])
@@ -504,34 +555,25 @@ def test_a_bus_model_export_that_fails_leaves_the_previous_file(monkeypatch, tmp
 # ---- a damaged workspace reports what it drops ----
 
 def test_an_unreadable_saved_window_layout_is_reported():
+    from swi3s_studio.ui.workspace_controller import _Reading
     win = _win()
-    win._ws_source = "w.json"
-    try:
-        with import_notes.collect() as reported:
-            win._restore_window({"geometry": "!!!", "docks": "!!!"})
-        with import_notes.collect() as quiet:
-            win._restore_window({"geometry": "!!!", "docks": "!!!"}, report=False)
-    finally:
-        win._ws_source = None
-    assert [n.message for n in reported] == [
+    r = _Reading("w.json")
+    win._workspace_ctl._read_window_view(r, {"window": {"geometry": "!!!", "docks": "!!!"}}, 1)
+    assert [n.message for _p, n in r.notes] == [
         "the saved window layout could not be read; the default layout is shown"]
-    assert quiet == []
+    assert r.entries["view.window"] == (b"", b"", None)
 
 
 @pytest.mark.parametrize("saved", ["abc", [], 7])
 def test_a_saved_window_entry_that_is_not_a_mapping_is_reported(saved):
+    from swi3s_studio.ui.workspace_controller import _Reading
     win = _win()
-    win._ws_source = "w.json"
-    try:
-        with import_notes.collect() as notes:
-            win._apply_window_view_state({"window": saved})
-        with import_notes.collect() as absent:
-            win._apply_window_view_state({})
-    finally:
-        win._ws_source = None
-    assert [n.message for n in notes] == [
+    notes, absent = _Reading("w.json"), _Reading("w.json")
+    win._workspace_ctl._read_window_view(notes, {"window": saved}, 1)
+    win._workspace_ctl._read_window_view(absent, {}, 1)
+    assert [n.message for _p, n in notes.notes] == [
         "the saved window layout is not a mapping; the default layout is shown"]
-    assert absent == []
+    assert absent.notes == []
 
 
 def test_a_locate_that_fails_after_its_read_still_shows_the_reads_warnings(monkeypatch):
@@ -682,10 +724,10 @@ def test_the_ssp_step_does_not_touch_a_lane_that_is_gone(monkeypatch):
     kept = []
     lane = win._audio_lane()
     monkeypatch.setattr(lane, "set_channel_selection", kept.append)
-    after_hooks = []
-    monkeypatch.setattr(win, "_redecode_preserving",
-                        lambda apply, status="", *, after=None, **_kw: after_hooks.append(after))
-    win.set_ssp_row_async(3)
+    from swi3s_studio.ui.link_intent import LoadRequest
+    put_back = win._hold_view(LoadRequest(None, None, "redecode", win._session,
+                                          holds_audio_view=True))
+    after_hooks = [put_back]
     after_hooks[0]()                                              # the same lane: restored
     assert len(kept) == 1
     kept.clear()
@@ -953,7 +995,7 @@ def test_the_export_capture_browse_button_gives_a_name_the_formats_suffix(
     dlg.deleteLater()
 
 
-def test_the_export_capture_browse_button_asks_before_an_added_suffix_replaces_a_file(
+def test_an_added_suffix_replacing_a_file_from_export_capture_browse_is_confirmed_at_ok(
         tmp_path, monkeypatch):
     from swi3s_studio.ui.capture_export_dialog import CaptureExportDialog
     win = _win()
@@ -966,6 +1008,7 @@ def test_the_export_capture_browse_button_asks_before_an_added_suffix_replaces_a
     monkeypatch.setattr(QMessageBox, "question",
                         lambda _parent, _title, text, *a, **k: asked.append(text) or QMessageBox.No)
     dlg._browse()
-    assert len(asked) == 1 and "cap.sal" in asked[0]
-    assert dlg.output_path() == before
+    assert dlg.output_path() == str(tmp_path / "cap.sal") != before and not asked
+    dlg.accept()                     # the added suffix's file is confirmed once, at OK
+    assert len(asked) == 1 and "cap.sal" in asked[0] and dlg.result() != QDialog.Accepted
     dlg.deleteLater()

@@ -19,6 +19,8 @@ from fractions import Fraction
 
 import numpy as np
 
+from ..nputil import assemble
+
 
 def design_lowpass(num_taps: int, cutoff: float, gain: float = 1.0) -> np.ndarray:
     """Blackman-windowed sinc low-pass. `cutoff` is normalised to Nyquist (0..1);
@@ -54,26 +56,30 @@ _OUT_BLOCK = 1 << 15
 _INPUT_WINDOW = 1 << 21
 
 
-def _resample_core(x: np.ndarray, L: int, M: int, h: np.ndarray) -> np.ndarray:
+def _resample_core(x: np.ndarray, L: int, M: int, h: np.ndarray, put=None) -> np.ndarray:
     """Compute out[k] = (linconv(upsample(x, L), h) 'same')[k*M] for k in [0, ceil(NL/M)),
     i.e. exactly what ``_fftconvolve_same(up, h)[::M]`` produces — but only for the KEPT
     (every-M-th) samples, in bounded output blocks, so it never materializes the full
     upsampled signal or convolution. This is a low-pass FIR followed by dropping samples
-    (polyphase decimation); for L=1 the input window is just a slice of x."""
+    (polyphase decimation); for L=1 the input window is just a slice of x. The result is made
+    by `put(name, dtype, n, blocks)` from the output blocks (in memory by default)."""
     N = x.size
     NL = N * L
     T = h.size
     d = (T - 1) // 2                       # symmetric-FIR group delay ('same' offset)
     n_out = -(-NL // M)                     # ceil(NL / M); == resampled_length
-    out = np.empty(n_out, dtype=np.float64)
 
     out_block = max(1, min(_OUT_BLOCK, _INPUT_WINDOW // M))
     # A full block spans this many input positions; fix its FFT size so h transforms once.
     seg_common = (out_block - 1) * M + (T - 1) + 1
     fft_common = 1 << int(np.ceil(np.log2(max(1, seg_common + T - 1))))
-    Hf_common = None                       # transformed by the first full block, if any
+    Hf: list = [None]                      # the full blocks' transform, made by the first
 
-    for k0 in range(0, n_out, out_block):
+    def blocks():
+        for k0 in range(0, n_out, out_block):
+            yield k0, _block(k0)
+
+    def _block(k0: int) -> np.ndarray:
         k1 = min(k0 + out_block, n_out)
         # y-indices this block needs: k*M for k in [k0, k1). y[i] = sum_j h[j]*up[i+d-j],
         # so the up-window is [k0*M + d - (T-1), (k1-1)*M + d].
@@ -90,17 +96,18 @@ def _resample_core(x: np.ndarray, L: int, M: int, h: np.ndarray) -> np.ndarray:
             idxs = np.arange(lo, hi + 1, L)
             up_seg[idxs - up_lo] = x[idxs // L]
         if seg_len == seg_common:
-            if Hf_common is None:
-                Hf_common = np.fft.rfft(h, fft_common)
-            fftsize, Hf = fft_common, Hf_common
+            if Hf[0] is None:
+                Hf[0] = np.fft.rfft(h, fft_common)
+            fftsize, hf = fft_common, Hf[0]
         else:                                        # last (short) block
             fftsize = 1 << int(np.ceil(np.log2(max(1, seg_len + T - 1))))
-            Hf = np.fft.rfft(h, fftsize)
+            hf = np.fft.rfft(h, fftsize)
         # c[p] = sum_q up_seg[q]*h[p-q]; y[i] = c[i + d - up_lo].
-        c = np.fft.irfft(np.fft.rfft(up_seg, fftsize) * Hf, fftsize)
+        c = np.fft.irfft(np.fft.rfft(up_seg, fftsize) * hf, fftsize)
         ps = np.arange(k0, k1) * M + d - up_lo
-        out[k0:k1] = c[ps]
-    return out
+        return c[ps]
+    return (put or assemble)("resampled", np.float64, n_out, blocks())
+
 
 
 # The largest reduced denominator of out/in kept exact whatever `max_denominator` is:
@@ -120,9 +127,12 @@ def _ratio(ir: int, orate: int, max_denominator: int) -> Fraction:
 
 
 def resample(x, in_rate: float, out_rate: float, half_width: int = 24,
-             max_denominator: int = 256) -> np.ndarray:
+             max_denominator: int = 256, put=None) -> np.ndarray:
     """Resample `x` from `in_rate` to `out_rate` (Hz). Returns float64 of length
-    ≈ len(x) * out_rate / in_rate. Identity (rates equal / empty) returns a copy.
+    ≈ len(x) * out_rate / in_rate. Identity (rates equal / empty) returns a copy. `x` (an
+    array or a read-only map, any numeric dtype) is read one input window at a time, and the
+    result is made by `put(name, dtype, n, blocks)` (store.arrays.Arrays.put; in memory by
+    default) one output block at a time.
 
     `half_width` sets the filter quality (taps per polyphase branch ≈ 2*half_width);
     `max_denominator` is the smallest bound on the rational approximation of the ratio
@@ -131,11 +141,11 @@ def resample(x, in_rate: float, out_rate: float, half_width: int = 24,
     is max(max_denominator, ceil(in_rate / out_rate)), so a 1/N decimation is exact and a
     non-integer heavy decimation stays approximate (the output length is then within about
     1/bound of out_rate * duration)."""
-    x = np.asarray(x, dtype=np.float64).ravel()
+    x = np.asarray(x).ravel()              # read a window at a time by the core
     ir = int(round(in_rate))
     orate = int(round(out_rate))
     if x.size == 0 or ir <= 0 or orate <= 0 or ir == orate:
-        return x.copy()
+        return np.array(x, dtype=np.float64)
 
     frac = _ratio(ir, orate, max_denominator)
     L, M = frac.numerator, frac.denominator
@@ -146,7 +156,7 @@ def resample(x, in_rate: float, out_rate: float, half_width: int = 24,
     cutoff = min(1.0 / L, 1.0 / M)
     taps = 2 * half_width * max(L, M) + 1
     h = design_lowpass(taps, cutoff, gain=float(L))
-    return _resample_core(x, L, M, h)
+    return _resample_core(x, L, M, h, put)
 
 
 def resampled_length(n: int, in_rate: float, out_rate: float,

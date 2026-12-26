@@ -26,7 +26,7 @@ pytestmark = pytest.mark.gui
 
 def _region(sess, cols):
     """(start, end, ui_hz, row_hz) of `sess`'s region running `cols` columns."""
-    starts = {int(g["start_sample"]): int(g["column_count"]) for g in sess.segments}
+    starts = {g.start_sample: g.columns for g in sess.row_clock.segments}
     for start, end, ui, row in sess.rate_regions():
         if starts.get(start) == cols:
             return start, end, ui, row

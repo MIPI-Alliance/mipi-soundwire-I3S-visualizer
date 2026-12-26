@@ -9,6 +9,7 @@
 void CPayloadEngine::Configure(const SwI3sConfig& cfg, bool keepDrqHistory)
 {
     mCfg = cfg;
+    mConfiguredPort = mConfiguredPort || cfg.anyAudioEnabled();
     // The ports in force before this call: a (device,dp) port that stays enabled keeps its
     // running sample indices and surviving scramblers (carryChannels), and at a commit its
     // DRQ pipeline (carryDrq); its transport phase is rebuilt and re-anchored.
@@ -40,6 +41,7 @@ void CPayloadEngine::Configure(const SwI3sConfig& cfg, bool keepDrqHistory)
         to.drqBase = from.drqBase;
         to.drqCount = from.drqCount;
         to.txpInterval = from.txpInterval;
+        to.joined = from.joined;
     };
     mDps.clear();
     mFcStats = FlowControlStats{};   // fresh handshake accounting per (re)configure
@@ -95,6 +97,7 @@ void CPayloadEngine::Reconfigure(const SwI3sConfig& cfg)
     const bool busChanged = cfg.columnCount() != mCfg.columnCount() ||
                             cfg.SkippingDenominator != mCfg.SkippingDenominator;
     mCfg = cfg;
+    mConfiguredPort = mConfiguredPort || cfg.anyAudioEnabled();
     // Carry surviving (device,dp) ports over UNTOUCHED (interval phase + descrambler
     // state preserved — a DSCR commits config but must not re-anchor the SSP); drop ports
     // no longer enabled; build newly enabled ports fresh. Order follows cfg.dps (the
@@ -220,6 +223,19 @@ void CPayloadEngine::SyncToSSP()
     }
 }
 
+void CPayloadEngine::MarkJoinedRunning(int device, int dp)
+{
+    for (DpRuntime& rt : mDps) {
+        if (rt.deviceNum != device || rt.dpIndex != dp) continue;
+        rt.joined = true;
+        for (ChannelRuntime& cs : rt.channels) {
+            cs.settling = rt.scramblerEn;
+            cs.settleSeen = 0;
+            cs.settleToggled = false;
+        }
+    }
+}
+
 void CPayloadEngine::AnchorBeforeSsp(long long rowsToSsp)
 {
     if (rowsToSsp < 0) return;
@@ -277,7 +293,7 @@ void CPayloadEngine::EnableBitDump()
     if (!dpath) return;
     mDumpFile = std::fopen(dpath, "w");
     const char* dd = std::getenv("SWI3S_DUMP_DP");  mDumpDp = dd ? std::atoi(dd) : -1;
-    const char* dm = std::getenv("SWI3S_DUMP_MAX"); mDumpMax = dm ? std::atol(dm) : 200000;
+    const char* dm = std::getenv("SWI3S_DUMP_MAX"); mDumpMax = dm ? std::atoll(dm) : 200000;
     mDumpCount = 0;
 }
 
@@ -299,9 +315,15 @@ void CPayloadEngine::RestoreState(const SwI3sConfig& cfg, int startColumn,
     }
 }
 
+long long CPayloadEngine::transportRowOf(const DpRuntime& rt) const
+{
+    return rt.cfg.SubRowInterval ? mBusRow : mBusRow - rt.port.RowInInterval();
+}
+
 void CPayloadEngine::TickScheduleOnly()
 {
     for (DpRuntime& rt : mDps) {
+        const long long transportRow = transportRowOf(rt);
         DpEmit e = rt.port.clock_tick();
         // Keep the diagnostic source-shift queue at the same depth Tick would leave it
         // (so a windowed decode with SWI3S_SRC_SHIFT set anchors identically). Values
@@ -310,7 +332,7 @@ void CPayloadEngine::TickScheduleOnly()
             bool isBit = e.sampleHere &&
                          (e.slot == SwI3sSlot::Data || e.slot == SwI3sSlot::TxPresent);
             rt.pending.push_back({isBit, e.channel, e.bitInChannel, e.sampleSize,
-                                  e.slot == SwI3sSlot::Data});
+                                  e.slot == SwI3sSlot::Data, transportRow});
             if (static_cast<int>(rt.pending.size()) > mSourceShift) rt.pending.pop_front();
         }
     }
@@ -322,7 +344,7 @@ void CPayloadEngine::Tick(bool level, U64 sampleNumber, std::vector<AudioSample>
     // `lvl` is the physical level sampled for this bit; `sn` the capture sample.
     // `sampleSize` is the SampleSize field (bits - 1) the bit's sample was loaded with.
     auto applyBit = [&](DpRuntime& rt, int channel, int bitInChannel, int sampleSize,
-                        bool isData, bool lvl, U64 sn) {
+                        bool isData, bool lvl, U64 sn, long long transportRow) {
         if (channel < 0 || channel >= 16) {
             return;
         }
@@ -365,6 +387,7 @@ void CPayloadEngine::Tick(bool level, U64 sampleNumber, std::vector<AudioSample>
         if (bitInChannel == sampleSize) {  // MSB: start a new sample
             cs.acc = 0;
             cs.startSample = sn;
+            cs.transportRow = transportRow;
             cs.startedEarlier = false;
             cs.sampleUnsettled = cs.txpUnsettled;
             cs.txpUnsettled = false;
@@ -380,10 +403,10 @@ void CPayloadEngine::Tick(bool level, U64 sampleNumber, std::vector<AudioSample>
             // samples. Re-arm txpValid for the next sample on this channel (the
             // next TX_PRESENT will re-latch it; NORMAL ports have none, so it must
             // stay true).
-            bool emit = cs.txpValid && !cs.startedEarlier;
+            const bool emit = cs.txpValid && !cs.startedEarlier;
             if (emit && cs.sampleUnsettled) {
-                ++mWithheld[{rt.deviceNum, rt.dpIndex, channel}];
-                emit = false;
+                Settling& st = mSettling[{rt.deviceNum, rt.dpIndex, channel}];
+                if (st.samples++ == 0) st.firstSample = cs.startSample;
             }
             cs.txpValid = true;
             cs.startedEarlier = false;
@@ -397,6 +420,7 @@ void CPayloadEngine::Tick(bool level, U64 sampleNumber, std::vector<AudioSample>
                 s.sampleSize = sampleSize + 1;
                 s.index = cs.index++;
                 s.startSample = cs.startSample;
+                s.transportRow = cs.transportRow;
                 s.endSample = sn;
                 s.flowMode = rt.cfg.FlowMode;
                 // Annotate the sample with the capture position of the most recent DRQ
@@ -411,7 +435,9 @@ void CPayloadEngine::Tick(bool level, U64 sampleNumber, std::vector<AudioSample>
     for (DpRuntime& rt : mDps) {
         // The FCP's DRQ gate takes the skip of the interval this UI is in, read before the
         // port's tick, which in an interval's last UI advances it to the next interval's.
+        // The interval row is read there too: the transport row of a bit in this UI.
         const bool intervalSkipped = rt.port.IntervalSkipped();
+        const long long transportRow = transportRowOf(rt);
         DpEmit e = rt.port.clock_tick();
 
         // Flow control (RxControlled / Async): re-drive the FCP in lockstep so we can
@@ -444,30 +470,39 @@ void CPayloadEngine::Tick(bool level, U64 sampleNumber, std::vector<AudioSample>
         // Validate the handshake at the first TxPresent of a fresh transport (once per
         // interval; all channels carry the same TxPresent per {ASW5205}). Earlier_FCP_DRQ
         // is the DRQ from interval (T - d), looked up by absolute interval index; startup
-        // assumes 1 for the first d intervals.
+        // assumes 1 for the first d intervals. A joined port (MarkJoinedRunning) is not at
+        // its startup: an interval whose Earlier_FCP_DRQ the history does not hold, or whose
+        // TxPresent a settling descrambler recovers, is counted but not checked, as is every
+        // interval of a port whose FCP fields are unknown (fcpUnknown), so the count stays
+        // in step with the DRQ history when they become known.
         if (rt.hasFcp && e.slot == SwI3sSlot::TxPresent && e.freshTransport) {
             int d = rt.cfg.FlowControlDelay + 1;
             U64 T = rt.txpInterval;
             char earlier = 1;                                   // startup DRQ=1
+            bool held = false;                                  // the history holds it
             if (T >= static_cast<U64>(d)) {
                 U64 want = T - static_cast<U64>(d);             // absolute interval index
-                if (want >= rt.drqBase && (want - rt.drqBase) < rt.drqHistory.size())
-                    earlier = rt.drqHistory[static_cast<size_t>(want - rt.drqBase)];
+                held = want >= rt.drqBase && (want - rt.drqBase) < rt.drqHistory.size();
+                if (held) earlier = rt.drqHistory[static_cast<size_t>(want - rt.drqBase)];
             }
-            // TxPresent is scrambled like the channel's data: the check reads the
-            // recovered bit, from a copy of the channel descrambler so the state the
-            // sample assembly steps below is untouched.
-            bool recoveredTxp = level;
-            if (rt.scramblerEn && e.channel >= 0 && e.channel < 16) {
-                CDescrambler peek = rt.channels[e.channel].descram;
-                recoveredTxp = peek.Descramble(level);
+            const bool channel = e.channel >= 0 && e.channel < 16;
+            const bool settling = rt.scramblerEn && channel && rt.channels[e.channel].settling;
+            if (!rt.cfg.fcpUnknown && (!rt.joined || (held && !settling))) {
+                // TxPresent is scrambled like the channel's data: the check reads the
+                // recovered bit, from a copy of the channel descrambler so the state the
+                // sample assembly steps below is untouched.
+                bool recoveredTxp = level;
+                if (rt.scramblerEn && channel) {
+                    CDescrambler peek = rt.channels[e.channel].descram;
+                    recoveredTxp = peek.Descramble(level);
+                }
+                char txp = recoveredTxp ? 1 : 0;
+                ++mFcStats.checked;
+                bool fail = (rt.cfg.FlowMode == kFlowRxControlled)
+                                ? (txp != earlier)          // RX: bijective
+                                : (txp && !earlier);        // ASYNC: data only if requested
+                if (fail) ++mFcStats.fails;
             }
-            char txp = recoveredTxp ? 1 : 0;
-            ++mFcStats.checked;
-            bool fail = (rt.cfg.FlowMode == kFlowRxControlled)
-                            ? (txp != earlier)          // RX: bijective
-                            : (txp && !earlier);        // ASYNC: data only if requested
-            if (fail) ++mFcStats.fails;
             ++rt.txpInterval;
         }
 
@@ -480,7 +515,7 @@ void CPayloadEngine::Tick(bool level, U64 sampleNumber, std::vector<AudioSample>
             // with this UI's level.
             if (isBit) {
                 applyBit(rt, e.channel, e.bitInChannel, e.sampleSize, isData, level,
-                         sampleNumber);
+                         sampleNumber, transportRow);
             }
             continue;
         }
@@ -489,13 +524,14 @@ void CPayloadEngine::Tick(bool level, U64 sampleNumber, std::vector<AudioSample>
         // with the level N UIs later (probing the peripheral's clock-to-data
         // round-trip skew). Push every UI so the delay is measured in UIs, not in
         // sample events.
-        rt.pending.push_back({isBit, e.channel, e.bitInChannel, e.sampleSize, isData});
+        rt.pending.push_back({isBit, e.channel, e.bitInChannel, e.sampleSize, isData,
+                              transportRow});
         if (static_cast<int>(rt.pending.size()) > mSourceShift) {
             DpRuntime::PendingBit p = rt.pending.front();
             rt.pending.pop_front();
             if (p.has) {
                 applyBit(rt, p.channel, p.bitInChannel, p.sampleSize, p.isData, level,
-                         sampleNumber);
+                         sampleNumber, p.transportRow);
             }
         }
     }

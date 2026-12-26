@@ -24,11 +24,12 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QRadioButton,
-    QSpinBox,
     QVBoxLayout,
 )
 
 from ..ingest.probe import CaptureProbe
+from ..ingest.timebase import MAX_RATE_HZ
+from . import plain
 from .theme import VizTheme, analyzer_stylesheet
 
 
@@ -97,6 +98,21 @@ class _TimeSpin(QDoubleSpinBox):
 
     def set_seconds(self, s: float) -> None:
         self.setValue(s / self._scale)
+
+
+class _RateSpin(QDoubleSpinBox):
+    """A rate in whole hertz up to `MAX_RATE_HZ`, the readers' limit: a double holds every
+    whole number to that limit exactly. Text past the limit is refused as typed, and the
+    tooltip names the limit."""
+
+    def __init__(self, minimum: int) -> None:
+        super().__init__()
+        self.setDecimals(0)
+        self.setRange(float(minimum), float(MAX_RATE_HZ))
+        self.setToolTip(f"A whole number of hertz from 1 to {MAX_RATE_HZ:,.0f}.")
+
+    def rate(self) -> int:
+        return int(self.value())
 
 
 def _dur(s: Optional[float]) -> str:
@@ -222,20 +238,28 @@ class OpenCaptureDialog(QDialog):
         sl = QVBoxLayout(src)
         # As many figures as the rate has (500 MHz, 98.304 MHz), not a fixed three decimals.
         rate = (f"{probe.sample_rate_hz / 1e6:.6g} MHz" if probe.sample_rate_hz else "rate —")
-        sl.addWidget(QLabel(f"<b>{html.escape(probe.name)}</b> · "
-                            f"{html.escape(probe.format_label)} · "
-                            f"{len(probe.channels)} channels · {rate}"))
-        self._source_line = QLabel()           # its cost follows the Links (_show_costs)
+        if probe.rate_guessed:
+            rate += " (a guess)"
+        rest = f"{probe.format_label} · {len(probe.channels)} channels · {rate}"
+        sl.addWidget(QLabel(f"<b>{html.escape(probe.name)}</b> · {html.escape(rest)}"))
+        self._source_line = plain.label()           # its cost follows the Links (_show_costs)
         sl.addWidget(self._source_line)
-        self._rate_spin: Optional[QSpinBox] = None
-        if probe.kind == "saleae_binary" and not probe.sample_rate_hz:
-            # A .bin stores times, not a rate; when the times do not give it away, ask.
+        self._rate_spin: Optional[_RateSpin] = None
+        if probe.asks_rate:
+            # The files store times; when they give no rate, a rate is required, and when
+            # the rate read carries a note naming this dialog, 0 keeps the rate read.
             row = QHBoxLayout()
-            row.addWidget(QLabel("Sample rate (Hz), not found in the files:"))
-            self._rate_spin = QSpinBox()
-            self._rate_spin.setRange(1, 2_000_000_000)
+            row.addWidget(plain.label("Sample rate (Hz), not found in the files:"
+                                 if not probe.sample_rate_hz else
+                                 "Sample rate (Hz), a guess from the times:"
+                                 if probe.rate_guessed else
+                                 "Sample rate (Hz), read from the times:"))
+            self._rate_spin = _RateSpin(0 if probe.sample_rate_hz else 1)
+            if probe.sample_rate_hz:
+                # the special text stands for the minimum, which is 0 only here
+                self._rate_spin.setSpecialValueText("read from the times")
             self._rate_spin.setSingleStep(1_000_000)
-            self._rate_spin.setValue(98_304_000)
+            self._rate_spin.setValue(0 if probe.sample_rate_hz else 98_304_000)
             row.addWidget(self._rate_spin)
             row.addStretch(1)
             sl.addLayout(row)
@@ -249,7 +273,7 @@ class OpenCaptureDialog(QDialog):
         if probe.analog:
             heads += ["Clock hi", "Clock lo", "Data hi", "Data lo"]
         for c, h in enumerate(heads):
-            head = QLabel(f"<b>{h}</b>")
+            head = QLabel(f"<b>{html.escape(h)}</b>")
             head.setVisible(not (self._reference and h == "Name"))
             self._grid.addWidget(head, 0, c)
         ll.addLayout(self._grid)
@@ -274,7 +298,7 @@ class OpenCaptureDialog(QDialog):
         self._t1.set_seconds(span)
         for spin in (self._t0, self._t1):
             spin.valueChanged.connect(lambda _v: self._on_window_edited())
-        self._window_line = QLabel()
+        self._window_line = plain.label()
         dl.addWidget(self._all, 0, 0, 1, 4)
         dl.addWidget(self._part, 1, 0)
         dl.addWidget(self._t0, 1, 1)
@@ -315,7 +339,7 @@ class OpenCaptureDialog(QDialog):
         self._add.toggled.connect(lambda _on: self._on_into_changed())
         lay.addWidget(self._into)
 
-        self._problem = QLabel()
+        self._problem = plain.label()
         self._problem.setStyleSheet(f"color:{VizTheme.SEM_ERROR};")
         lay.addWidget(self._problem)
         self._buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
@@ -509,8 +533,8 @@ class OpenCaptureDialog(QDialog):
                           offset_s=self._offset.value() / 1e3)
         if self._part.isChecked():
             req.window_s = (self._t0.seconds(), self._t1.seconds())
-        if self._rate_spin is not None:
-            req.sample_rate_hz = int(self._rate_spin.value())
+        if self._rate_spin is not None and self._rate_spin.rate():
+            req.sample_rate_hz = self._rate_spin.rate()
         two = len(self.probe.channels) == 2
         for row in self._rows:
             c, d = row.pair()

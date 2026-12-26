@@ -214,7 +214,8 @@ def test_a_live_switch_recolours_the_waveforms_and_bookmark_lines(win, monkeypat
     from swi3s_studio.ui import theme as theme_mod
     monkeypatch.setattr(theme_mod, "save_preference", lambda _p: None)
     monkeypatch.setattr("swi3s_studio.ui.theme_controller.save_preference", lambda _p: None)
-    assert win._audio_view._plots and win._raw_view._bm_lines and win._audio_view._bm_lines
+    assert win._audio_view._plots and win._raw_view._bm_lines
+    assert all(p.bookmark_lines for p, *_r in win._audio_view._plots)
     for mode in ("light", "dark"):
         win.apply_theme(mode)
         pal = t._PALETTES[mode]["DP_LINE_PALETTE"]
@@ -226,8 +227,9 @@ def test_a_live_switch_recolours_the_waveforms_and_bookmark_lines(win, monkeypat
                 in cb.styleSheet()
         for label, (pen, text) in _bookmark_line_colours(win._raw_view._bm_lines).items():
             assert pen == text == bookmark_pair_color(label).name(), (mode, label)
-        for (_pid, label), (pen, text) in _bookmark_line_colours(win._audio_view._bm_lines).items():
-            assert pen == text == bookmark_pair_color(label).name(), (mode, label)
+        for plot, *_r in win._audio_view._plots:
+            for label, (pen, text) in _bookmark_line_colours(plot.bookmark_lines).items():
+                assert pen == text == bookmark_pair_color(label).name(), (mode, label)
         from swi3s_studio.ui.eye_view import _grid_alpha
         trace, hist = t._PALETTES[mode]["PLOT_GRID_ALPHA"], _grid_alpha()
         for name, grids in _grid_alphas(win).items():

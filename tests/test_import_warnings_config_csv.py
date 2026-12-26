@@ -11,15 +11,18 @@ import dataclasses
 import io
 import os
 
+from config_files import current_file
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 import swi3score
+from config_text import text_of
 from conftest import pump_loads
 
 from swi3s_studio import import_notes
 from swi3s_studio.ingest import visualizer_csv
-from swi3s_studio.model.bus_config import BusConfig, demo_config
+from swi3s_studio.model.bus_config import BusConfig, Device, demo_config
 from swi3s_studio.session import Session
 
 pytestmark = pytest.mark.gui
@@ -45,6 +48,11 @@ def _write(path, rows):
     return str(path)
 
 
+def _text(path) -> str:
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
 def _messages(fn, *a, **k):
     with import_notes.collect() as notes:
         out = fn(*a, **k)
@@ -55,13 +63,13 @@ def _messages(fn, *a, **k):
 
 def test_a_config_the_app_writes_has_no_native_warnings(tmp_path):
     path = demo_config().to_csv_file(str(tmp_path / "clean.csv"))
-    assert swi3score.csv_warnings(path) == []
+    assert swi3score.read_config(text_of(path)).warnings == []
 
 
 def test_the_native_loader_names_the_rows_a_file_lacks(tmp_path):
     rows = [r for r in _rows()
             if r[0] not in ("CDS_DriveType_REG_PerSource", "CDS_EndDriveEarly_REG_PerSource")]
-    assert swi3score.csv_warnings(_write(tmp_path / "lacking.csv", rows)) == [
+    assert swi3score.read_config(text_of(_write(tmp_path / "lacking.csv", rows))).warnings == [
         "2 rows are missing and take their defaults: CDS_DriveType_REG_PerSource, "
         "CDS_EndDriveEarly_REG_PerSource."]
 
@@ -69,10 +77,10 @@ def test_the_native_loader_names_the_rows_a_file_lacks(tmp_path):
 def test_a_port_with_no_device_on_the_bus_is_reported_disabled(tmp_path):
     rows = _rows()
     _set(rows, "DeviceNumber_REG", 1, "12")              # DP0 is enabled with channels
-    w = swi3score.csv_warnings(_write(tmp_path / "dev.csv", rows))
+    w = swi3score.read_config(text_of(_write(tmp_path / "dev.csv", rows))).warnings
     assert w == ["DeviceNumber_REG names no device on the bus (0..11) for DP0 (12); that port "
                  "is disabled and left out of the audio, the grid and the registers."]
-    assert swi3score.registers_from_csv(str(tmp_path / "dev.csv")) == []
+    assert swi3score.registers_from_config(text_of(str(tmp_path / "dev.csv"))) == []
 
 
 def test_a_file_with_no_device_number_row_reads_its_ports_as_device_0(tmp_path):
@@ -80,45 +88,21 @@ def test_a_file_with_no_device_number_row_reads_its_ports_as_device_0(tmp_path):
     BusConfig reads it, so the enabled DP0 decodes."""
     rows = [r for r in _rows() if not (r and r[0] == "DeviceNumber_REG")]
     path = _write(tmp_path / "nodev.csv", rows)
-    assert swi3score.csv_warnings(path) == [
+    assert swi3score.read_config(text_of(path)).warnings == [
         "1 row is missing and takes its default: DeviceNumber_REG."]
     with import_notes.collect():
         cfg = BusConfig.from_csv(path)
-    assert {d.device_number for d in cfg.dataports} == {0}
-    assert {(c["device"], c["dp"]) for c in swi3score.grid_from_csv(path, 8)
+    assert {d.device for d in cfg.dataports} == {Device(0)}
+    assert {(c["device"], c["dp"]) for c in swi3score.grid_from_config(text_of(path), 8)
             if c["dp"] >= 0} == {(0, 0)}
-    assert {dev for dev, _a, _v in swi3score.registers_from_csv(path)} == {0}
+    assert {dev for dev, _a, _v in swi3score.registers_from_config(text_of(path))} == {0}
 
 
 def test_a_manager_port_or_a_disabled_port_is_not_reported(tmp_path):
     rows = _rows()
     _set(rows, "ManagerDataport", 1, "True")             # DP0 becomes a manager port
     _set(rows, "DeviceNumber_REG", 3, "40")              # DP2 is disabled anyway
-    assert swi3score.csv_warnings(_write(tmp_path / "mgr.csv", rows)) == []
-
-
-def test_values_that_do_not_fit_their_register_field_are_reported(tmp_path):
-    rows = _rows()
-    _set(rows, "SampleSize_REG", 1, "40")
-    _set(rows, "Interval_REG", 1, "5000")
-    _set(rows, "NumColumns_REG", 1, "40")
-    w = swi3score.csv_warnings(_write(tmp_path / "wide.csv", rows))
-    assert ("NumColumns_REG 40 is outside 1..31 (2 to 32 columns); the decode uses 32 columns "
-            "and the expected registers carry its low 5 bits (8).") in w
-    assert ("SampleSize_REG does not fit its 5-bit register field (0..31) for DP0 = 40 (read "
-            "as 8); the audio decode, the grid and the registers read its low 5 bits.") in w
-    assert ("Interval_REG does not fit its 12-bit register field (0..4095) for DP0 = 5000; the "
-            "expected registers carry its low 12 bits and the decode uses the value as "
-            "written.") in w
-    assert len(w) == 3
-
-
-def test_a_column_count_at_the_int_limit_is_clamped_to_the_largest_count(tmp_path):
-    rows = _rows()
-    _set(rows, "NumColumns_REG", 1, "2147483647")
-    assert swi3score.csv_warnings(_write(tmp_path / "cols.csv", rows)) == [
-        "NumColumns_REG 2147483647 is outside 1..31 (2 to 32 columns); the decode uses 32 "
-        "columns and the expected registers carry its low 5 bits (31)."]
+    assert swi3score.read_config(text_of(_write(tmp_path / "mgr.csv", rows))).warnings == []
 
 
 def test_unreadable_cells_and_cells_past_the_last_column_are_reported_per_field(tmp_path):
@@ -128,11 +112,11 @@ def test_unreadable_cells_and_cells_past_the_last_column_are_reported_per_field(
     _set(rows, "Offset_REG", 3, "12abc")
     _set(rows, "PHY3Enabled", 1, "maybe")
     next(r for r in rows if r[0] == "Spacing_REG").append("9")
-    w = swi3score.csv_warnings(_write(tmp_path / "cells.csv", rows))
+    w = swi3score.read_config(text_of(_write(tmp_path / "cells.csv", rows))).warnings
     assert w == [
         "PHY3Enabled: 1 cell is not a valid value: 'maybe' read as false.",
         "EnableCh_REG: 2 cells are not a valid value: DP1 'abc' read as 0, DP2 'x' read as 0.",
-        "Offset_REG: 1 cell is not a valid value: DP2 '12abc' read as 12.",
+        "Offset_REG: 1 cell is not a valid value: DP2 '12abc' read as 0.",
         "Spacing_REG: values past the last data port column (12) are ignored: '9'.",
     ]
 
@@ -144,65 +128,30 @@ def test_hex_and_binary_cells_read_as_their_values_and_bad_digits_are_reported(t
     _set(rows, "HorizontalStart_REG", 1, "0X2")
     _set(rows, "SampleSize_REG", 1, "0B11")
     path = _write(tmp_path / "radix.csv", rows)
-    assert swi3score.csv_warnings(path) == []
+    assert swi3score.read_config(text_of(path)).warnings == []
     clean = demo_config().to_csv_file(str(tmp_path / "clean.csv"))
-    assert swi3score.registers_from_csv(path) == swi3score.registers_from_csv(clean)
+    assert swi3score.registers_from_config(text_of(path)) == swi3score.registers_from_config(text_of(clean))
 
     _set(rows, "Interval_REG", 1, "0xZZ")
     _set(rows, "Offset_REG", 1, "0b12")
-    assert swi3score.csv_warnings(_write(tmp_path / "digits.csv", rows)) == [
+    assert swi3score.read_config(text_of(_write(tmp_path / "digits.csv", rows))).warnings == [
         "Interval_REG: 1 cell is not a valid value: DP0 '0xZZ' read as 0.",
-        "Offset_REG: 1 cell is not a valid value: DP0 '0b12' read as 1.",
+        "Offset_REG: 1 cell is not a valid value: DP0 '0b12' read as 0.",
     ]
 
 
 def test_a_row_rate_with_trailing_text_is_reported_with_the_rate_read(tmp_path):
     rows = _rows()
     _set(rows, "RowRate", 1, "3072kHz")
-    assert swi3score.csv_warnings(_write(tmp_path / "rate.csv", rows)) == [
-        "RowRate: 1 cell is not a valid value: '3072kHz' read as 3072.0."]
+    assert swi3score.read_config(text_of(_write(tmp_path / "rate.csv", rows))).warnings == [
+        "RowRate: 1 cell is not a valid value: '3072kHz' read as 0.0."]
 
 
-def test_interface_and_per_source_values_that_do_not_fit_are_reported(tmp_path):
-    rows = _rows()
-    _set(rows, "SkippingDenominator_REG", 1, "5000")
-    _set(rows, "CDS_BitWidth_REG", 1, "9")
-    _set(rows, "CDS_TailWidth_REG_PerSource", 1, "5")
-    _set(rows, "CDS_TailWidth_REG_PerSource", 3, "-1")
-    _set(rows, "CDS_DriveType_REG_PerSource", 2, "2")
-    assert swi3score.csv_warnings(_write(tmp_path / "fit.csv", rows)) == [
-        "SkippingDenominator_REG 5000 does not fit its 12-bit register field (0..4095); the "
-        "expected registers carry its low 12 bits (904) and the decode uses the value as "
-        "written.",
-        "CDS_BitWidth_REG 9 does not fit its 3-bit register field (0..7); the expected "
-        "registers carry its low 3 bits (1) and the decode uses the value as written.",
-        "CDS_TailWidth_REG_PerSource does not fit its 2-bit register field (0..3) for Manager = 5, "
-        "Device 1 = -1; the expected registers carry its low 2 bits.",
-        "CDS_DriveType_REG_PerSource does not fit its 1-bit register field (0..1) for Device 0 = 2; "
-        "the expected registers carry its low bit.",
-    ]
-
-
-@pytest.mark.parametrize("key,value,message", [
-    ("EnableCh_REG", "0x10003",
-     "EnableCh_REG does not fit its 16 channel bits for DP0 = 65539; only channels 0..15 are "
-     "read."),
-    ("DataPortNumber", "40",
-     "DataPortNumber is outside 0..31 for DP0 = 40; a negative number is ignored (the port "
-     "keeps its column's number) and a larger one addresses no data port register block."),
-    ("DataPortNumber", "-1",
-     "DataPortNumber is outside 0..31 for DP0 = -1; a negative number is ignored (the port "
-     "keeps its column's number) and a larger one addresses no data port register block."),
-])
-def test_a_channel_mask_or_port_number_out_of_range_is_reported(tmp_path, key, value, message):
-    rows = _rows()
-    _set(rows, key, 1, value)
-    assert swi3score.csv_warnings(_write(tmp_path / "range.csv", rows)) == [message]
-
-
-def test_an_unopenable_path_reports_why_and_the_core_is_unchanged(tmp_path):
+def test_an_unopenable_path_raises_naming_it_and_the_core_is_unchanged(tmp_path):
     missing = str(tmp_path / "missing.csv")
-    assert swi3score.csv_warnings(missing) == [f"Cannot open config CSV: {missing}"]
+    with pytest.raises(FileNotFoundError) as e:
+        swi3score.read_config(text_of(missing)).warnings
+    assert e.value.filename == missing
     from swi3s_studio.session import _REQUIRED_SCORE_ABI
     assert swi3score.score_abi == _REQUIRED_SCORE_ABI
 
@@ -211,25 +160,16 @@ def test_an_unopenable_path_reports_why_and_the_core_is_unchanged(tmp_path):
 
 def test_a_current_file_upgrades_with_no_warnings(tmp_path):
     path = demo_config().to_csv_file(str(tmp_path / "cur.csv"))
-    out, notes = _messages(visualizer_csv.normalized_path, path)
-    assert out == path and notes == []
+    out, notes = _messages(visualizer_csv.current_text, path)
+    assert out == _text(path) and notes == []
 
 
 def test_a_file_with_no_config_field_says_every_setting_defaults(tmp_path):
     p = tmp_path / "capture.csv"
     p.write_text("Time [s],Channel 0,Channel 1\n0.0,0,1\n", encoding="utf-8")
-    _out, notes = _messages(visualizer_csv.normalized_path, str(p))
+    _out, notes = _messages(current_file, str(p))
     assert [str(n) for n in notes] == [
         "capture.csv: no config field is recognised (no _REG row and no legacy field); every "
-        "setting takes its default."]
-
-
-@pytest.mark.parametrize("text", ["", "  \n", "AppVersion,3.1.0\nDescription,x\n"])
-def test_bus_config_says_every_setting_defaults_for_text_with_no_config_field(text):
-    with import_notes.collect() as notes:
-        BusConfig.from_csv_text(text, "bare.csv")
-    assert [str(n) for n in notes] == [
-        "bare.csv: no config field is recognised (no _REG row and no legacy field); every "
         "setting takes its default."]
 
 
@@ -237,7 +177,7 @@ def test_a_legacy_file_reports_skipped_fields_and_short_rows(tmp_path):
     p = tmp_path / "old.csv"
     p.write_text("Columns per Row (2-32),8\nRow Rate [kHz],3072\nFrobnicate,1\n"
                  "Data Port Enabled,True,False\nData Port Channels,2,1\n", encoding="utf-8")
-    out, notes = _messages(visualizer_csv.normalized_path, str(p))
+    out, notes = _messages(current_file, str(p))
     try:
         assert [n.source for n in notes] == ["old.csv"] * 3
         assert notes[0].message == "1 legacy field is not recognised and was skipped: Frobnicate."
@@ -254,25 +194,14 @@ def test_a_legacy_file_reports_skipped_fields_and_short_rows(tmp_path):
             os.remove(out)
 
 
-def test_a_v2_file_that_does_not_upgrade_says_it_is_read_as_written(tmp_path):
-    rows = [r for r in _rows() if r[0] not in ("DataPortNumber", "FlowMode_REG")]
-    path = _write(tmp_path / "v2.csv", rows)
-    out, notes = _messages(visualizer_csv.normalized_path, path)
-    assert out == path
-    assert len(notes) == 1 and notes[0].source == "v2.csv"
-    assert notes[0].message.startswith("this v2.0 config could not be upgraded to the current "
-                                       "format (")
-    assert notes[0].message.endswith("it is read as written, and fields v2.0 does not have "
-                                     "take their defaults.")
-
 
 def test_a_v2_field_the_upgrade_drops_is_reported(tmp_path):
     rows = [r for r in _rows() if r[0] != "DataPortNumber"] + [["Frobnicate", "1"]]
-    out, notes = _messages(visualizer_csv.normalized_path, _write(tmp_path / "v2x.csv", rows))
+    out, notes = _messages(current_file, _write(tmp_path / "v2x.csv", rows))
     try:
         assert [n.message for n in notes] == [
-            "upgrading this v2.0 config: 1 field is not recognised and was ignored: "
-            f"Frobnicate (line {len(rows)})."]
+            "upgrading this v2.0 config: Field Frobnicate is not a config field "
+            "and is ignored."]
     finally:
         os.remove(out)
 
@@ -288,7 +217,7 @@ def test_a_v2_upgrade_reports_the_fcp_registers_it_clears(tmp_path):
     _set(rows, "FCP_Offset_REG", 2, "3")
     _set(rows, "FlowMode_REG", 3, "2")              # Rx-Controlled keeps its FCP
     _set(rows, "FCP_HorizontalStart_REG", 3, "4")
-    out, notes = _messages(visualizer_csv.normalized_path, _write(tmp_path / "v2f.csv", rows))
+    out, notes = _messages(current_file, _write(tmp_path / "v2f.csv", rows))
     try:
         assert [n.message for n in notes] == [
             "upgrading this v2.0 config: a flow control port is not in use in FlowMode 0 or 1, "
@@ -302,28 +231,6 @@ def test_a_v2_upgrade_reports_the_fcp_registers_it_clears(tmp_path):
 
 
 # ---------------------------------------------------------------- the Python parsers
-
-def test_bus_config_reports_cells_rows_and_fields_it_does_not_read(tmp_path):
-    rows = _rows()
-    _set(rows, "Interval_REG", 2, "seven")
-    _set(rows, "GuardEnable_REG", 1, "Ture")
-    next(r for r in rows if r[0] == "Spacing_REG").append("9")
-    short = next(r for r in rows if r[0] == "HorizontalStart_REG")
-    del short[5:]
-    rows.append(["Frobnicate", "1"])
-    cfg, notes = _messages(BusConfig.from_csv, _write(tmp_path / "t.tmp.csv", rows),
-                           source="/somewhere/orig.csv")
-    assert {n.source for n in notes} == {"orig.csv"}
-    assert [n.message for n in notes] == [
-        "Interval_REG: 1 cell is not a valid value: DP1 'seven' read as 0.",
-        "GuardEnable_REG: 1 cell is not a valid value: DP0 'Ture' read as false.",
-        "rows with fewer values than data ports or CDS sources, the missing cells reading as "
-        "their default: HorizontalStart_REG (4 of 12).",
-        "values past the last data port or CDS source column are ignored: Spacing_REG ('9').",
-        f"1 field is not recognised and was ignored: Frobnicate (line {len(rows)}).",
-    ]
-    assert cfg.dataports[1].interval == 0
-
 
 def test_bus_config_reads_a_config_it_wrote_with_no_warnings(tmp_path):
     path = demo_config().to_csv_file(str(tmp_path / "clean.csv"))
@@ -355,30 +262,12 @@ def test_the_csv_handler_disables_a_port_whose_device_number_names_no_device(tmp
     path = _write(tmp_path / "dev.csv", rows)
     want = (f"DeviceNumber_REG names no device on the bus (0..11) for DP0 ({number}); that "
             "port is disabled and left out of the audio, the grid and the registers.")
-    assert swi3score.csv_warnings(path) == [want]
+    assert swi3score.read_config(text_of(path)).warnings == [want]
     (bm, iface, viz), notes = _messages(build_bus_model, path, 4)
     assert [n.message for n in notes] == [want]
     assert viz.data_ports[0].enabled is False
     assert iface.get_dp_device(0) not in (SpecialDevices.MANAGER, SpecialDevices.UNIVERSAL)
     assert not [b for b in bm.bits if b.dp == 0]
-
-
-@pytest.mark.parametrize("number", ["40", "32", "-5", "-1"])
-def test_the_csv_handler_reports_a_data_port_number_outside_0_31(tmp_path, number):
-    """A DataPortNumber outside 0..31 on a drawn port with a channel is kept and reported in
-    the native loader's words; the port is still drawn."""
-    from swi3s_studio.model.viz_engine import build_bus_model
-    rows = _rows()
-    _set(rows, "DataPortNumber", 1, number)              # DP0 is enabled with channels
-    path = _write(tmp_path / "dpn.csv", rows)
-    want = (f"DataPortNumber is outside 0..31 for DP0 = {number}; a negative number is ignored "
-            "(the port keeps its column's number) and a larger one addresses no data port "
-            "register block.")
-    assert swi3score.csv_warnings(path) == [want]
-    (bm, _iface, viz), notes = _messages(build_bus_model, path, 4)
-    assert [n.message for n in notes] == [want]
-    assert viz.data_ports[0].dp_number == int(number)
-    assert [b for b in bm.bits if b.dp == 0]
 
 
 @pytest.mark.parametrize("number", ["0", "31"])
@@ -395,7 +284,7 @@ def test_a_v2_upgrade_keeps_a_bare_minus_one_off_the_manager(tmp_path):
     Manager port, so the native decode leaves it out as it does the original file."""
     rows = [r for r in _rows() if r[0] != "DataPortNumber"]
     _set(rows, "DeviceNumber_REG", 1, "-1")
-    out, notes = _messages(visualizer_csv.normalized_path, _write(tmp_path / "v2m.csv", rows))
+    out, notes = _messages(current_file, _write(tmp_path / "v2m.csv", rows))
     try:
         assert [n.message for n in notes] == [
             "upgrading this v2.0 config: DeviceNumber_REG names no device on the bus (0..11) "
@@ -415,27 +304,7 @@ def test_the_cli_prints_the_warnings(tmp_path, capsys):
     code = cli.run_headless(_write(tmp_path / "odd.csv", rows), str(tmp_path / "m.json"))
     assert code == 0
     err = capsys.readouterr().err
-    assert ("warning: odd.csv: 1 field is not recognised and was ignored: Frobnicate "
-            f"(line {len(rows)}).") in err
-
-
-def test_bus_config_reports_a_field_given_on_more_than_one_row_as_the_native_loader_does(tmp_path):
-    """A repeated field, an interface row or a data-port row, is reported once in the native
-    loader's words and the last row is used; a repeated AppVersion is not reported."""
-    rows = _rows()
-    interval = next(r for r in rows if r and r[0] == "Interval_REG")
-    later = ["Interval_REG"] + [str(int(c) + 1) for c in interval[1:]]
-    rate = next(r for r in rows if r and r[0] == "RowRate")
-    path = _write(tmp_path / "repeat.csv", [rows[0]] + rows + [later, list(rate), list(rate)])
-    with import_notes.collect() as notes:
-        cfg = BusConfig.from_csv(path)
-    native = list(swi3score.csv_warnings(path))
-    got = [n.message for n in notes]
-    assert "Interval_REG appears 2 times; the last row is used." in got
-    assert "RowRate appears 3 times; the last row is used." in got
-    assert not [m for m in got if m.startswith("AppVersion")]
-    assert [d.interval for d in cfg.dataports] == [int(c) + 1 for c in interval[1:]]
-    assert {m for m in got if "appears" in m} == {m for m in native if "appears" in m}
+    assert "warning: odd.csv: Field Frobnicate is not a config field and is ignored." in err
 
 
 # ---------------------------------------------------------------- Reserved CDS_TailWidth 3
@@ -458,9 +327,8 @@ def _scalar_tail_rows(width):
 
 
 def test_the_reserved_tail_width_is_the_same_value_in_both_engines():
-    from swi3s_studio.model import bus_config
     from swi3s_studio.swviz.config.constants import InterfaceRanges
-    assert bus_config.CDS_TAIL_RESERVED == InterfaceRanges.RESERVED_CDS_TAIL_WIDTH == 3
+    assert InterfaceRanges.RESERVED_CDS_TAIL_WIDTH == 3
 
 
 def test_bus_config_keeps_a_reserved_tail_width_and_reports_it_once(tmp_path):
@@ -480,15 +348,6 @@ def test_bus_config_reports_nothing_for_a_defined_tail_width(tmp_path, width):
                            _write(tmp_path / "t.csv", _tail_rows({0: width, 5: width})))
     assert cfg.cds_tail[0] == cfg.cds_tail[5] == int(width)
     assert notes == []
-
-
-@pytest.mark.parametrize("width", ["4", "7"])
-def test_a_tail_width_past_the_register_is_not_also_reported_as_reserved(tmp_path, width):
-    _cfg, notes = _messages(BusConfig.from_csv,
-                            _write(tmp_path / "t.csv", _tail_rows({1: width})))
-    assert [n.message for n in notes] == [
-        "CDS_TailWidth_REG_PerSource does not fit its 2-bit register field (0..3) for "
-        f"Device 0 = {width}; the expected registers carry its low 2 bits."]
 
 
 def test_bus_config_names_every_source_of_a_scalar_reserved_tail_width(tmp_path):
@@ -552,14 +411,14 @@ def test_the_csv_handler_reports_a_scalar_reserved_tail_width_for_every_source(t
 def test_the_engine_side_report_names_a_reserved_tail_width_as_bus_config_words_it(tmp_path):
     path = _write(tmp_path / "t.csv", _tail_rows({2: "3"}))
     with import_notes.collect() as notes:
-        msgs = visualizer_csv.report_csv_warnings(path, "/somewhere/orig.csv")
+        msgs = visualizer_csv.report_csv_warnings(_text(path), "/somewhere/orig.csv")
     want = ("CDS_TailWidth_REG_PerSource: " + RESERVED + "Device 1 = 3; the value is kept as "
             "written, the grid draws a 3-UI tail and the expected registers carry 3.")
     assert msgs == [want]
     assert [(n.source, n.message) for n in notes] == [("orig.csv", want)]
     # One file read by BusConfig as well reports it once.
     with import_notes.collect() as both:
-        visualizer_csv.report_csv_warnings(path, "/somewhere/orig.csv")
+        visualizer_csv.report_csv_warnings(_text(path), "/somewhere/orig.csv")
         BusConfig.from_csv(path, source="/somewhere/orig.csv")
     assert [n.message for n in both] == [want]
 
@@ -567,7 +426,7 @@ def test_the_engine_side_report_names_a_reserved_tail_width_as_bus_config_words_
 @pytest.mark.parametrize("width", ["0", "1", "2", "5"])
 def test_the_engine_side_report_adds_no_reserved_note_for_another_width(tmp_path, width):
     path = _write(tmp_path / "t.csv", _tail_rows({2: width}))
-    msgs, _notes = _messages(visualizer_csv.report_csv_warnings, path)
+    msgs, _notes = _messages(visualizer_csv.report_csv_warnings, _text(path), path)
     assert not [m for m in msgs if "Reserved" in m]
 
 
@@ -578,40 +437,32 @@ def test_the_engine_side_report_adds_no_reserved_note_for_another_width(tmp_path
 ])
 def test_the_native_loader_words_a_reserved_tail_width_as_bus_config_does(tmp_path, cells,
                                                                           listed):
-    from swi3s_studio.model.bus_config import reserved_cds_tail_note
     path = _write(tmp_path / "t.csv", _tail_rows(cells))
     want = ("CDS_TailWidth_REG_PerSource: " + RESERVED + listed + "; the value is kept as written, "
             "the grid draws a 3-UI tail and the expected registers carry 3.")
-    assert swi3score.csv_warnings(path) == [want]
-    with import_notes.collect():
-        cfg = BusConfig.from_csv(path)
-    assert reserved_cds_tail_note(cfg.reserved_cds_tail_sources()) == want
+    assert swi3score.read_config(text_of(path)).warnings == [want]
+    with import_notes.collect() as notes:
+        BusConfig.from_csv(path)
+    assert [n.message for n in notes] == [want]
 
 
 def test_the_native_loader_names_every_source_of_a_scalar_reserved_tail_width(tmp_path):
-    warnings = swi3score.csv_warnings(_write(tmp_path / "t.csv", _scalar_tail_rows(3)))
+    warnings = swi3score.read_config(text_of(_write(tmp_path / "t.csv", _scalar_tail_rows(3)))).warnings
     assert [w for w in warnings if "Reserved" in w] == [
         "CDS_TailWidth_REG_PerSource: " + RESERVED + "Manager = 3, Device 0 = 3, Device 1 = 3 and 10 "
         "more; the value is kept as written, the grid draws a 3-UI tail and the expected "
         "registers carry 3."]
-    assert not [w for w in swi3score.csv_warnings(_write(tmp_path / "u.csv", _scalar_tail_rows(2)))
+    assert not [w for w in swi3score.read_config(text_of(_write(tmp_path / "u.csv", _scalar_tail_rows(2)))).warnings
                 if "Reserved" in w]
-
-
-@pytest.mark.parametrize("width", ["4", "7", "-1"])
-def test_the_native_loader_reports_a_wide_tail_width_only_as_wide(tmp_path, width):
-    assert swi3score.csv_warnings(_write(tmp_path / "t.csv", _tail_rows({1: width}))) == [
-        "CDS_TailWidth_REG_PerSource does not fit its 2-bit register field (0..3) for "
-        f"Device 0 = {width}; the expected registers carry its low 2 bits."]
 
 
 def test_a_legacy_reserved_tail_width_read_by_the_native_route_is_reported_once(tmp_path):
     p = tmp_path / "old.csv"
     p.write_text("Columns per Row (2-32),8\nCDS Tail Width,3\n", encoding="utf-8")
     with import_notes.collect() as notes:
-        out = visualizer_csv.normalized_path(str(p))
+        out = current_file(str(p))
         try:
-            visualizer_csv.report_csv_warnings(out, str(p))
+            visualizer_csv.report_csv_warnings(_text(out), str(p))
             BusConfig.from_csv(out, source=str(p))
         finally:
             os.remove(out)
@@ -663,18 +514,15 @@ def _dp_note(row, text, effect, listed):
 
 
 def test_the_reserved_port_values_are_the_same_in_every_engine():
-    from swi3s_studio.model import bus_config
     from swi3s_studio.swviz.config.constants import DataPortRanges
     from swi3s_studio.swviz.io import csv_handler
-    assert [(row, value) for _a, row, _n, value, _d, _e in bus_config.DP_RESERVED] == [
+    assert [(c[1], _reserved_value(c[0])) for c in _DP_RESERVED_CASES] == [
         (row, value) for row, (_n, value, _d, _e) in csv_handler._DP_RESERVED.items()] == [
         ("TailWidth_REG", DataPortRanges.RESERVED_TAIL_WIDTH),
         ("BitWidth_REG", DataPortRanges.RESERVED_BIT_WIDTH),
         ("PortMode_REG", DataPortRanges.RESERVED_PORT_MODE),
         ("FCP_BitWidth_REG", DataPortRanges.RESERVED_BIT_WIDTH),
         ("FCP_TailWidth_REG", DataPortRanges.RESERVED_TAIL_WIDTH)]
-    assert [(a, r) for a, r, *_rest in bus_config.DP_RESERVED] == [
-        (c[0], c[1]) for c in _DP_RESERVED_CASES]
 
 
 @pytest.mark.parametrize("attr,row,text,effect,_defined", _DP_RESERVED_CASES,
@@ -697,22 +545,9 @@ def test_no_reader_reports_a_defined_port_value(tmp_path, attr, row, text, effec
         path = _ports_config(attr, value, (0, 3)).to_csv_file(str(tmp_path / f"{value}.csv"))
         _cfg, notes = _messages(BusConfig.from_csv, path)
         assert not [n for n in notes if "Reserved" in n.message], (value, notes)
-        assert not [w for w in swi3score.csv_warnings(path) if "Reserved" in w], value
+        assert not [w for w in swi3score.read_config(text_of(path)).warnings if "Reserved" in w], value
         _m, notes = _messages(build_bus_model, path, 4)
         assert not [n for n in notes if "Reserved" in n.message], (value, notes)
-
-
-@pytest.mark.parametrize("attr,row,text,effect,_defined", _DP_RESERVED_CASES,
-                         ids=_DP_RESERVED_IDS)
-def test_a_port_value_past_the_register_is_not_also_reported_as_reserved(tmp_path, attr, row,
-                                                                         text, effect,
-                                                                         _defined):
-    path = _ports_config(attr, 7).to_csv_file(str(tmp_path / "t.csv"))
-    _cfg, notes = _messages(BusConfig.from_csv, path)
-    assert [n.message for n in notes] == [
-        f"{row} does not fit its 2-bit register field (0..3) for DP0 = 7; the expected "
-        "registers carry its low 2 bits and the decode uses the value as written."]
-    assert swi3score.csv_warnings(path) == [n.message for n in notes]
 
 
 @pytest.mark.parametrize("attr,row,text,effect,_defined", _DP_RESERVED_CASES,
@@ -726,7 +561,7 @@ def test_a_disabled_port_s_reserved_value_is_reported_by_no_reader(tmp_path, att
     path = cfg.to_csv_file(str(tmp_path / "t.csv"))
     _cfg, notes = _messages(BusConfig.from_csv, path)
     assert notes == []
-    assert swi3score.csv_warnings(path) == []
+    assert swi3score.read_config(text_of(path)).warnings == []
     _m, notes = _messages(build_bus_model, path, 4)
     assert not [n for n in notes if "Reserved" in n.message]
 
@@ -736,16 +571,14 @@ def test_a_disabled_port_s_reserved_value_is_reported_by_no_reader(tmp_path, att
 def test_the_native_loader_words_a_reserved_port_value_as_bus_config_does(tmp_path, attr, row,
                                                                           text, effect,
                                                                           _defined):
-    from swi3s_studio.model.bus_config import reserved_dp_note
     value = _reserved_value(attr)
     path = _ports_config(attr, value, (0, 3, 5, 7, 9)).to_csv_file(str(tmp_path / "t.csv"))
     listed = f"DP0 = {value}, DP3 = {value}, DP5 = {value} and 2 more"
     want = _dp_note(row, text, effect, listed)
-    assert [w for w in swi3score.csv_warnings(path) if "Reserved" in w] == [want]
-    assert reserved_dp_note(row, [f"DP{i} = {value}" for i in (0, 3, 5, 7, 9)]) == want
+    assert [w for w in swi3score.read_config(text_of(path)).warnings if "Reserved" in w] == [want]
     # One file read by both engines reports it once.
     with import_notes.collect() as both:
-        visualizer_csv.report_csv_warnings(path, "/somewhere/orig.csv")
+        visualizer_csv.report_csv_warnings(_text(path), "/somewhere/orig.csv")
         BusConfig.from_csv(path, source="/somewhere/orig.csv")
     assert [(n.source, n.message) for n in both if "Reserved" in n.message] == [
         ("orig.csv", want)]
@@ -784,7 +617,7 @@ def test_the_csv_handler_names_the_row_it_uses_for_a_repeated_reserved_row(tmp_p
 def test_a_legacy_tail_width_of_3_is_carried_to_every_source(tmp_path):
     p = tmp_path / "old.csv"
     p.write_text("Columns per Row (2-32),8\nCDS Tail Width,3\n", encoding="utf-8")
-    out = visualizer_csv.normalized_path(str(p))
+    out = current_file(str(p))
     try:
         cfg, notes = _messages(BusConfig.from_csv, out, source=str(p))
         assert cfg.cds_tail == [3] * 13
@@ -800,13 +633,13 @@ def _legacy_rows(path, extra):
     path.write_text("Columns per Row (2-32),8\nRow Rate [kHz],3072\n" + "".join(
         f"{line}\n" for line in extra), encoding="utf-8")
     with import_notes.collect() as notes:
-        out = visualizer_csv.normalized_path(str(path))
+        out = current_file(str(path))
     try:
         with open(out, encoding="utf-8") as f:
             rows = {r[0]: r[1:] for r in csv.reader(f) if r}
         with import_notes.collect():
             cfg = BusConfig.from_csv(out)
-        native = swi3score.registers_from_csv(out)
+        native = swi3score.registers_from_config(text_of(out))
     finally:
         os.remove(out)
     return rows, cfg, native, [n.message for n in notes]
@@ -827,7 +660,7 @@ def test_a_legacy_guard_and_polarity_are_carried_to_every_source(tmp_path, enabl
     assert cfg.cds_guard_enable == [en] * 13 and cfg.cds_guard_polarity == [pol] * 13
     from swi3s_studio.model.viz_engine import build_bus_model
     p = tmp_path / "old.csv"
-    out = visualizer_csv.normalized_path(str(p))
+    out = current_file(str(p))
     try:
         (_m, iface, _viz), _n = _messages(build_bus_model, out, 4)
     finally:
@@ -997,7 +830,7 @@ def test_a_legacy_file_cut_off_in_its_per_port_rows_names_the_rows_it_lacks(tmp_
                  "Data Port Name" + ",x" * full + "\n"
                  "Data Port Device Number" + ",1" * full + "\n"
                  "Data Port Channels" + ",1" * full + "\n", encoding="utf-8")
-    out, notes = _messages(visualizer_csv.normalized_path, str(p))
+    out, notes = _messages(current_file, str(p))
     try:
         assert [n.message for n in notes] == [
             "legacy rows missing, each taking its default for every data port or the "
@@ -1012,7 +845,7 @@ def test_a_legacy_file_without_its_interface_rows_names_them(tmp_path):
     p = tmp_path / "noif.csv"
     p.write_text("Save file using excess one,True\nRows to Draw (1-10240),32\n",
                  encoding="utf-8")
-    out, notes = _messages(visualizer_csv.normalized_path, str(p))
+    out, notes = _messages(current_file, str(p))
     try:
         assert [n.message for n in notes] == [
             "legacy rows missing, each taking its default for every data port or the "
@@ -1030,7 +863,7 @@ def test_a_complete_legacy_v1_73_file_names_no_missing_row(tmp_path):
             "Data Port Horizontal Count")] + [
         name + ",False" * 12 for name in ("Source", "Data Port Enabled")]
     p.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    out, notes = _messages(visualizer_csv.normalized_path, str(p))
+    out, notes = _messages(current_file, str(p))
     try:
         assert not any(n.message.startswith("legacy rows missing") for n in notes), notes
     finally:

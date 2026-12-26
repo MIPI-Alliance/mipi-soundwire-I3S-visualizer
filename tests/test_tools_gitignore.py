@@ -7,6 +7,7 @@ import os
 import subprocess
 
 import pytest
+from conftest import needs_checkout
 
 pytestmark = pytest.mark.platform
 
@@ -25,10 +26,9 @@ def test_no_rule_carries_a_trailing_comment():
     assert not bad, "a comment goes on its own line:\n  " + "\n  ".join(bad)
 
 
+@needs_checkout
 @pytest.mark.parametrize("path", ["bus_model.json", "bus_config.csv", "init.csv"])
 def test_the_root_scratch_files_are_ignored(path):
     r = subprocess.run(["git", "check-ignore", "-q", "--no-index", path], cwd=_ROOT,
                        capture_output=True, text=True)
-    if r.returncode == 128:
-        pytest.skip("not a git checkout")
     assert r.returncode == 0, f"{path} is not ignored by .gitignore"

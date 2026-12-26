@@ -1,9 +1,12 @@
-"""Decode API: run the swi3score core over a sample source / capture."""
+"""Decode API: run the swi3score core over a sample source / capture.
+
+A program using Session or the register analyses reads what resolving the start-up register
+map (`$SWI3S_REGISTERS`) found from `model.RegisterMap.default_notes()`; no capture's import
+notes carry it."""
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 try:
     import swi3score
@@ -25,25 +28,21 @@ class DecodeResult:
     ui_rate_hz: float = 0.0
 
 
-def _remove(path: str) -> None:
-    """Delete the upgraded copy of a config CSV, if this call made one."""
-    if path:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-
-
-def decode(source: "swi3score.ISampleSource", *, forced_column_count: int = 0,
-           decode_audio: bool = True, config_csv: str = "",
+def decode(source: "swi3score.ISampleSource", *, starts_at_cold_start: bool,
+           forced_column_count: Optional[int] = None, decode_audio: bool = True,
+           config_csv: str = "",
            scrambler_overrides=None) -> DecodeResult:
     """Decode a bare sample source. A source carries no link bring-up to read, so this
     decodes with neither a Safe-Lock seed nor restart points: for a Capture use
-    decode_capture, which decodes as Session does.
+    decode_capture, which decodes as Session does. `starts_at_cold_start` (required) says
+    whether the bus was at a Cold Start's reset at the source's first UI
+    (DecoderSettings.starts_at_cold_start).
 
-    A forced column count outside 2..32 and a scrambler override whose key is not
+    A forced column count of None or 0 is detected; a whole count outside 2..32 and a
+    scrambler override whose key is not
     (device -1..11, data port) are reported as import notes, as Session reports them; the
-    count is then detected and the entry left out. A forced count outranks a config CSV.
+    count is then detected and the entry left out, and a count that is no whole number
+    raises ValueError. A forced count outranks a config CSV.
     A native core built for another ABI raises RuntimeError naming the rebuild, as Session
     does."""
     from .session import (
@@ -52,28 +51,19 @@ def decode(source: "swi3score.ISampleSource", *, forced_column_count: int = 0,
         checked_scrambler_overrides,
     )
     _require_score_abi()
-    settings = swi3score.DecoderSettings()
+    settings = swi3score.DecoderSettings(starts_at_cold_start=starts_at_cold_start)
     settings.forced_column_count = checked_forced_column_count(forced_column_count, "decode")
     settings.decode_audio = bool(decode_audio)
-    original, upgraded = config_csv, ""
     if config_csv:
         from .ingest import visualizer_csv
-        config_csv = visualizer_csv.normalized_path(config_csv)
-        if config_csv != original:
-            upgraded = config_csv                  # a temp copy this call owns
-    try:
-        if config_csv:
-            visualizer_csv.report_csv_warnings(config_csv, original)
-        settings.config_csv_path = config_csv or ""
-        if scrambler_overrides:
-            settings.scrambler_overrides = [
-                (d, p, 1 if on else 0)
-                for (d, p), on in checked_scrambler_overrides(scrambler_overrides,
-                                                              "decode").items()]
-        dec = swi3score.Decoder(source, settings)
-        dec.run()
-    finally:
-        _remove(upgraded)
+        settings.config_text = visualizer_csv.config_csv_text(config_csv)
+    if scrambler_overrides:
+        settings.scrambler_overrides = [
+            (d, p, 1 if on else 0)
+            for (d, p), on in checked_scrambler_overrides(scrambler_overrides,
+                                                          "decode").items()]
+    dec = swi3score.Decoder(source, settings)
+    dec.run()
     return DecodeResult(
         commands=dec.commands(),
         audio=dec.audio(),
@@ -83,14 +73,14 @@ def decode(source: "swi3score.ISampleSource", *, forced_column_count: int = 0,
     )
 
 
-def decode_capture(capture: Capture, *, forced_column_count: int = 0,
+def decode_capture(capture: Capture, *, forced_column_count: Optional[int] = None,
                    decode_audio: bool = True, config_csv: str = "",
                    scrambler_overrides=None) -> DecodeResult:
     """Decode a Capture exactly as Session does: the bring-ups read from its edges seed
     the Safe-Lock column count and restart the decode at each later one, and a detected
     bring-up the decode contradicts is dropped. A forced column count outranks the Safe-Lock
     seed and a config CSV, as it does in decode. The Session it decodes with is closed
-    before it returns, so its on-disk results and config CSV upgrade copy are removed."""
+    before it returns, so its on-disk results are removed."""
     from .session import Session
     s = Session(capture, forced_column_count=forced_column_count, decode_audio=decode_audio,
                 config_csv=config_csv, scrambler_overrides=scrambler_overrides)

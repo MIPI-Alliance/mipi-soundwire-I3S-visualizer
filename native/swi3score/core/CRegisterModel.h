@@ -13,7 +13,9 @@
 #define SWI3S_CREGISTERMODEL_H
 
 #include <map>
+#include <string>
 #include <tuple>
+#include <optional>
 #include <vector>
 #include <LogicPublicTypes.h>
 
@@ -26,7 +28,26 @@ class CRegisterModel
 public:
     CRegisterModel() = default;
 
-    void Reset();
+    // Clears every value. `resetKnown` says whether the reset values are the bus's state
+    // (the capture starts at, or has reached, a Cold Start's bus reset): see Known().
+    void Reset(bool resetKnown = false);
+
+    // Whether the committed value at `baseAddr` (the normalised _NEXT-base address) on `dev`
+    // is the bus's: a write, a commit or a read set it, or the reset values are known
+    // (Reset). Otherwise the value get() returns is the reset value standing in for one
+    // the capture does not hold.
+    bool Known(int dev, U32 baseAddr) const { return mResetKnown || has(dev, baseAddr); }
+    // Whether a write, a commit or a read set the committed value at `baseAddr` on `dev`.
+    bool Written(int dev, U32 baseAddr) const { return has(dev, baseAddr); }
+    // Whether the _NEXT value at `baseAddr` on `dev` is the bus's: a write or a read set it,
+    // Infer stated it, or the reset values are known (Reset).
+    bool KnownNext(int dev, U32 baseAddr) const;
+    // The _NEXT value a write, a read or Infer set at `baseAddr` on `dev`; none when only
+    // the reset value stands for it.
+    std::optional<U8> HeldNext(int dev, U32 baseAddr) const;
+    // States the _NEXT value at `baseAddr` on `dev` from evidence other than a write (the
+    // decode inferred it), tagged SrcInferred; a later Commit copies it as it copies a write.
+    void Infer(int dev, U32 baseAddr, U8 value);
 
     // Feed a completed command. WriteA32 stages register bytes for the selected
     // device. Commit promotion is NOT done here -- it happens at the SSP row via
@@ -69,6 +90,15 @@ public:
     // learned (no enabled dataport seen). Existing 'out' geometry is overwritten.
     bool BuildConfig(SwI3sConfig& out) const;
 
+    // A field the placement of a data port reads: its data/registers.json name, the device
+    // and registers (normalised _NEXT-base addresses) it spans, and the value read.
+    struct FieldRead { std::string name; int dev; std::vector<U32> addrs; int value; };
+    // Every field the decode reads to place data port `n` on `dev`: decodeDp's reads that the
+    // payload engine uses with the values read (the flow-control fields with a FlowMode, a
+    // guard's polarity with its guard enabled), and the bus-wide SkippingDenominator when the
+    // port's SkippingNumerator is not 0.
+    std::vector<FieldRead> PortFieldReads(int dev, int n) const;
+
     // SyncPointOffset (SLC 0x1014) for a device, default if unseen.
     int SyncPointOffset(int deviceNum) const;
 
@@ -95,6 +125,10 @@ public:
     bool ShortProtocolSpacer() const;
 
     bool AnyConfig() const { return !mDev.empty(); }
+    // Whether the model holds a value of any register of `dev`, in either rank.
+    bool AnyRegister(int dev) const { return mDev.count(dev) != 0; }
+    // Whether every register data port `n`'s EnableCh0 and EnableCh read is Known on `dev`.
+    bool EnableKnown(int dev, int n) const;
 
     // True if a WriteA32 to `addr` takes committed effect at once: a single-ranked register
     // or a writable _CURR alias (dual-ranked _NEXT writes stage and wait for a Commit; a
@@ -129,7 +163,7 @@ public:
 
     // Provenance tags for a register value in a Snapshot (parallel to the display
     // model's Provenance): distinguish a manager write from a peripheral-revealed read.
-    enum Source : U8 { SrcDefault = 0, SrcWritten = 1, SrcRead = 2 };
+    enum Source : U8 { SrcDefault = 0, SrcWritten = 1, SrcRead = 2, SrcInferred = 3 };
 
     // True if a WriteA32 to `addr` changes nothing because the byte is read-only: a register
     // whose fields are all RO, or a read-only _CURR alias (CDS, Dual-CURR-RO). The decode
@@ -165,10 +199,16 @@ private:
     // Committed value of a register, or its spec reset (resetOf) if never written.
     U8   get(int dev, U32 baseAddr) const;
     bool has(int dev, U32 baseAddr) const;
-    SwI3sDpConfig decodeDp(int dev, int n) const;
+    // Data port `n` of `dev` from the committed registers; with `reads`, each field read is
+    // appended to it as it is read.
+    SwI3sDpConfig decodeDp(int dev, int n, std::vector<FieldRead>* reads = nullptr) const;
+    // SkippingDenominator as BuildConfig reads it from `rep`'s registers (0 reads as 1), or
+    // `unheld` when the capture holds neither.
+    int skippingDenominatorOf(int rep, int unheld) const;
     int representativeDevice() const;
 
     std::map<int, DeviceRegs> mDev;  // by device number (0..11)
+    bool mResetKnown = false;        // see Reset()
 };
 
 #endif // SWI3S_CREGISTERMODEL_H

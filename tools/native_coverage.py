@@ -26,9 +26,12 @@ from __future__ import annotations
 import glob
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import outcome  # noqa: E402,I001 — tools/ is not a package; loaded from beside this file
+import proctree  # noqa: E402
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -39,10 +42,9 @@ def _llvm(name: str) -> list[str] | None:
     if exe:
         return [exe]
     if sys.platform == "darwin" and shutil.which("xcrun"):
-        found = subprocess.run(["xcrun", "--find", name], capture_output=True, encoding="utf-8",
-                               errors="replace")
-        if found.returncode == 0 and found.stdout.strip():
-            return [found.stdout.strip()]
+        found = proctree.run(["xcrun", "--find", name], cwd=_ROOT, capture=True)
+        if found.returncode == 0 and found.out.strip():
+            return [found.out.strip()]
     return None
 
 
@@ -51,11 +53,13 @@ _SOURCE_SUFFIXES = (".cpp", ".cc", ".h", ".hpp")
 
 def _native_sources() -> list[str]:
     """This checkout's C++ sources under native/ (build directories excluded): the SOURCES
-    arguments that keep llvm-cov to them."""
+    arguments that keep llvm-cov to them, as paths from the checkout's root with "/", where
+    llvm-cov runs, so its command line does not grow with where the checkout is."""
     found = []
     for base, dirs, names in os.walk(os.path.join(_ROOT, "native")):
         dirs[:] = sorted(d for d in dirs if d != "build")
-        found += [os.path.join(base, n) for n in sorted(names) if n.endswith(_SOURCE_SUFFIXES)]
+        rel = os.path.relpath(base, _ROOT).replace(os.sep, "/")
+        found += [f"{rel}/{n}" for n in sorted(names) if n.endswith(_SOURCE_SUFFIXES)]
     return found
 
 
@@ -78,63 +82,65 @@ def _shown(path: str) -> str:
 def _measure(out: str, work: str, clang: str, profdata: list[str], cov: list[str]) -> int:
     """Build the instrumented core in `work`, run the suite against it and write the report
     into `out`; the exit status main returns."""
-    suffix = subprocess.run([sys.executable, "-c",
-                             "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))"],
-                            capture_output=True, encoding="utf-8",
-                            errors="replace").stdout.strip()
+    suffix = proctree.run([sys.executable, "-c",
+                           "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))"],
+                          cwd=_ROOT, capture=True).out.strip()
     module = os.path.join(work, "swi3score" + suffix)
     env = dict(os.environ, PYTHON=sys.executable, CXX=clang, SWI3S_NATIVE_OUT=module,
                SWI3S_NATIVE_FLAGS="-O1 -fprofile-instr-generate -fcoverage-mapping")
-    build = subprocess.run(["bash", os.path.join(_ROOT, "native", "build_local.sh")], env=env,
-                           capture_output=True, encoding="utf-8", errors="replace")
+    build = proctree.run(["bash", os.path.join(_ROOT, "native", "build_local.sh")], cwd=_ROOT,
+                         env=env, capture=True)
     if build.returncode != 0:
-        print(build.stdout[-2000:] + build.stderr[-2000:])
+        print(build.out[-2000:] + build.err[-2000:])
         print("the instrumented build FAILED")
         return 1
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([work, _ROOT]),
                QT_QPA_PLATFORM="offscreen", PYTHONUTF8="1",
                LLVM_PROFILE_FILE=os.path.join(work, "prof-%p.profraw"))
     # -P: no working directory first on sys.path, where the regular core would shadow this one.
-    suite = subprocess.run([sys.executable, "-P", "-m", "pytest", "-q", "--no-header", "-p",
-                            "no:cacheprovider", "-m", "not perf", "-n", "auto",
-                            "--dist", "loadfile"], cwd=_ROOT, env=env,
-                           capture_output=True, encoding="utf-8", errors="replace")
-    print((suite.stdout.strip().splitlines() or [""])[-1])
+    suite = proctree.run([sys.executable, "-P", "-m", "pytest", "-q", "--no-header", "-p",
+                          "no:cacheprovider", "-m", "not perf", "-n", "auto",
+                          "--dist", "loadfile"], cwd=_ROOT, env=env, capture=True)
+    print((suite.out.strip().splitlines() or [""])[-1])
     if suite.returncode != 0:
-        print(suite.stdout[-3000:] + suite.stderr[-2000:])
+        print(suite.out[-3000:] + suite.err[-2000:])
         print("the suite FAILED against the instrumented core")
         return 1
     raws = glob.glob(os.path.join(work, "prof-*.profraw"))
     merged = os.path.join(work, "merged.profdata")
-    merge = subprocess.run(profdata + ["merge", "-sparse", *raws, "-o", merged],
-                           capture_output=True, encoding="utf-8", errors="replace")
+    with proctree.arg_file([f"1,{r}" for r in raws]) as listed:
+        merge = proctree.run(profdata + ["merge", "-sparse", f"--input-files={listed}", "-o",
+                                         merged], cwd=_ROOT, capture=True)
     if merge.returncode != 0:
-        print(merge.stdout[-2000:] + merge.stderr[-2000:])
+        print(merge.out[-2000:] + merge.err[-2000:])
         print("llvm-profdata merge FAILED")
         return 1
     sources = _native_sources()
-    report = subprocess.run(cov + ["report", module, f"-instr-profile={merged}", *sources],
-                            capture_output=True, encoding="utf-8", errors="replace")
+    # llvm-cov resolves its relative SOURCES against $PWD where it is set: the checkout's root,
+    # so a checkout reached through a symlink still names its own files.
+    at_root = dict(os.environ, PWD=_ROOT)
+    report = proctree.run(cov + ["report", module, f"-instr-profile={merged}", *sources],
+                          cwd=_ROOT, env=at_root, capture=True)
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "report.txt"), "w", encoding="utf-8") as f:
-        f.write(report.stdout)
+        f.write(report.out)
     shown = os.path.join(out, "show")
     shutil.rmtree(shown, ignore_errors=True)
-    show = subprocess.run(cov + ["show", module, f"-instr-profile={merged}", "-format=text",
-                                 "-show-branches=count", f"-output-dir={shown}", *sources],
-                          capture_output=True, encoding="utf-8", errors="replace")
-    print(report.stdout, end="")
+    show = proctree.run(cov + ["show", module, f"-instr-profile={merged}", "-format=text",
+                               "-show-branches=count", f"-output-dir={shown}", *sources],
+                        cwd=_ROOT, env=at_root, capture=True)
+    print(report.out, end="")
     print(f"report: {_shown(os.path.join(out, 'report.txt'))} "
           f"({len(raws)} process profiles)")
     if report.returncode != 0:
-        print(report.stderr[-2000:])
+        print(report.err[-2000:])
         print("llvm-cov report FAILED")
         return 1
     if show.returncode != 0:
-        print(show.stderr[-2000:])
+        print(show.err[-2000:])
         print("llvm-cov show FAILED")
         return 1
-    if not _lists_native_source(report.stdout):
+    if not _lists_native_source(report.out):
         print("the coverage report lists no source under native/: nothing was measured")
         return 1
     return 0
@@ -162,4 +168,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    outcome.tool_main(main)

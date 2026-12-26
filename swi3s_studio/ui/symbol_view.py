@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..analysis.cds_meaning import annotate
+from .empty_hint import EmptyHint
 from .quiet_focus import QuietFocusMixin
 from .row_origin import RowOriginMixin
 from .theme import VizTheme, analyzer_stylesheet
@@ -78,6 +79,8 @@ class SymbolView(QuietFocusMixin, RowOriginMixin, QTableWidget):
     def __init__(self) -> None:
         super().__init__(0, len(_COLS))
         self.setStyleSheet(analyzer_stylesheet())
+        self._empty_note = EmptyHint(self.viewport())
+        self._empty_note.say(None)
         self.setHorizontalHeaderLabels(_COLS)
         self.setEditTriggers(QAbstractItemView.NoEditTriggers)
         # Per-cell selection (spreadsheet-style), matching the Command table: copy one
@@ -184,12 +187,14 @@ class SymbolView(QuietFocusMixin, RowOriginMixin, QTableWidget):
             4: QColor(VizTheme.SYM_KCODE), 5: QColor(VizTheme.AXIS),
         }
         self.setStyleSheet(analyzer_stylesheet())
-        self.set_symbols(self._symbols)
+        self._empty_note.retheme()
+        self._populate()
 
     def set_symbols(self, symbols: List[dict]) -> None:
         """Replace the shown symbols (a fresh window around the cursor). Resets the
         decode-on-scroll state so back-scroll starts over for the new window."""
         self._symbols = list(symbols)
+        self._empty_note.say(None if self._symbols else "No CDS symbols decoded in this capture.")
         self._at_start = False
         self._loading_above = False
         self._populate()

@@ -8,6 +8,7 @@
     python3 tools/gate.py --quick      # the commit gate without the perf ceilings
     python3 tools/gate.py --only suite --verbose    # one or more named checks
     python3 tools/gate.py --only native,native-cpp  # (comma-separated; see _CHECKS)
+    python3 tools/gate.py --only exception-paths --base REF   # the change since REF
 
 The stages, their scope and their budgets are docs/TESTING.md §1.1. `tests/gate.sh` and
 `tests/gate.ps1` are thin wrappers around this file so either shell has a natural entry point
@@ -29,40 +30,49 @@ Checks, in order (a failure never stops the rest — you get the whole picture):
   4. diagram cover: the platform scope reaches every branch of the term diagram and the
      whole-inequality view the full sweep reaches (tools/diagram_cover.py; --release only, and
      not --on-guest)
-  5. the single-process run of the suite     (--release only, and not --on-guest) — catches
-     state leaking from one file to the next, which is a property of the tests, not the platform
-  6. ruff                                    (not on --guest: the same on every platform)
-  7. mypy, non-regression vs tools/mypy_baseline.json   (not on --guest)
+  5. the single-process run: the `gui` tests, `-m "gui and not perf"`, in one process, under
+     its own cap, _SINGLE_PROCESS_TIMEOUT (--release only, and not --on-guest) — catches state
+     leaking from one file to the next, which is a property of the tests, not the platform
+  6. exception paths: every `except` handler and `raise` in a function changed since the
+     previous release tag, or `--base REF`, is executed by the test files the change selects,
+     run under coverage (tools/exception_paths.py; --release only, and not --on-guest; a
+     review runs it by name, `--only exception-paths --base REF`); an empty scope is NO RESULT
+  7. ruff                                    (not on --guest: the same on every platform)
+  8. mypy, non-regression vs tools/mypy_baseline.json   (not on --guest)
      and, beside it, mypy with the installed numpy and PySide6 types: ADVISORY, its count is
      printed in the summary and it never fails the gate
-  8. leak scan
-  9. screenshots: every mode in both themes, checked for theme, contrast and clipped-text
+  9. leak scan
+  10. screenshots: every mode in both themes, checked for theme, contrast and clipped-text
      faults (tools/screenshots.py); the contact sheet is the gate's visual review
-  10. native coverage from an instrumented core (--release only, and not --on-guest;
+  11. native coverage from an instrumented core (--release only, and not --on-guest;
      tools/native_coverage.py), reported in build/native-coverage/report.txt
   (native-cpp, an external C++ suite, runs only when named with --only and only when
-   $SWI3S_NATIVE_CPP_SUITE names its runner script; otherwise the check is NOT RUN)
+   $SWI3S_NATIVE_CPP_SUITE names its runner script; otherwise it has no result)
 
-Each check's wall time is printed in the summary, and a stage over its budget (_BUDGETS) is
-named there: a warning, not a failure. A process a check runs that outlives _STAGE_TIMEOUT is
-killed with every process it started, and the check is a named failure.
+Each check ends PASS, FAIL, NO RESULT or ERROR (tools/outcome.py); an exception in a check is
+that check's named error, and the gate goes on. The run exits 0 only when every check that
+decides it passed, 1 when any failed or erred, and 3 (NO RESULT) when none failed but one
+compared nothing or none that decides ran; the advisory mypy run is a note. Each check's wall
+time is printed in the summary, and a stage over its budget (_BUDGETS) is named there: a
+warning, not a failure. An interrupted or timed-out gate ends every process it started and
+their descendants (tools/proctree.py); a process a check runs that outlives _STAGE_TIMEOUT (the
+single-process run: _SINGLE_PROCESS_TIMEOUT) is a named failure.
 
 `--only` runs a subset and says so: its summary is never a bare PASS, because a partial
 run is not the gate. `tests/run_all.sh` is a wrapper over `--only`.
 
-A MISSING TOOL IS A FAILURE, never a silent skip.
+A MISSING TOOL IS AN ERROR, never a silent skip.
 """
 from __future__ import annotations
 
+import ast
 import glob
 import importlib.util
 import os
 import pathlib
 import re
 import shutil
-import signal
 import site as _site
-import subprocess
 import sys
 import sysconfig
 import tempfile
@@ -70,11 +80,13 @@ import textwrap
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import outcome  # noqa: E402,I001 — tools/ is not a package; loaded from beside this file
+import proctree  # noqa: E402
+from outcome import Child, Outcome, Result  # noqa: E402
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _WINDOWS = os.name == "nt"
-_FAILED: list[str] = []
-_NOT_RUN: list[str] = []      # a check that CANNOT apply here — listed loudly, never hidden
-_ADVISORY: list[str] = []     # a count or note for the summary; never part of the result
 
 
 def _env() -> dict[str, str]:
@@ -92,91 +104,22 @@ def _env() -> dict[str, str]:
 # Seconds a process a check runs (outside the suite's per-file limit) may take before it is
 # killed with every process it started and its check is a named failure.
 _STAGE_TIMEOUT = 7200
+# The single-process run's scope: state that outlives a test file is a widget or a window, and
+# tests/conftest.py fails a test that builds a widget without the `gui` mark.
+_SINGLE_PROCESS_SCOPE = "gui and not perf"
+# Seconds the single-process run may take: a measured run of its scope on a quiet development
+# machine × 1.5, rounded up to a whole 10 minutes.
+_SINGLE_PROCESS_TIMEOUT = 10200
 
 
-class _StageTimeout(Exception):
-    """A check's process outlived `_STAGE_TIMEOUT`; main() names the check as failed."""
-
-
-def _run(cmd: list[str], env: dict[str, str] | None = None, capture_output: bool = False,
-         **kw) -> subprocess.CompletedProcess:
-    """`cmd` in the checkout with `env` (else `_env()`), in a process group of its own, its
-    output captured when `capture_output` is set. Past `_STAGE_TIMEOUT` seconds, or on an
-    interrupt of the gate, the group is killed; the timeout raises `_StageTimeout`."""
-    if capture_output:
-        kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    p = subprocess.Popen(cmd, cwd=_ROOT, env=_env() if env is None else env,
-                         start_new_session=not _WINDOWS,
-                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                         if _WINDOWS else 0, **kw)
-    _LIVE.add(p)
-    try:
-        out, err = p.communicate(timeout=_STAGE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        _kill_tree(p)
-        try:
-            p.communicate(timeout=_KILL_GRACE)
-        except subprocess.TimeoutExpired:
-            pass                                # a process outside the group holds the pipes
-        raise _StageTimeout(f"{os.path.basename(cmd[0])} {' '.join(cmd[1:3])}") from None
-    except KeyboardInterrupt:
-        _kill_tree(p)
-        raise
-    finally:
-        _LIVE.discard(p)
-    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
-
-
-# A child's captured output is read as UTF-8 on every platform, whatever the locale (_env
-# sets PYTHONUTF8, so a Python child writes it), with errors="replace" so an undecodable
-# byte never ends the gate: every capture here passes encoding="utf-8", errors="replace".
-
-
-# Seconds the output of a killed process tree is waited for before it is given up.
-_KILL_GRACE = 30
-# The processes _run and _run_bounded have running. Each is in a process group of its own, so
-# an interrupt of the gate does not reach it: check_suite kills them when it is interrupted.
-_LIVE: set[subprocess.Popen] = set()
-
-
-def _kill_tree(p: subprocess.Popen) -> None:
-    """Kill `p` and every process it started: its process group on POSIX, its tree on
-    Windows."""
-    if _WINDOWS:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
-    else:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    try:
-        p.kill()
-    except OSError:
-        pass
-
-
-def _run_bounded(cmd: list[str], timeout: float) -> subprocess.CompletedProcess:
-    """`cmd` with its output captured as text, in a process group of its own. Past `timeout`
-    seconds the whole group is killed, the processes it started (pytest's xdist workers)
-    with it, and TimeoutExpired is raised carrying the output read by then."""
-    p = subprocess.Popen(cmd, cwd=_ROOT, env=_env(), stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                         start_new_session=not _WINDOWS,
-                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                         if _WINDOWS else 0)
-    _LIVE.add(p)
-    try:
-        out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_tree(p)
-        try:
-            out, err = p.communicate(timeout=_KILL_GRACE)
-        except subprocess.TimeoutExpired:
-            out, err = "", ""                   # a process outside the group holds the pipes
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
-    finally:
-        _LIVE.discard(p)
-    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+def _run(cmd: list[str], env: dict[str, str] | None = None,
+         capture: bool = False, timeout: float | None = None) -> proctree.Run:
+    """`cmd` in the checkout with `env` (else `_env()`), through tools/proctree.py, its output
+    captured when `capture` is set; past `timeout` seconds (else `_STAGE_TIMEOUT`) it is ended
+    with every process it started and the Run says timed_out."""
+    return proctree.run(cmd, cwd=_ROOT, env=_env() if env is None else env,
+                        timeout=_STAGE_TIMEOUT if timeout is None else timeout,
+                        capture=capture)
 
 
 def _step(title: str) -> None:
@@ -188,8 +131,7 @@ def _tool(name: str) -> list[str] | None:
     the version installed beside it, the one requirements-dev.txt pins, is the one that runs;
     an executable on PATH is the fallback."""
     if importlib.util.find_spec(name) is not None:
-        probe = _run([sys.executable, "-m", name, "--version"],
-                     capture_output=True, encoding="utf-8", errors="replace")
+        probe = _run([sys.executable, "-m", name, "--version"], capture=True)
         if probe.returncode == 0:
             return [sys.executable, "-m", name]
     exe = shutil.which(name)
@@ -229,7 +171,7 @@ def _load_build_overrides() -> tuple[str, ...]:
 _BUILD_OVERRIDES = _load_build_overrides()
 
 
-def check_native() -> None:
+def check_native() -> Result:
     _step("native core: rebuild + ABI assert")
     if _WINDOWS:
         # build_local.sh is a Unix compile path; on Windows the core builds via MSVC through
@@ -242,48 +184,52 @@ def check_native() -> None:
     # The build output path and flags are the caller's to set for their own builds; the core
     # the suite and the perf gate run is the default build.
     env = {k: v for k, v in _env().items() if k not in _BUILD_OVERRIDES}
-    built = _run(build, env=env, capture_output=True, encoding="utf-8", errors="replace")
-    if built.returncode != 0:
-        tail = ((built.stdout or "") + (built.stderr or "")).strip().splitlines()[-40:]
+    built = _run(build, env=env, capture=True)
+    result = outcome.from_exit(built, tool="native build", child=Child.COMMAND)
+    if result.outcome is not Outcome.PASS:
+        tail = (built.out + built.err).strip().splitlines()[-40:]
         if tail:
             print(textwrap.indent("\n".join(tail), "    "))
         print("  build FAILED")
-        _FAILED.append("native build")
-        # SAY WHAT THIS FAILURE TOOK WITH IT. Returning here skips the ABI assert, and the
-        # suite that follows then runs against whatever core is already installed. Do not
-        # abort (one red must not hide the rest); list the skipped assert as NOT RUN.
-        _NOT_RUN.append("score_abi assert (the build failed; any tests below ran against "
-                        "whatever core was already installed)")
-        return
+        # The suite that follows runs against whatever core is already installed.
+        result.notes.append("score_abi assert not run (the build failed; any tests below ran "
+                            "against whatever core was already installed)")
+        return result
 
     src = pathlib.Path(_ROOT, "swi3s_studio", "session.py").read_text(encoding="utf-8")
-    want = int(re.search(r"_REQUIRED_SCORE_ABI\s*=\s*(\d+)", src).group(1))
+    want = int(ast.literal_eval(re.search(r"_REQUIRED_SCORE_ABI\s*=\s*(\S+)", src).group(1)))
     # One value per line: the module's path may contain spaces.
     probe = _run([sys.executable, "-c",
                   "import swi3score, swi3s_studio as s;"
                   "print(swi3score.score_abi, s.__version__, swi3score.__file__, sep='\\n')"],
-                 capture_output=True, encoding="utf-8", errors="replace")
-    if probe.returncode != 0:
-        print(f"  import FAILED:\n{probe.stderr.strip()}")
-        _FAILED.append("native import")
-        return
-    abi, ver, core = probe.stdout.strip().splitlines()[-3:]
+                 capture=True)
+    imported = outcome.from_exit(probe, tool="native import", child=Child.COMMAND)
+    if imported.outcome is not Outcome.PASS:
+        print(f"  import FAILED:\n{probe.err.strip()}")
+        return imported
+    abi, ver, core = probe.out.strip().splitlines()[-3:]
     print(f"  score_abi={abi}  __version__={ver}  (session.py requires {want})")
     print(f"  imported {core}")
+    problems = []
     problem = _core_location_problem(core)
     if problem:
         print(f"  WRONG MODULE — {problem}")
-        _FAILED.append("native core imported is not the one just built")
+        problems.append("native core imported is not the one just built")
     if int(abi) != want:
         print("  MISMATCH — the built core does not match what the app requires")
-        _FAILED.append("score_abi mismatch")
+        problems.append("score_abi mismatch")
+    return Result(Outcome.FAIL, problems) if problems else Result(Outcome.PASS)
 
 
-def check_pytest(marker: str, label: str) -> None:
+def check_pytest(marker: str, label: str, timeout: float | None = None) -> Result:
+    """pytest `-m marker` in one process, past `timeout` seconds (else `_STAGE_TIMEOUT`) a
+    named failure."""
     _step(f"pytest -m {marker!r}")
-    if _run([sys.executable, "-m", "pytest", "-q", "--no-header",
-             "-m", marker]).returncode != 0:
-        _FAILED.append(label)
+    with tempfile.TemporaryDirectory(prefix="swi3s-gate-") as work:
+        report = os.path.join(work, "report.xml")
+        return outcome.from_exit(_run([sys.executable, "-m", "pytest", "-q", "--no-header",
+                                       "--junitxml", report, "-m", marker], timeout=timeout),
+                                 tool=label, child=Child.PYTEST, report=report)
 
 
 # The platform scope: the `gui` and `platform` tests and the core smoke files
@@ -300,7 +246,9 @@ _SPLIT = {"tests/test_links_gui.py": 6, "tests/test_maximize_pane.py": 4,
           "tests/test_timing_view_page.py": 4, "tests/test_timing_view_settings.py": 3,
           "tests/test_timing_diagram_layout.py": 3, "tests/test_timing_view_columns.py": 3,
           "tests/test_inequality_diagram.py": 4, "tests/test_main_window_rules.py": 4,
-          "tests/test_timing_timeline.py": 3, "tests/test_timing.py": 2}
+          "tests/test_timing_timeline.py": 3, "tests/test_timing.py": 2,
+          "tests/test_ingest_v3_dense_channels.py": 4, "tests/test_rate_sweep_class.py": 4,
+          "tests/test_rate_engine.py": 5, "tests/test_rate_containers.py": 6}
 _DURATION = re.compile(r"^\s*([0-9.]+)s (call|setup|teardown)\s+(\S.*?)\s*$")
 DURATIONS_DIR = os.path.join("build", "test-durations")
 # Seconds one test file may run before it is killed, with every process it started, and
@@ -308,7 +256,6 @@ DURATIONS_DIR = os.path.join("build", "test-durations")
 # the gate with a named failure. Windows runs the suite about three times slower than the
 # development machine and gets twice the time.
 _FILE_TIMEOUT = 3600 if _WINDOWS else 1800
-_TIMED_OUT = 124            # the exit status a timed-out file is reported with
 
 
 def _workers() -> int:
@@ -348,25 +295,22 @@ def _suite_files(guest: bool) -> list[tuple[str, str]]:
         os.path.join(_ROOT, fr[0])) / 1e4)))
 
 
-def _run_file(rel: str, marker: str,
-              basetemp: str) -> tuple[str, subprocess.CompletedProcess, float]:
+def _run_file(rel: str, marker: str, basetemp: str) -> tuple[str, proctree.Run, float]:
     """One test file in its own pytest process, whose temporary directories live under
-    `basetemp`. Every file gets a directory of its own: pytest clears and prunes the root it
-    uses, so processes sharing the default root can delete each other's entries."""
+    `basetemp`, ended with every process it started past `_FILE_TIMEOUT`. Every file gets a
+    directory of its own: pytest clears and prunes the root it uses, so processes sharing the
+    default root can delete each other's entries."""
     start = time.monotonic()
     spread = ["-n", str(_SPLIT[rel]), "--dist", "load"] if rel in _SPLIT else []
     cmd = [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
            "--basetemp", basetemp, "-m", marker, "--durations=0", "--durations-min=0", *spread, rel]
-    try:
-        p = _run_bounded(cmd, _FILE_TIMEOUT)
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else e.stdout
-        p = subprocess.CompletedProcess(cmd, _TIMED_OUT, out or "",
-                                        f"timed out after {_FILE_TIMEOUT} s")
+    p = proctree.run(cmd, cwd=_ROOT, env=_env(), timeout=_FILE_TIMEOUT, capture=True)
+    if p.timed_out:
+        p.err = f"timed out after {_FILE_TIMEOUT} s"
     return rel, p, time.monotonic() - start
 
 
-def check_suite() -> None:
+def check_suite() -> Result:
     """Every test file in its own process, `_workers()` at a time: the suite's result and a
     teardown crash a pooled run can mask, from one run. tests/run_all.sh is a wrapper over
     `--only suite`. A failing file shows its last lines, and `--verbose` lists every file
@@ -386,30 +330,32 @@ def check_suite() -> None:
                     enumerate(runs)):
                 per_file[rel] = took
                 for key in totals:
-                    m = re.search(rf"(\d+) {key}", p.stdout)
+                    m = re.search(rf"(\d+) {key}", p.out)
                     totals[key] += int(m.group(1)) if m else 0
-                for line in p.stdout.splitlines():
+                for line in p.out.splitlines():
                     d = _DURATION.match(line)
                     if d:
-                        per_test[d.group(3)] = per_test.get(d.group(3), 0.0) + float(d.group(1))
-                if p.returncode == 5:            # no tests for this file's -m expression
+                        per_test[d.group(3)] = per_test.get(d.group(3), 0.0) + \
+                            float(d.group(1))
+                got = outcome.from_exit(p, tool=rel, child=Child.PYTEST)
+                if got.outcome is Outcome.NO_RESULT:            # none in this scope
                     empty.append(rel)
                     if _VERBOSE:
                         print(f"  --   {rel} (no tests in scope)")
-                elif p.returncode != 0:
+                elif got.outcome is not Outcome.PASS:
                     bad.append(rel)
                     print(f"  FAIL {rel} (exit {p.returncode})")
-                    tail = [ln for ln in (p.stdout + p.stderr).strip().splitlines()
+                    tail = [ln for ln in (p.out + p.err).strip().splitlines()
                             if not _DURATION.match(ln)]
                     for line in tail[-12:]:
                         print(f"         {line}")
                 elif _VERBOSE:
-                    n = re.search(r"(\d+) passed", p.stdout)
+                    n = re.search(r"(\d+) passed", p.out)
                     print(f"  ok   {rel:<46} {n.group(0) if n else '':>12}  {took:6.1f} s")
-        except BaseException:                  # an interrupt: stop what runs and what waits
-            pool.shutdown(wait=False, cancel_futures=True)
-            for running in list(_LIVE):
-                _kill_tree(running)
+        except BaseException as e:
+            # The files' runs end, and no queued file starts, before the pool waits.
+            with proctree.closed(isinstance(e, KeyboardInterrupt)):
+                pool.shutdown(cancel_futures=True)
             raise
         finally:
             shutil.rmtree(temp_root, ignore_errors=True)
@@ -418,9 +364,11 @@ def check_suite() -> None:
           f"{totals['skipped']} skipped")
     _write_durations(per_test, per_file, guest)
     if bad:
-        _FAILED.append(f"suite ({len(bad)} files)")
-    elif totals["passed"] == 0:
-        _FAILED.append("suite (no test ran: every file had no test in scope, or no file was found)")
+        return Result(Outcome.FAIL, [f"suite ({len(bad)} files)"])
+    if totals["passed"] == 0:
+        return Result(Outcome.FAIL, ["suite (no test ran: every file had no test in scope, or "
+                                     "no file was found)"])
+    return Result(Outcome.PASS)
 
 
 def _write_durations(per_test: dict[str, float], per_file: dict[str, float],
@@ -436,36 +384,26 @@ def _write_durations(per_test: dict[str, float], per_file: dict[str, float],
     print(f"  durations: {os.path.relpath(record, _ROOT)}")
 
 
-def check_tool(name: str, args: list[str], label: str, hint: str) -> None:
+def check_tool(name: str, args: list[str], label: str, hint: str) -> Result:
     _step(name)
     cmd = _tool(name)
     if cmd is None:
         print(f"  MISSING TOOL: {name} — {hint}")
-        _FAILED.append(f"{name} not installed")
-        return
-    if _run(cmd + args).returncode != 0:
-        _FAILED.append(label)
+        return Result(Outcome.ERROR, [f"{name}: could not run, not installed ({hint})"])
+    return outcome.from_exit(_run(cmd + args), tool=label, child=Child.CHECKER)
 
 
-def check_mypy() -> None:
+def check_mypy() -> Result:
     _step("mypy (non-regression vs tools/mypy_baseline.json)")
     if _tool("mypy") is None:
         print("  MISSING TOOL: mypy — python -m pip install -r requirements-dev.txt")
-        _FAILED.append("mypy not installed")
-        return
-    rc = _run([sys.executable, os.path.join("tools", "mypy_gate.py")]).returncode
-    if rc == 3:
-        # Environment mismatch: mypy's count depends on the stub versions it reads, so the
-        # ratchet is meaningless here. Not a failure, but NOT a pass either — it goes in the
-        # summary.
-        _NOT_RUN.append("mypy ratchet (environment differs from the baseline)")
-    elif rc == 2:
-        # Distinct from a regression: exit 2 means mypy could not run, or reported errors
-        # OUTSIDE the target package (an installed stub that won't parse). Calling that a
-        # "regression" sends someone hunting for a type error that does not exist.
-        _FAILED.append("mypy could not run (environment problem, not a regression)")
-    elif rc != 0:
-        _FAILED.append("mypy regression")
+        return Result(Outcome.ERROR, ["mypy: could not run, not installed"])
+    result = outcome.from_exit(_run([sys.executable, os.path.join("tools", "mypy_gate.py")]),
+                               tool="mypy ratchet", child=Child.TOOL)
+    if result.outcome is Outcome.NO_RESULT:
+        # mypy's count depends on the stub versions it reads, so the ratchet compares nothing.
+        result.notes = ["mypy ratchet: not comparable (environment differs from the baseline)"]
+    return result
 
 
 # Seconds the advisory mypy run may take before it is given up (a note, not a failure).
@@ -476,13 +414,15 @@ _MYPY_ERROR = re.compile(r"^(?P<file>[^:]+):\d+:(?:\d+:)? error:")
 def _typed_mypy_note() -> str:
     """mypy over swi3s_studio on this platform WITH site-packages, so numpy's and PySide6's
     installed types apply, as one summary line: the error count, or why there is none.
-    Raises on anything that stops it; check_mypy_typed turns that into the note."""
+    A raise is the advisory check's named error (outcome.check)."""
     cmd = _tool("mypy")
     if cmd is None:
         return "mypy with installed types: could not run (mypy is not installed)"
-    proc = _run_bounded(cmd + ["--no-incremental", "--no-color-output", "swi3s_studio"],
-                        _ADVISORY_TIMEOUT)
-    out = proc.stdout or ""
+    proc = proctree.run(cmd + ["--no-incremental", "--no-color-output", "swi3s_studio"],
+                        cwd=_ROOT, env=_env(), timeout=_ADVISORY_TIMEOUT, capture=True)
+    if proc.timed_out:
+        return f"mypy with installed types: could not run (timed out after {_ADVISORY_TIMEOUT} s)"
+    out = proc.out
     if proc.returncode == 2 or "prevented further checking" in out:
         return (f"mypy with installed types: could not run (mypy exited {proc.returncode} "
                 "before checking the whole tree)")
@@ -498,109 +438,116 @@ def _typed_mypy_note() -> str:
             f"({sys.platform} only; the ratchet's counts are unchanged)")
 
 
-def check_mypy_typed() -> None:
-    """The advisory mypy run: its note goes to the summary, and nothing here can fail the gate
-    or be listed as not run, whatever the run does."""
+def check_mypy_typed() -> Result:
+    """The advisory mypy run: its note goes to the summary, and it never decides the run."""
     _step("mypy with the installed types (advisory)")
-    try:
-        note = _typed_mypy_note()
-    except Exception as e:                      # noqa: BLE001 — nothing may fail the gate
-        note = f"mypy with installed types: could not run ({type(e).__name__}: {e})"
+    note = _typed_mypy_note()
     print(f"  {note}")
-    _ADVISORY.append(note)
+    return Result(Outcome.NO_RESULT if "could not run" in note else Outcome.PASS, [note])
 
 
 _SCAN_COUNTS = re.compile(r"\((\d+) structural, (\d+) site-specific\)")
 
 
-def check_leaks() -> None:
+def check_leaks() -> Result:
     """Structural leak scan. Always runs: the built-in patterns need no configuration, and a
     check that only runs when someone remembers to configure it is not a check. Site-specific
     names come from $SWI3S_LEAK_PATTERNS (kept outside the repo).
 
-    The site-specific half is NOT RUN when the variable is unset or the scan reports zero
-    site patterns from it, and a scan whose header names no pattern counts fails."""
+    The site-specific half is a part not run, noted, when the variable is unset or the scan
+    reports zero site patterns from it; a scan whose header names no pattern counts fails."""
     _step("leak scan (structural; site patterns via $SWI3S_LEAK_PATTERNS)")
-    scan = _run([sys.executable, os.path.join("tools", "leak_scan.py")],
-                capture_output=True, encoding="utf-8", errors="replace")
-    print(scan.stdout, end="")
-    if scan.stderr:
-        print(scan.stderr, end="", file=sys.stderr)
-    counts = _SCAN_COUNTS.search(scan.stdout)
-    if scan.returncode != 0:
-        _FAILED.append("leak scan")
-    elif counts is None:
-        _FAILED.append("leak scan (its header names no pattern counts, so what it covered "
-                       "is unknown)")
-    elif not os.environ.get("SWI3S_LEAK_PATTERNS"):
-        # The scanner discloses this inline; promote it to the summary too, beside the mypy
-        # env-mismatch case, so partial coverage never reads as a clean pass.
-        _NOT_RUN.append("leak scan: site-specific patterns "
-                        "($SWI3S_LEAK_PATTERNS unset — structural checks only)")
+    scan = _run([sys.executable, os.path.join("tools", "leak_scan.py")], capture=True)
+    print(scan.out, end="")
+    if scan.err:
+        print(scan.err, end="", file=sys.stderr)
+    result = outcome.from_exit(scan, tool="leak scan", child=Child.TOOL)
+    counts = _SCAN_COUNTS.search(scan.out)
+    if result.outcome is not Outcome.PASS:
+        return result
+    if counts is None:
+        return Result(Outcome.FAIL, ["leak scan (its header names no pattern counts, so what it "
+                                     "covered is unknown)"])
+    if not os.environ.get("SWI3S_LEAK_PATTERNS"):
+        result.notes.append("leak scan: site-specific patterns not run ($SWI3S_LEAK_PATTERNS "
+                            "unset — structural checks only)")
     elif int(counts.group(2)) == 0:
-        _NOT_RUN.append("leak scan: site-specific patterns ($SWI3S_LEAK_PATTERNS names a "
-                        "file holding no patterns — structural checks only)")
+        result.notes.append("leak scan: site-specific patterns not run ($SWI3S_LEAK_PATTERNS "
+                            "names a file holding no patterns — structural checks only)")
+    return result
 
 
 SCREENSHOTS_DIR = os.path.join("build", "screenshots")
 
 
-def check_screenshots() -> None:
+def check_screenshots() -> Result:
     """tools/screenshots.py: the three modes in light and dark, started in each theme and
     switched live, checked for faults and laid out on a contact sheet for review. It runs on
     the native windowing platform (the gate's offscreen setting is dropped), so the platform's
-    own style is the one checked; with no display it falls back to offscreen, which is NOT RUN
-    for the native style."""
+    own style is the one checked; with no display it falls back to offscreen, and the native
+    style is a part not run, noted."""
     _step(f"screenshots (tools/screenshots.py, into {SCREENSHOTS_DIR})")
     env = _env()
     env.pop("QT_QPA_PLATFORM", None)
     shots = _run([sys.executable, os.path.join("tools", "screenshots.py"),
-                  "--out", os.path.join(_ROOT, SCREENSHOTS_DIR)],
-                 env=env, capture_output=True, encoding="utf-8", errors="replace")
-    print(shots.stdout, end="")
-    if shots.returncode != 0:
-        if shots.stderr:
-            print(shots.stderr[-4000:], end="", file=sys.stderr)
-        _FAILED.append("screenshots (see build/screenshots/report.txt)")
-    elif "NOTE: no display" in shots.stdout:
-        _NOT_RUN.append("screenshots: the native style (no display here; the offscreen "
-                        "platform was checked)")
+                  "--out", os.path.join(_ROOT, SCREENSHOTS_DIR)], env=env, capture=True)
+    print(shots.out, end="")
+    result = outcome.from_exit(shots, tool="screenshots (see build/screenshots/report.txt)",
+                               child=Child.TOOL)
+    if result.outcome is not Outcome.PASS and shots.err:
+        print(shots.err[-4000:], end="", file=sys.stderr)
+    elif "NOTE: no display" in shots.out:
+        result.notes.append("screenshots: the native style not run (no display here; the "
+                            "offscreen platform was checked)")
+    return result
 
 
-def check_native_coverage() -> None:
+def check_native_coverage() -> Result:
     """tools/native_coverage.py: the native core's line and branch coverage from an
     instrumented build, measured and reported (build/native-coverage/report.txt), with no
-    floor. NOT RUN where clang's coverage tools are missing (Windows builds through MSVC)."""
+    floor. No result where clang's coverage tools are missing (Windows builds through MSVC)."""
     _step("native coverage (tools/native_coverage.py, an instrumented core)")
-    rc = _run([sys.executable, os.path.join("tools", "native_coverage.py")]).returncode
-    if rc == 3:
-        _NOT_RUN.append("native coverage (clang++, llvm-profdata or llvm-cov missing here)")
-    elif rc != 0:
-        _FAILED.append("native coverage (see the output above: the build, the suite, "
-                       "an empty report or the command line)")
+    result = outcome.from_exit(_run([sys.executable, os.path.join("tools", "native_coverage.py")]),
+                               tool="native coverage", child=Child.TOOL)
+    if result.outcome is Outcome.NO_RESULT:
+        result.notes = ["native coverage: not run (clang++, llvm-profdata or llvm-cov missing "
+                        "here)"]
+    return result
 
 
-def check_diagram_cover() -> None:
+def check_exception_paths() -> Result:
+    """tools/exception_paths.py: every `except` handler and `raise` in a function changed
+    since the previous release tag, or `--base`, is executed by a test (docs/TESTING.md
+    §1.1)."""
+    _step("exception paths (tools/exception_paths.py, the changed functions' handlers and "
+          "raises)")
+    base = ["--base", _BASE] if _BASE else []
+    return outcome.from_exit(_run([sys.executable, os.path.join("tools", "exception_paths.py"),
+                                   "-n", str(_workers()), *base]),
+                             tool="exception paths", child=Child.TOOL)
+
+
+def check_diagram_cover() -> Result:
     """tools/diagram_cover.py: the platform scope reaches every branch of the term diagram
     and the whole-inequality view (swi3s_studio/ui/timing_diagram.py,
     swi3s_studio/ui/inequality_diagram.py) the full sweep reaches (docs/TESTING.md §1.1)."""
     _step("diagram cover (tools/diagram_cover.py, the platform scope's diagram branches)")
-    if _run([sys.executable, os.path.join("tools", "diagram_cover.py")]).returncode != 0:
-        _FAILED.append("diagram cover (see the output above)")
+    return outcome.from_exit(_run([sys.executable, os.path.join("tools", "diagram_cover.py")]),
+                             tool="diagram cover", child=Child.TOOL)
 
 
-def check_native_cpp() -> None:
+def check_native_cpp() -> Result:
     """An external native C++ suite, run through the shell script that $SWI3S_NATIVE_CPP_SUITE
     names. Opt-in (`--only native-cpp`): not part of the full gate, and an unset variable or a
-    missing script is NOT RUN, not a silent skip."""
+    missing script is no result, not a silent skip."""
     _step("native C++ suite ($SWI3S_NATIVE_CPP_SUITE)")
     runner = os.environ.get("SWI3S_NATIVE_CPP_SUITE", "")
     if _WINDOWS or not runner or not os.path.isfile(runner):
-        _NOT_RUN.append("native C++ suite (set SWI3S_NATIVE_CPP_SUITE to the runner script; "
-                        "bash required)")
-        return
-    if _run(["bash", runner]).returncode != 0:
-        _FAILED.append("native C++ suite")
+        return Result(Outcome.NO_RESULT, ["native C++ suite: not run (set "
+                                          "SWI3S_NATIVE_CPP_SUITE to the runner script; bash "
+                                          "required)"])
+    return outcome.from_exit(_run(["bash", runner]), tool="native C++ suite",
+                             child=Child.CHECKER)
 
 
 _VERBOSE = False
@@ -609,7 +556,9 @@ _ON_GUEST = False            # --on-guest: a test guest, which leaves _DEV_ONLY 
                              # development machine
 # Checks the development machine runs for every platform (docs/TESTING.md §1.1): what they
 # find does not depend on where they run.
-_DEV_ONLY = ("single-process", "native-coverage", "diagram-cover")
+_DEV_ONLY = ("single-process", "exception-paths", "native-coverage", "diagram-cover")
+# Checks whose result is a note in the summary and never decides the run.
+_ADVISORY = frozenset({"mypy-typed"})
 
 # Seconds a stage may take before the summary names it (docs/TESTING.md §1.1).
 _BUDGETS = {"commit": 600, "guest": 1200}
@@ -622,8 +571,10 @@ _CHECKS = {
     "suite": (lambda: check_suite(), _ALL, False),
     "perf": (lambda: check_pytest("perf", "pytest perf"), _ALL, True),
     "diagram-cover": (lambda: check_diagram_cover(), frozenset({"release"}), False),
-    "single-process": (lambda: check_pytest("not perf", "pytest single-process"),
+    "single-process": (lambda: check_pytest(_SINGLE_PROCESS_SCOPE, "pytest single-process",
+                                            timeout=_SINGLE_PROCESS_TIMEOUT),
                        frozenset({"release"}), False),
+    "exception-paths": (lambda: check_exception_paths(), frozenset({"release"}), False),
     "ruff": (lambda: check_tool("ruff", ["check", "."], "ruff",
                                 "python -m pip install -r requirements-dev.txt"),
              frozenset({"commit", "release"}), False),
@@ -661,7 +612,18 @@ def _selected(argv: list[str]) -> list[str] | None:
     return _only_names(argv) if "--only" in argv else None
 
 
-_FLAGS = frozenset({"--guest", "--release", "--on-guest", "--quick", "--verbose", "--only"})
+_FLAGS = frozenset({"--guest", "--release", "--on-guest", "--quick", "--verbose", "--only",
+                    "--base"})
+_VALUED = ("--only", "--base")           # the options that take the next argument as a value
+_BASE: str | None = None                 # --base: the exception-paths check's base
+
+
+def _value(argv: list[str], flag: str) -> str | None:
+    """The argument after `flag` in `argv`, or None when `flag` is absent or last."""
+    if flag not in argv:
+        return None
+    i = argv.index(flag)
+    return argv[i + 1] if i + 1 < len(argv) else None
 
 
 def _bad_arguments(argv: list[str]) -> str | None:
@@ -670,8 +632,8 @@ def _bad_arguments(argv: list[str]) -> str | None:
     stage are errors: a mistyped or mismatched command line must not run a different gate and
     report PASS."""
     args = argv[1:]
-    skip = args.index("--only") + 1 if "--only" in args else -1      # --only's value
-    unknown = [a for i, a in enumerate(args) if i != skip and a not in _FLAGS]
+    values = {args.index(f) + 1 for f in _VALUED if f in args}
+    unknown = [a for i, a in enumerate(args) if i not in values and a not in _FLAGS]
     if unknown:
         return f"unknown argument(s): {' '.join(unknown)} (known: {' '.join(sorted(_FLAGS))})"
     if "--guest" in args and "--release" in args:
@@ -682,7 +644,18 @@ def _bad_arguments(argv: list[str]) -> str | None:
         return f"--quick trims the commit gate only; {stage} runs its perf ceilings"
     if "--on-guest" in args and not stage:
         return "--on-guest goes with a stage: --release --on-guest or --guest --on-guest"
-    return _only_problem(argv)
+    problem = _only_problem(argv)
+    if problem or "--base" not in args:
+        return problem
+    base = _value(args, "--base")
+    if not base or base.startswith("-"):
+        return "--base needs a git revision: the exception-paths check's base"
+    only = _selected(argv)
+    if not ("exception-paths" in only if only is not None else
+            stage == "--release" and "--on-guest" not in args):
+        return "--base sets the exception-paths check's base; run that check (--release, or " \
+               "--only exception-paths)"
+    return None
 
 
 def _tolerant_output() -> None:
@@ -695,25 +668,14 @@ def _tolerant_output() -> None:
             reconfigure(errors="replace")
 
 
-def _terminate_as_interrupt() -> None:
-    """SIGTERM and SIGHUP end the run as a KeyboardInterrupt does, so the process groups it
-    started are killed and its working directories removed: each child is in a session of its
-    own and would otherwise outlive a killed or hung-up parent."""
-    def _raise(signum, frame):
-        raise KeyboardInterrupt
-    for name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), _raise)
-
-
 def main() -> int:
-    global _VERBOSE, _MODE, _ON_GUEST
+    global _VERBOSE, _MODE, _ON_GUEST, _BASE
     problem = _bad_arguments(sys.argv)
     if problem:
         print(f"gate: {problem}", file=sys.stderr)
         return 2
-    _terminate_as_interrupt()
     _tolerant_output()
+    _BASE = _value(sys.argv, "--base")
     quick = "--quick" in sys.argv
     _ON_GUEST = "--on-guest" in sys.argv
     _VERBOSE = "--verbose" in sys.argv
@@ -725,6 +687,7 @@ def main() -> int:
           f"{' (--only ' + ','.join(only) + ')' if only else ''}")
 
     took: dict[str, float] = {}
+    results: dict[str, Result] = {}
     for name, (check, stages, quick_skip) in _CHECKS.items():
         if only is not None:
             run = name in only
@@ -733,14 +696,14 @@ def main() -> int:
                    and not (_ON_GUEST and name in _DEV_ONLY))
         if run:
             start = time.monotonic()
-            try:
-                check()
-            except _StageTimeout as e:
-                print(f"  TIMED OUT after {_STAGE_TIMEOUT} s: {e}, killed with every process "
-                      "it started")
-                _FAILED.append(f"{name}: timed out after {_STAGE_TIMEOUT} s ({e})")
+            results[name] = outcome.check(name, check)
             took[name] = time.monotonic() - start
+    return _summary(results, took, only, quick)
 
+
+def _summary(results: dict[str, Result], took: dict[str, float], only: list[str] | None,
+             quick: bool) -> int:
+    """Print the summary of `results` and return outcome.verdict's exit status."""
     print("\n=== gate summary ===")
     total = sum(took.values())
     print("  time: " + ", ".join(f"{n} {s:.0f} s" for n, s in took.items())
@@ -749,31 +712,43 @@ def main() -> int:
     if only is None and budget is not None and total > budget:
         print(f"  OVER BUDGET: the {_MODE} gate took {total:.0f} s against {budget} s "
               f"(docs/TESTING.md §1.1)")
-    if _NOT_RUN:
-        print(f"  NOT RUN HERE ({len(_NOT_RUN)}):")
-        for n in _NOT_RUN:
-            print(f"    - {n}")
-    if _ADVISORY:
+    required = {n: r for n, r in results.items() if n not in _ADVISORY}
+    parts = [note for r in required.values() if r.outcome is Outcome.PASS for note in r.notes]
+    failed = [f"{n}: {'; '.join(r.notes) or r.outcome.value}" for n, r in required.items()
+              if r.outcome in (Outcome.FAIL, Outcome.ERROR)]
+    empty = [f"{n}: {'; '.join(r.notes)}" for n, r in required.items()
+             if r.outcome is Outcome.NO_RESULT]
+    for title, items in (("NOT RUN HERE", parts), ("NO RESULT", empty)):
+        if items:
+            print(f"  {title} ({len(items)}):")
+            for n in items:
+                print(f"    - {n}")
+    advisory = [note for n, r in results.items() if n in _ADVISORY for note in r.notes]
+    if advisory:
         print("  ADVISORY (not part of the result):")
-        for n in _ADVISORY:
+        for n in advisory:
             print(f"    - {n}")
-    if not _FAILED:
-        if only is not None:
-            print(f"  PASS ({', '.join(only)} only) — a partial run, not the gate")
-            return 0
-        print(f"  PASS — every applicable check of the {_MODE} gate is green")
-        if quick:
+    code = outcome.verdict(results, advisory=_ADVISORY)
+    scope = f"{', '.join(only)} only — a partial run, not the gate" if only is not None else \
+        f"every applicable check of the {_MODE} gate"
+    if code == 1:
+        print(f"  FAIL ({len(failed)}):")
+        for f in failed:
+            print(f"    - {f}")
+    elif code == 3:
+        print(f"  NO RESULT ({scope}): no check failed, but "
+              + ("no check that decides the result ran" if not empty else
+                 "a check above compared nothing"))
+    else:
+        print(f"  PASS ({scope})" if only is not None else f"  PASS — {scope} is green")
+        if only is None and quick:
             print("  (--quick SKIPPED the perf ceilings — not the commit gate)")
-        if _MODE == "guest":
+        if only is None and _MODE == "guest":
             print("  (the guest scope: not the release gate, which is --release)")
-        if _MODE == "release" and _ON_GUEST:
+        if only is None and _MODE == "release" and _ON_GUEST:
             print(f"  (on a guest: {' and '.join(_DEV_ONLY)} are the development machine's)")
-        return 0
-    print(f"  FAIL ({len(_FAILED)}):")
-    for f in _FAILED:
-        print(f"    - {f}")
-    return 1
+    return code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    outcome.tool_main(lambda _argv: main())

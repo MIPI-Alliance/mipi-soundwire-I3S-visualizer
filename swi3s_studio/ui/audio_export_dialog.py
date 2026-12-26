@@ -14,11 +14,11 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QLabel,
-    QMessageBox,
     QVBoxLayout,
 )
 
-from .port_names import with_name
+from . import plain
+from .port_names import rate_label, with_name
 from .theme import analyzer_stylesheet
 
 # Standard decimation presets offered per stream (label, Hz). None = native rate.
@@ -107,8 +107,7 @@ class AudioExportDialog(QDialog):
         for r, (dev, dp) in enumerate(store.streams(), start=1):
             chs = store.channels(dev, dp)
             cb = QCheckBox(with_name(names or {}, dev, dp, f"Device {dev} · DP{dp}")
-                           + f"  ({len(chs)} ch, "
-                           f"{store.rate(dev, dp)/1000:.1f} kHz)")
+                           + f"  ({len(chs)} ch, {rate_label(store, dev, dp)})")
             cb.setChecked(True)
             self._checks[(dev, dp)] = cb
             grid.addWidget(cb, r, 0)
@@ -193,7 +192,7 @@ class AudioExportDialog(QDialog):
         for dev, dp in self.selected_streams():
             problem = self.rate_problem(dev, dp)
             if problem:
-                QMessageBox.information(
+                plain.information(
                     self, "Export audio",
                     f"Device {dev} · DP{dp}: {problem}. Pick a preset, or type a rate "
                     "such as 22.05 kHz (a number with no unit is in kHz below 1000, "
@@ -207,7 +206,7 @@ class AudioExportDialog(QDialog):
                     silent.append((dev, dp))
             if silent:
                 names = ", ".join(f"Device {dev} · DP{dp}" for dev, dp in silent)
-                QMessageBox.information(
+                plain.information(
                     self, "Export audio",
                     f"No audio in the visible range for {names}. Untick "
                     f"{'it' if len(silent) == 1 else 'them'}, or choose Whole capture.")

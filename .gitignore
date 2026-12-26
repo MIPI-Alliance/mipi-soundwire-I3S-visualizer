@@ -1,3 +1,6 @@
+# Every rule is anchored at the root (a leading /) or names only a never-source name: a
+# dot-name, __pycache__, *.py[cod], *.egg-info, dev_docs (tests/test_exclude_patterns.py).
+
 # Python
 __pycache__/
 *.py[cod]
@@ -10,13 +13,14 @@ __pycache__/
 # Virtual environments, as a directory or as a symlink to one (no trailing slash, which would
 # match only a directory)
 .venv
-venv
-env/
+/venv
+/env/
 
-# Build output (PyInstaller top-level build/dist, CMake native/build, wheels)
-build/
-dist/
-*.whl
+# Build output at the root: PyInstaller build/ and dist/, CMake native/build/, wheels
+/build/
+/native/build/
+/dist/
+/*.whl
 
 # Built native extension module — a platform/Python-specific BUILD PRODUCT, not
 # source. Build it with `pip install ./native` (or native/build_local.sh, which
@@ -31,21 +35,21 @@ dist/
 # Editors / IDEs
 .vscode/
 .idea/
-*.swp
+.*.swp
 
 # Local scratch: ad-hoc diagnostic/investigation scripts, and rendered screenshots. NOT the
 # test suite — that lives in tests/ (plural). Kept out of the repo.
-scratch/
+/scratch/
 /test/
-shots/
+/shots/
 
-# Local capture data + working configs (not part of the repo). The app reads a
+# Local capture data and working configs at the root (not part of the repo). The app reads a
 # user-supplied init.csv from the repo root if present, else the built-in demo config.
 # bus_config.csv and bus_model.json are the default names of the authoring CSV and the
 # Export Bus Model (JSON) file.
-*.bin
-*.wav
-*.sal
+/*.bin
+/*.wav
+/*.sal
 /bus_config.csv
 /init.csv
 /bus_model.json
@@ -57,5 +61,5 @@ dev_docs/
 # Coverage artefacts. `.coverage` is a binary database: never commit it.
 .coverage
 .coverage.*
-coverage.xml
-htmlcov/
+/coverage.xml
+/htmlcov/

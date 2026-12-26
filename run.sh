@@ -23,7 +23,7 @@ for a in "$@"; do
 done
 
 # Pick a Python the launcher supports: 3.11-3.15, where every platform has PySide6 /
-# pyarrow / numpy wheels. Honour a PYTHON override, else prefer the newest supported
+# numpy wheels. Honour a PYTHON override, else prefer the newest supported
 # interpreter on PATH.
 supported() { "$1" -c 'import sys; raise SystemExit(0 if (3,11) <= sys.version_info[:2] <= (3,15) else 1)' 2>/dev/null; }
 

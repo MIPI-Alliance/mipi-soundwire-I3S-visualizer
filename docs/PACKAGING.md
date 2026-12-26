@@ -7,7 +7,8 @@ Two artifacts: the **`swi3score`** native wheel (the C++ decode core) and the
 
 ```bash
 pip install ./native            # scikit-build-core + pybind11 -> swi3score wheel
-# offline fallback (no PyPI): bash native/build_local.sh  (puts the .so at repo root)
+# offline fallback (no PyPI), macOS and Linux: bash native/build_local.sh  (puts the .so at
+# the repo root); on Windows use pip install ./native
 ```
 
 ## 2. Run from source
@@ -24,110 +25,129 @@ swi3s-studio                    # or:  python -m swi3s_studio.app --demo
 was written and contains a bus clash or a truncated DRQ). `swi3s-studio` is the GUI script,
 which has no console on Windows.
 
-`data/registers.json` is the single source of truth for the register map; the
-loader (`model/registers.py`) finds it via, in order: `$SWI3S_REGISTERS`, a
-PyInstaller bundle's `data/`, the repo `data/` dir, the package dir, then
-`sys.prefix/share/swi3s-studio/`. A `$SWI3S_REGISTERS` naming a file that does not exist
-is reported as an import warning, and the search goes on without it.
-
-The demo workspaces File ▸ Open Demo Capture applies (`data/demos/*.swi3s`) are found
-in the same order by `workspace.demo_dir`: a PyInstaller bundle's `data/demos`, the repo
-`data/demos`, the package dir, then `sys.prefix/share/swi3s-studio/demos/`.
+`data/registers.json` is the single source of truth for the register map. The register map,
+the example register maps (`data/regmaps/`), the demo workspaces File ▸ Open Demo Capture
+applies (`data/demos/*.swi3s`) and the User Guide are read from the layout the running app came
+from (`paths.data_file`): a bundle's own folder, the checkout, or the install's
+`share/swi3s-studio/` under the data directory of the install scheme that holds the package
+(system, user, `--prefix`, a virtual environment, a distribution's local scheme); for
+`--target`, whatever the target's path, the `share/swi3s-studio/` below the target that its
+install record names. A layout
+that does not hold a file is reported as missing; no other location is tried. `$SWI3S_REGISTERS`, when set, names the register map
+instead. The map is resolved when it is first used, not at import; `~` in `$SWI3S_REGISTERS` is
+expanded. A `$SWI3S_REGISTERS` that does not name a readable register map (a file that is not a
+regular file, is over 16 MiB or is not a JSON map) is listed in the Import warnings window at
+start-up, and the bundled map is used; a damaged block, register or field of a map that reads is
+listed and skipped.
 
 A wheel (`pip install .`) carries only what `[tool.setuptools]` names: the packages, the
-theme's icons (`package-data`, `ui/assets/*.svg`), the register data, the example register map
-(`data/regmaps/example_amp.json`), the demo workspaces and `docs/USER_GUIDE.md`
-(`data-files`, installed under `share/swi3s-studio/` and `share/swi3s-studio/docs`).
+theme's icons (`package-data`, `ui/assets/*.svg`), and, as `data-files` installed under
+`share/swi3s-studio/` in the checkout's own layout, the register data, every file of
+`data/regmaps/` and `data/demos/`, and `docs/USER_GUIDE.md`. A data folder holds no subfolder.
+Each data file is named in `data-files` (no wildcard, so a checkout path holding glob
+characters builds the same wheel); `tests/test_release_gate.py` fails while a file of
+`data/regmaps/` or `data/demos/` is not named.
 A new file read from beside a module needs a `package-data` glob;
 `tests/test_release_gate.py` fails until it has one.
 
 ## 3. Standalone desktop bundle (PyInstaller)
 
-Build in a fresh virtual environment that holds only the runtime requirements, with the Qt
-for Python release pinned:
+Build in a new virtual environment made from the reviewed interpreter, with every distribution
+pinned by `tools/bundle_constraints.txt`. The reviewed interpreter is a python-build-standalone
+build: each interpreter entry in `tools/bundle_review.toml` is its version, and the entry's
+fingerprint comment names the release it was read from. First download that release's
+`install_only_stripped` archive for the platform and extract it; `EXTRACTED` below is the
+folder it was extracted into, which holds `python/`. uv makes the environment from that
+interpreter and installs into it. The environment is driven by path, so no activation and no
+particular shell is needed. macOS and Linux (any shell):
 
-```bash
-python3 -m venv build-env && . build-env/bin/activate
-pip install -c tools/bundle_constraints.txt -r requirements.txt
-pip install ./native            # swi3score must be importable in the build env
-pip install pyinstaller
-pyinstaller swi3s-studio.spec    # macOS -> dist/"SWI3S Studio.app";
-                                 # Windows/Linux -> dist/"SWI3S Studio"/ (run the exe inside)
+```sh
+uv venv --python EXTRACTED/python/bin/python3.11 build-env
+uv pip install --python build-env -c tools/bundle_constraints.txt -r requirements.txt ./native pyinstaller
+build-env/bin/python -m PyInstaller swi3s-studio.spec
 ```
 
-PyInstaller collects the native libraries the frozen modules load from the environment it
-runs in, so a build from a general-purpose environment can carry unrelated libraries. The spec
-stops, naming each one, when the environment holds an installed distribution (user
-site-packages included, when the interpreter enables them) outside the runtime distributions,
-`swi3score` and the build tools: `pyinstaller`, `pyinstaller-hooks-contrib`, `altgraph`,
-`packaging`, `setuptools`, `pip` and `wheel`, with `macholib` on macOS and `pefile` and
-`pywin32-ctypes` on Windows. To build with a distribution outside that set, name it in
-`SWI3S_BUNDLE_ALLOW_EXTRA`, comma-separated (`SWI3S_BUNDLE_ALLOW_EXTRA=name1,name2 pyinstaller
-swi3s-studio.spec`); the spec accepts each name it lists and no other, and the bundle can then
-carry what that distribution brings.
+On Linux the extracted interpreter's build configuration names `clang` and `clang++` as its C
+and C++ compilers. Where they are not installed, give the decode core's build the system's
+compilers: `CC=gcc CXX=g++ uv pip install --python build-env …`, the same command as above.
+
+Windows (Command Prompt or PowerShell):
+
+```bat
+uv venv --python EXTRACTED\python\python.exe build-env
+uv pip install --python build-env -c tools/bundle_constraints.txt -r requirements.txt ./native pyinstaller
+build-env\Scripts\python -m PyInstaller swi3s-studio.spec
+```
+
+macOS produces `dist/SWI3S Studio.app`; Windows and Linux produce `dist/SWI3S Studio/` with the
+executable inside.
+
+The bundle build stops on an interpreter whose installation fingerprint the review record does
+not hold. An interpreter uv installs itself is not the extracted archive, and its fingerprint
+differs even at the same version, so the environment is made from the extracted interpreter
+only.
 
 The spec is cross-platform: it wraps the build as a `.app` only on macOS (a plain
 COLLECT folder on Windows/Linux) and is a GUI app (no console window on Windows).
-It bundles the app, the `swi3score` extension (`.pyd`/`.so`/`.dylib`),
-`data/registers.json`, `data/demos/`, the example register map (`data/regmaps/`), the User
-Guide (`docs/USER_GUIDE.md`) and the UI assets (`swi3s_studio/ui/assets/`); the spec's `datas`
-list is the list of record. It carries `LICENSE.md` beside a `licenses/` directory holding the
-licence and notice files of the runtime distributions under
-`licenses/<distribution>/<path inside the distribution>/`, so same-named files all ship. The
-runtime distributions are the names `requirements.txt` lists and what they require; each
-listed one must be installed, or the spec stops. The notices of every wheel of the Qt for
-Python project (shiboken6, PySide6 and each PySide6-* wheel it requires, such as
-PySide6_WebEngine and PySide6_Pdf) are kept in `data/licenses/Qt-for-Python/`, and none of
-the wheels' own files ships. The macOS and Linux wheels carry no notice file; the Windows
-wheels carry `dist-info/licenses/LicenseRef-Qt-Commercial.txt`, a statement of Qt's
-commercial licence, which the spec does not ship: the bundle uses the LGPL-3.0 option, as
-`NOTICE.txt` states. Their `License` metadata is the same on every platform. The notices
-ship as `licenses/Qt-for-Python/`: the Qt for Python notice (`NOTICE.txt`), the licence
-texts it names (`LGPL-3.0.txt`, `GPL-3.0.txt`), and `THIRD-PARTY.txt`, the third-party
-components the shipped Qt libraries and plugins contain, each with the platforms whose bundle
-holds it, its version as Qt's attribution states it, its copyright lines and its licence text.
-The spec stops when any of the four is missing, or when `data/licenses/FFmpeg/` lacks
-`NOTICE.txt` or `LGPL-2.1.txt` (`_REQUIRED_NOTICES`). The bundle holds the Qt modules the app imports
-(QtCore, QtGui, QtWidgets, QtSvg, QtMultimedia) and the ones they or pyqtgraph load (QtNetwork,
-QtOpenGL, QtOpenGLWidgets, QtTest, and what Qt itself links); the spec leaves out, by name
-(`_UNSHIPPED_QT`), the virtual-keyboard and PDF plugins PyInstaller's Qt hooks collect and
-QtVirtualKeyboard, QtQuick, QtQml and QtPdf, which they bring.
-The app imports QtMultimedia, whose PySide6 libraries include the FFmpeg libraries (libavcodec,
-libavformat, libavutil, libswresample, libswscale; LGPL-2.1-or-later), so while any module of
-`swi3s_studio/` imports `PySide6.QtMultimedia` the spec also ships `data/licenses/FFmpeg/`
-(`NOTICE.txt`, `LGPL-2.1.txt`) as `licenses/FFmpeg/`.
-The bundle freezes the building interpreter and its standard library, so the spec also ships
-that interpreter's licence text as `licenses/Python/`: `LICENSE.txt` from its standard library
-directory or its installation prefix, or `share/doc/pythonX.Y/copyright` for a Debian-family
-system interpreter. The spec stops when the interpreter's installation holds none of them.
-That licence does not cover the OpenSSL and ncurses libraries the interpreter's `ssl`,
-`hashlib`, `readline` and `curses` extensions may link. After Analysis, the spec reads the
-libraries it collected (`a.binaries`): an OpenSSL 1.1 `libssl` or `libcrypto` ships
-`data/licenses/Python-extras/OpenSSL-1.1.txt` (the dual OpenSSL and SSLeay licence), an
-OpenSSL 3 one (`libssl-3*.dll`, `libssl.3.dylib`, `libssl.so.3`) ships
-`data/licenses/Python-extras/OpenSSL-3.txt` (the Apache License, Version 2.0), and an ncurses library (`libncursesw`,
-`libtinfo`, and its panel, form and menu libraries) ships `data/licenses/Python-extras/ncurses.txt`,
-each under `licenses/Python-extras/`. An OpenSSL library of another release, or one whose name
-carries no release, stops the build: add its notice to `data/licenses/Python-extras/` and to
-`_OPENSSL_NOTICES` in the spec.
-The bundle leaves out the `readline` module (Analysis' `excludes`), which the app does not
-import and whose standard-library users import it only when present. A GNU readline library
-(`libreadline`, GPL) that Analysis still collects stops the build: the interpreter's `readline`
-module must link libedit, or be excluded.
-The spec stops when a runtime distribution has no notice file from either source.
-`data/licenses/Qt-for-Python/NOTICE.txt` names, on its line "Qt for Python versions reviewed
-for this notice:", the release series (`6.11`; several are comma-separated) whose wheels it
-was read against. The spec stops on a Qt for Python wheel of another series, or one whose
-licence statement the notice does not contain. To move to another series, read the new
-wheels' licence statements and the Qt modules the bundle holds against the notice, read the
-shipped Qt libraries and plugins of each platform against the release's `qt_attribution.json`
-files and update `THIRD-PARTY.txt` and the reviewed set `_REVIEWED_QT_COMPONENTS` in
-`tests/test_tool_command_lines.py` together, add the series to that line, and update the pins
-in `tools/bundle_constraints.txt`. The
-`PySide6>=6.6` floor in `requirements.txt` governs source installs, which redistribute no Qt.
+It bundles the app, the `swi3score` extension (`.pyd`/`.so`/`.dylib`), and the data files a
+wheel carries, read from the same `[tool.setuptools]` tables and kept at their checkout paths:
+`data/registers.json`, `data/demos/`, the example register maps (`data/regmaps/`), the User
+Guide (`docs/USER_GUIDE.md`) and the UI assets (`swi3s_studio/ui/assets/`).
 
-The macOS bundle identifier is derived by PyInstaller; set `bundle_identifier` in the spec
-to the publisher's own reverse-DNS identifier before distributing.
+The bundle ships `LICENSE.md` and a `licenses/` directory holding the notices of everything it
+contains. `tools/bundle_notices.py` attributes each file the bundle ships to its owner: the
+app, the interpreter, PyInstaller (whose loader is in every bundle), or the installed
+distribution whose RECORD lists it. Each owner ships the notice set recorded for it in
+`tools/bundle_review.toml`: a distribution's declared licence files (every file under its
+`dist-info/licenses/` and every `License-File` it names), any notice file the review found
+undeclared (`also`), and the notices held in `data/licenses/` for code its own files do not
+name (`held`). For the interpreter, that is its licence and the notices the record names for
+it. A Qt for Python wheel ships none of its own licence files (`declared = false`): its notices
+are `data/licenses/Qt-for-Python/`, and the FFmpeg notice (`data/licenses/FFmpeg/`) ships when
+a collected file belongs to the FFmpeg component of the record's `[qt]` table.
+
+The build stops, naming each, on a file with no owner, on an owner whose identity the record
+does not hold, on a distribution file changed since it was installed, on a RECORD line without
+a hash, on a declared or reviewed notice that is not installed or does not hash to its RECORD
+line, on a `License-File` entry that is absolute or has a `..` part, and on an owner whose
+notice set is empty without a reviewed reason (`no_notice`). An owner's identity is its content: a
+distribution's RECORD rows (`payload fingerprint`), and an interpreter's every file, read
+independently of where it is installed (`installation fingerprint`); a decode core built here
+is identified by `native/pyproject.toml`'s version. A distribution or interpreter the record
+does not hold stops the build, whatever else the environment holds: a platform is buildable
+once its interpreter and wheels are reviewed there.
+
+A build reads its distributions from the site directories the build interpreter imports from
+(a virtual environment's base interpreter's are not among them unless the environment includes
+them), never from the checkout or `PYTHONPATH`: a decode core built at the checkout root (`native/build_local.sh`)
+stops the build, naming it. Each line of `requirements.txt` is read with the requirement
+grammar; a line it rejects, or a requirement that is not installed, stops the build.
+
+Each Qt file the bundle collects is shipped or left out by the verdict the record's `[qt]`
+table gives its module, plugin, QML folder or translation catalogue (`qt_key`), named the same
+way on every platform from the path the wheel's RECORD writes; a Qt wheel's dist-info files are
+reviewed as one, `files/dist-info`, except its licence files (`<dist-info>/licenses/`), which
+are `files/dist-info-licenses` and left out. A Qt file with no verdict stops the build.
+
+A collected library under a directory the operating system provides its libraries in (the
+system and Windows directories on Windows; `/usr/lib` and `/System/Library` on macOS; on Linux
+the loader's trusted directories and the directories of its cache, except those under
+`/usr/local` or `/opt`) is left to the host: it is not shipped, and the build prints it as a
+run-time requirement of the bundle. This holds also where that directory lies under the
+interpreter's root (an interpreter rooted at `/usr`). A directory for locally or separately installed software
+(`/usr/local`, anything under `/opt`) is not a system location, whatever the loader's cache
+lists: a library collected from there needs an owner like any other file.
+
+`python3 tools/bundle_review.py` lists what a review must read for the running interpreter,
+the installed closure and PyInstaller: each identity, its declared files, the third-party code
+each native file holds (its inventory) and how the record covers it. A person reads it and
+commits the record entries and the held texts. The `PySide6>=6.6` floor in `requirements.txt`
+governs source installs, which redistribute no Qt.
+
+The macOS bundle identifier is `io.github.mipi-alliance.swi3s-studio`, set by the
+`bundle_identifier` argument of the spec's `BUNDLE` call. The bundle's version
+(`CFBundleShortVersionString` and `CFBundleVersion`) is the package's `__version__`, which the
+spec reads from `swi3s_studio/__init__.py` without importing the app.
 
 Drop a `data/icon.ico` (Windows) or `data/icon.icns` (macOS) to give the bundle an icon —
 the spec picks it up if present. (`briefcase` is an alternative if you prefer per-OS
@@ -137,6 +157,6 @@ installers.)
 
 `.github/workflows/ci.yml` builds the native core per OS and runs the headless suite;
 `docs/DEVELOPMENT.md`, "CI", says what it runs and what it leaves to the local gate. It
-builds no PyInstaller bundle: run `pyinstaller swi3s-studio.spec` by hand (section 3).
+builds no PyInstaller bundle: build one by hand (section 3).
 
 The decode core is plain C++17 + pybind11, so it cross-compiles cleanly.

@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from config_files import current_file
+from conftest import without_divisor
 
 from swi3s_studio import import_notes
 from swi3s_studio.ingest import (
@@ -22,6 +24,8 @@ from swi3s_studio.ingest import (
     sal_export,
     saleae_binary,
     saleae_sal,
+    saleae_v3,
+    timebase,
 )
 from swi3s_studio.ingest.capture import Capture
 
@@ -32,7 +36,7 @@ def _capture(n_clock=200_000, n_data=30_000, seed=3):
     rng = np.random.default_rng(seed)
     ce = np.cumsum(rng.integers(10, 13, n_clock)).astype(np.uint64)
     de = np.sort(rng.choice(ce + 1, size=n_data, replace=False)).astype(np.uint64)
-    return Capture(ce, de, False, False, 500_000_000)
+    return Capture(ce, de, False, False, 500_000_000, source="test")
 
 
 def _rewrite(path, member, change):
@@ -52,55 +56,48 @@ def sal_with_a_damaged_channel(tmp_path):
     return path
 
 
-def test_a_channel_that_does_not_walk_is_priced_whole_in_a_window(
-        sal_with_a_damaged_channel, monkeypatch):
-    path = sal_with_a_damaged_channel
+def test_a_v0_channel_walks_to_no_refusal(tmp_path):
+    """A version-0 member has no block chain: its walk's outcome is no refusal, and the
+    model names nothing."""
+    path = str(tmp_path / "mixed.sal")
+    cap = _capture()
+    sal_export.export_sal(cap, path)
+    v0 = tmp_path / "v0.bin"
+    saleae_binary.write_channel(str(v0), False, cap.data_edges.astype(float) / 5e8, 0.0, 1.0)
+    _rewrite(path, "digital-1.bin", lambda _b: v0.read_bytes())
     chains = saleae_sal._v3_chains(path, saleae_sal.read_info(path), [0, 1])
-    assert chains[0][1] >= 0 and chains[1][1] < 0
-    with zipfile.ZipFile(path) as z:
-        blob = z.getinfo("digital-1.bin").file_size
-    model = saleae_sal.window_model(path, [0, 1])
-    assert model.whole_channels == {1: blob}
-    w = (0, 1_000)
-    streamed_only = saleae_sal.window_peak_bytes(model.edge_bytes(*w), model.max_block_bytes)
-    assert model.peak_bytes(*w) == streamed_only + saleae_sal.whole_channel_peak_bytes(blob)
+    assert isinstance(chains[0][0], saleae_v3.Chain)
+    assert saleae_sal._version_0(chains[1][0])
+    assert saleae_sal.window_model(path, [0, 1]).notes == []
 
+
+def test_a_damaged_v3_channel_is_noted_by_the_probe_and_refused_before_it_is_inflated(
+        sal_with_a_damaged_channel, monkeypatch):
+    """The header walk's refusal is kept: the probe notes it, and a windowed load raises it
+    before the guard and without inflating the member whole."""
+    path = sal_with_a_damaged_channel
+    assert any("breaks at offset" in n for n in saleae_sal.window_model(path, [0, 1]).notes)
+    pr = probe.probe([path])
+    assert any(n.startswith("digital ch1: could not decode") and "breaks at offset" in n
+               for n in pr.notes), pr.notes
     reads = []
     real_read = zipfile.ZipFile.read
     monkeypatch.setattr(zipfile.ZipFile, "read",
                         lambda self, name, *a, **k: reads.append(name) or
                         real_read(self, name, *a, **k))
-    # A budget the streamed channel alone fits in, and the damaged one read whole does not.
-    budget = streamed_only + saleae_sal.whole_channel_peak_bytes(blob) // 2
-    with pytest.raises(saleae_sal.SalTooLargeError) as caught:
-        saleae_sal.load_capture(path, 0, 1, window=w, max_bytes=budget)
-    err = caught.value
-    assert err.whole_channels == (1,) and err.streamed
-    assert err.peak == model.peak_bytes(*w)
-    assert "Channel 1 is read whole" in str(err)
-    assert "digital-1.bin" not in reads, "the damaged channel was inflated before the guard"
+    for budget in (0, 1):
+        with pytest.raises(saleae_binary.MalformedSaleaeV3, match="digital ch1: could not "
+                                                                  "decode.*breaks at offset"):
+            saleae_sal.load_capture(path, 0, 1, window=(0, 1_000), max_bytes=budget)
+    assert "digital-1.bin" not in reads
 
 
-def test_the_probe_prices_a_window_as_the_loader_does_when_a_channel_does_not_walk(
-        sal_with_a_damaged_channel):
-    path = sal_with_a_damaged_channel
-    pr = probe.probe([path])
-    model = saleae_sal.window_model(path, [0, 1])
-    rate = pr.sample_rate_hz
-    t0, t1 = 0.0, 999 / rate
-    with zipfile.ZipFile(path) as z:
-        blob = z.getinfo("digital-1.bin").file_size
-    assert pr.cost_bytes(t0, t1) == model.peak_bytes(0, 1_000)
-    assert pr.cost_bytes(t0, t1) > saleae_sal.whole_channel_peak_bytes(blob)
-
-
-def test_a_damaged_channel_is_refused_as_malformed_once_admitted(sal_with_a_damaged_channel):
+def test_a_damaged_channel_is_refused_as_malformed_whole(sal_with_a_damaged_channel):
     with pytest.raises(saleae_binary.MalformedSaleaeV3):
-        saleae_sal.load_capture(sal_with_a_damaged_channel, 0, 1, window=(0, 1_000),
-                                max_bytes=0)
+        saleae_sal.load_capture(sal_with_a_damaged_channel, 0, 1, max_bytes=0)
 
 
-# ---- v3: every reader searches the bounded prefix, then the rest of the blob -------------
+# ---- v3: every reader finds the chain wherever it starts ----------------------------------
 
 
 def _late_chain(meta_bytes, edges, fill=b"\xff"):
@@ -110,43 +107,59 @@ def _late_chain(meta_bytes, edges, fill=b"\xff"):
     return blob[:head] + meta + blob[head:], head + meta_bytes
 
 
-@pytest.mark.parametrize("meta_bytes", [1_000, 70 * 1024,
-                                        saleae_binary.V3_CHAIN_START_SCAN - 16 - 26,
-                                        saleae_binary.V3_CHAIN_START_SCAN - 16 - 25])
-def test_every_v3_reader_finds_the_chain_start_inside_and_past_the_prefix(meta_bytes,
-                                                                         monkeypatch):
+def _chain(data):
+    return saleae_v3.walk_headers(saleae_v3.BytesSource(data))
+
+
+def _streamed_chain(data):
+    return saleae_v3.walk_headers(saleae_v3.StreamSource(io.BytesIO(data), len(data)))
+
+
+@pytest.mark.parametrize("meta_bytes", [1_000, 70 * 1024, 4_096 - 16 - 26, 4_096 - 16 - 25])
+def test_every_v3_reader_finds_the_chain_start_wherever_it_lies(meta_bytes, monkeypatch):
     """Metadata of 1,000 bytes or 70 KiB ahead of the chain, and a chain starting on either
-    side of the prefix's last candidate offset: every reader finds the same start. A small
-    search step makes the streaming search cross step boundaries."""
+    side of the first read's last candidate offset: every reader finds the same start.
+    Small reads make the search cross read boundaries."""
     edges = np.arange(5, 50_000, 7, dtype=np.uint64)
     data, start = _late_chain(meta_bytes, edges)
-    got = saleae_binary.parse_channel_v3(data)
-    assert np.array_equal(got.transition_samples, edges) and got.initial_state is False
-    assert saleae_binary._find_v3_chain_start(data)[0] == start
-    win = saleae_binary.parse_channel_v3_window(data, 0, 1_000)
-    assert np.array_equal(win.transition_samples, edges[edges < 1_000])
-    for step in (saleae_binary.V3_CANDIDATE_STEP, 4_099):
-        monkeypatch.setattr(saleae_binary, "V3_CANDIDATE_STEP", step)
-        assert saleae_sal._v3_span_streaming(io.BytesIO(data), len(data), want_start=True) \
-            == (saleae_binary._find_v3_chain_start(data)[1], start)
+    got = saleae_v3.read_bytes(data)
+    assert np.array_equal(got.samples, edges) and got.level_at_start is False
+    assert _chain(data).start == start
+    win = saleae_v3.read_bytes(data, window=(0, 1_000))
+    assert np.array_equal(win.samples, edges[edges < 1_000])
+    for step in (saleae_v3.SEARCH_READ, 37, 4_099):
+        monkeypatch.setattr(saleae_v3, "SEARCH_READ", step)
+        streamed = _streamed_chain(data)
+        assert (streamed.end_sample, streamed.start) == (_chain(data).end_sample, start)
 
 
-def test_a_zero_run_in_70_kib_of_metadata_does_not_hide_the_chain():
+def test_zero_runs_in_70_kib_of_metadata_do_not_hide_the_chain_within_four_passes():
+    """Metadata of 70 KiB holding three zero runs, each a group of candidates, ahead of the
+    chain: every reader finds it. Metadata of zero runs throughout is refused, naming the
+    passes the search made."""
     edges = np.arange(3, 9_000, 5, dtype=np.uint64)
-    data, start = _late_chain(70 * 1024, edges, fill=b"\x00\x00\x00\x00\x00\x00\x00\x00\xff")
-    assert np.array_equal(saleae_binary.parse_channel_v3(data).transition_samples, edges)
-    assert saleae_sal._v3_span_streaming(io.BytesIO(data), len(data), want_start=True)[1] \
-        == saleae_binary._find_v3_chain_start(data)[0] == start
+    fill = b"\xff" * 9_000 + bytes(8)
+    data, start = _late_chain(70 * 1024, edges, fill=fill + b"\x01" * 30_000 + fill)
+    assert np.array_equal(saleae_v3.read_bytes(data).samples, edges)
+    assert _streamed_chain(data).start == _chain(data).start == start
+    data, _start = _late_chain(70 * 1024, edges, fill=bytes(8) + b"\xff")
+    for reader in (_chain, _streamed_chain):
+        with pytest.raises(saleae_binary.MalformedSaleaeV3, match="in the search's 4 passes"):
+            reader(data)
 
 
-def test_no_chain_in_or_past_the_prefix_is_refused_naming_the_bound():
-    data = saleae_binary.build_channel_v3(False, np.arange(5, 500, 7, dtype=np.uint64))
+def test_a_chain_that_does_not_tile_is_refused_naming_where_it_breaks():
+    data = saleae_binary.build_channel_v3(False, np.arange(5, 500, 7, dtype=np.uint64),
+                                          chunk_size=10)
+    cum = saleae_v3.walk_headers(saleae_v3.BytesSource(data)).index.cum
+    last_header = len(data) - int(cum[-1] - cum[-2]) - saleae_v3.BLOCK_HEADER.size
     broken = data[:16] + b"\xff" * (70 * 1024) + data[16:-1]      # the chain no longer tiles
-    for reader in (saleae_binary.parse_channel_v3, saleae_binary._find_v3_chain_start,
-                   lambda d: saleae_binary.parse_channel_v3_window(d, 0, 1_000)):
-        with pytest.raises(saleae_binary.MalformedSaleaeV3, match="in the first 64 KiB or past"):
+    where = (f"from offset {16 + 70 * 1024:,}, breaks at offset {last_header + 70 * 1024:,}: "
+             f"the block there runs past the blob's end")
+    for reader in (saleae_v3.read_bytes, _chain, _streamed_chain,
+                   lambda d: saleae_v3.read_bytes(d, window=(0, 1_000))):
+        with pytest.raises(saleae_binary.MalformedSaleaeV3, match=where):
             reader(broken)
-    assert saleae_sal._v3_span_streaming(io.BytesIO(broken), len(broken)) == 0
 
 
 # ---- v0 .bin: a lost tail or a damaged count ----------------------------------------------
@@ -179,17 +192,21 @@ def test_a_bin_with_a_damaged_count_is_refused_as_truncated_not_as_too_large(tmp
     struct.pack_into("<Q", raw, saleae_binary.V0_HEADER.size - 8, 10_000_000_000)
     Path(dat).write_bytes(bytes(raw))
     assert saleae_binary.transition_count(dat) == 5_000
-    assert saleae_binary.predict_peak_bytes(clk, dat) < 10_000_000
+    assert saleae_binary.predict_peak_bytes(clk, dat) < 10_000_000 + timebase.rate_bytes(10_000)
     with pytest.raises(ValueError, match="truncated") as caught:
         saleae_binary.load_capture(clk, dat, 500_000_000)
     assert "10,000,000,000" in str(caught.value)
 
 
-def test_the_rate_of_a_bin_cut_mid_value_is_still_inferred(tmp_path):
+def test_the_probe_of_a_bin_cut_mid_value_names_it_truncated(tmp_path):
+    """The probe reads the times the loader reads, so a file the loader refuses as
+    truncated gives no rate, and the probe says why."""
     clk, dat = _bin_pair(tmp_path)
     raw = Path(dat).read_bytes()
     Path(dat).write_bytes(raw[:saleae_binary.V0_HEADER.size + 8 * 1_000 + 3])
-    assert saleae_binary.infer_sample_rate([dat]) > 0
+    pr = probe._probe_bin([clk, dat])
+    assert pr.sample_rate_hz is None
+    assert any("truncated" in n for n in pr.notes), pr.notes
 
 
 def test_a_sal_v0_channel_that_lost_its_tail_is_refused_as_truncated(tmp_path):
@@ -374,11 +391,10 @@ def test_an_analog_time_beyond_the_sample_range_is_refused_by_source(which):
 
 
 def test_a_config_csv_cell_over_the_csv_field_limit_is_refused_by_file_and_line(tmp_path):
-    from swi3s_studio.ingest import visualizer_csv
     p = tmp_path / "cfg.csv"
     p.write_text("NumColumns_REG,8\nNotes," + "x" * 200_000 + "\n")
     with pytest.raises(ValueError, match=r"cfg\.csv: line 2: field larger than field limit"):
-        visualizer_csv.normalized_path(str(p))
+        current_file(str(p))
 
 
 def test_a_wfm_curve_offset_below_zero_is_refused_by_file(tmp_path):
@@ -390,7 +406,7 @@ def test_a_wfm_curve_offset_below_zero_is_refused_by_file(tmp_path):
     raw = bytearray(p.read_bytes())
     struct.pack_into("<i", raw, 0x010, -(1 << 20))          # curve_buffer_start
     p.write_bytes(bytes(raw))
-    with pytest.raises(ValueError, match=r"neg\.wfm: \.wfm curve offset -\d+ is negative"):
+    with pytest.raises(ValueError, match=r"neg\.wfm: \.wfm curve offset -\d+ .*lies inside the"):
         wfm.read_wfm(str(p))
 
 
@@ -511,7 +527,7 @@ def _write_lines(path, lines):
 def _csv_notes(path, *cols, **kw):
     with import_notes.collect() as notes:
         cap = digital_csv.load_capture(str(path), *(cols or (1, 2)), **kw)
-    return cap, [str(n) for n in notes]
+    return cap, [str(n) for n in without_divisor(notes)]
 
 
 def test_a_stray_double_quote_costs_its_own_row_not_the_rows_after_it(tmp_path):
@@ -662,7 +678,6 @@ def test_a_digital_csv_with_a_byte_order_mark_reads_as_one_without(tmp_path):
     got, notes = _csv_notes(bom)
     assert notes == [] and np.array_equal(got.clock_edges, want.clock_edges)
     assert digital_csv.scan(str(bom)) == digital_csv.scan(plain)
-    assert digital_csv.looks_complementary(str(bom), 1, 2) is False
     bare = tmp_path / "bare.csv"
     bare.write_text("\n".join(_digital_lines(header="")) + "\n", encoding="utf-8-sig")
     with pytest.raises(ValueError, match=r"bare\.csv: not a capture CSV \(the first row "

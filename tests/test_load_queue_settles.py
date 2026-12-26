@@ -138,8 +138,9 @@ def test_a_re_decode_of_a_removed_link_settles_as_failed(monkeypatch, running):
 
 
 def test_queued_re_decodes_that_set_different_things_all_land():
-    """Re-decodes of one Link queued behind a running decode: a register edit and two SSP
-    steps leave the edit and the later SSP."""
+    """Re-decodes of one Link asked behind a running decode: two SSP steps and a register
+    edit between them leave the edit and the later SSP. The edit reads the decode, so it
+    waits for the decode to land, and the later SSP waits behind it."""
     win = _window()
     s = win._session
     dev = 1
@@ -147,8 +148,8 @@ def test_queued_re_decodes_that_set_different_things_all_land():
     try:
         win.set_ssp_row_async(5)
         win._on_register_edited(dev, 0x48, 0x5A)
-        win.set_ssp_row_async(7)                      # replaces the queued SSP only
-        assert len(win._load_pending) == 2
+        win.set_ssp_row_async(7)
+        assert len(win._load_pending) == 1 and len(win._waiting) == 2
     finally:
         win._load_thread = None
     win._run_pending_load()
@@ -236,3 +237,14 @@ def test_an_open_discards_an_added_link_whose_decode_finished_before_the_open(mo
     assert calls == [("opener", "after")], calls
     assert closed == [True] and len(win.links) == 1
     assert win.links.index_of(added) < 0
+
+
+def test_a_re_decode_with_no_session_is_refused():
+    """A re-decode asked for with no Link open, and none named, raises ValueError."""
+    from swi3s_studio.ui.main_window import MainWindow
+    QApplication.instance() or QApplication([])
+    win = MainWindow()
+    with pytest.raises(ValueError, match="a re-decode needs a session to re-decode"):
+        win._load_async(lambda fork: fork, kind="redecode")
+    assert win._load_thread is None and not win._load_pending
+    win.close()

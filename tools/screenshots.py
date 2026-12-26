@@ -35,6 +35,9 @@ import shutil
 import sys
 import tempfile
 
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import outcome  # noqa: E402,I001 — tools/ is not a package; loaded from beside this file
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 THEME_LIMIT = 0.10        # share of 16 px tiles allowed in the other theme's background
@@ -463,7 +466,11 @@ def main(argv: list[str]) -> int:
     return render(out)
 
 
-if __name__ == "__main__":
-    code = main(sys.argv[1:])
+def _main_then_exit(argv: list[str]) -> int:
+    code = main(argv)
     sys.stdout.flush()
     os._exit(code)        # skip Qt's teardown of the windows already closed
+
+
+if __name__ == "__main__":
+    outcome.tool_main(_main_then_exit)

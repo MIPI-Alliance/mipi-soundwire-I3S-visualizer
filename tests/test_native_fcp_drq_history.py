@@ -32,7 +32,7 @@ _TXP = swi3score.SLOT_NAMES.index("TxPresent")
 
 def _decode(levels):
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, _SAMPLES_PER_UI),
-                            swi3score.DecoderSettings())
+                            swi3score.DecoderSettings(starts_at_cold_start=True))
     dec.run()
     return dec
 
@@ -177,7 +177,7 @@ def test_a_port_whose_flow_mode_gains_the_drq_at_a_commit_restarts_its_history(d
     continues the DRQs sent before the commit (0), fails exactly those d checks."""
     d = delay + 1
     levels = swi3score.make_fcp_move_levels(_INTERVALS, False, 13, 12, delay, columns_after=32)
-    settings = swi3score.DecoderSettings()
+    settings = swi3score.DecoderSettings(starts_at_cold_start=True)
     flow_mode = 0x2000 + 0x0E                       # dp0's FlowControl register
     settings.register_overrides = [(1, 0, flow_mode, 0x01 | (0x80 if delay else 0))]
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, _SAMPLES_PER_UI),

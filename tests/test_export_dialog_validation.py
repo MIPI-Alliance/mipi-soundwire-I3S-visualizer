@@ -9,6 +9,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from audio_streams import columns_of
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from swi3s_studio.session import Session
@@ -120,7 +121,7 @@ def _audio_dialog(rate_hz: float = 48_000.0):
     from swi3s_studio.ui.audio_export_dialog import AudioExportDialog
     audio = [{"device": 0, "dp": 0, "channel": 0, "sample_size": 16, "value": i,
               "index": i, "start_sample": 100 + i * 50} for i in range(40)]
-    return AudioExportDialog(AudioStore.from_audio(audio, {(0, 0): rate_hz}))
+    return AudioExportDialog(AudioStore.from_audio_columns(columns_of(audio), {(0, 0): rate_hz}))
 
 
 @pytest.mark.parametrize("text, why", [
@@ -262,6 +263,41 @@ def test_an_export_to_new_files_or_a_name_browse_confirmed_asks_nothing(monkeypa
     assert asked == [] and dlg.result() == QDialog.Accepted
 
 
+@pytest.mark.parametrize("rules", ["windows", "posix"])
+@pytest.mark.parametrize("picked, asked_at_ok", [("run.sal", 0), ("run", 1)])
+def test_a_replacement_is_asked_once_for_the_name_written(monkeypatch, tmp_path, rules,
+                                                          picked, asked_at_ok):
+    """A name Browse's save dialog returned, in the separators and spelling it returns, is not
+    asked about again at OK; a name the export adds a suffix to that names an existing file
+    is asked about once. Under Windows path rules and POSIX rules."""
+    import ntpath
+    import types
+
+    from swi3s_studio import paths
+    from swi3s_studio.ui import capture_export_dialog as ced
+    folder = "C:/Data/Exports" if rules == "windows" else f"{tmp_path}/sub/.."
+    _app()
+    dlg = ced.CaptureExportDialog(Session.from_demo(200, cold_start=True, phy=2),
+                                  default_dir=folder)
+    if rules == "windows":
+        existing = "C:\\Data\\Exports\\run.sal"
+        monkeypatch.setattr(paths, "os", types.SimpleNamespace(path=ntpath, sep="\\"))
+        monkeypatch.setattr(paths, "RUNNING", "windows")
+        real = os.path.exists
+        monkeypatch.setattr(ced.os.path, "exists", lambda p: ntpath.normcase(
+            ntpath.normpath(p)) == ntpath.normcase(existing) if p[1:2] == ":" else real(p))
+    else:
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "run.sal").write_text("OLD")
+    monkeypatch.setattr(ced.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (f"{folder}/{picked}", "")))
+    asked = _asked(monkeypatch, QMessageBox.Yes)
+    dlg._browse()
+    dlg.accept()
+    assert len(asked) == asked_at_ok and dlg.result() == QDialog.Accepted, asked
+    assert all("run.sal" in q for q in asked)
+
+
 @pytest.mark.parametrize("key, ext, typed, want", [
     ("sal", ".sal", "/tmp/swi3s_run7", "/tmp/swi3s_run7.sal"),
     ("sal", ".sal", "/tmp/swi3s_run7.txt", "/tmp/swi3s_run7.txt.sal"),
@@ -276,7 +312,7 @@ def test_a_typed_output_path_gets_the_formats_extension(key, ext, typed, want):
     dlg._path.setText(typed)
     dlg.accept()
     assert dlg.result() == QDialog.Accepted
-    assert dlg.output_path() == want
+    assert dlg.output_path() == os.path.normpath(os.path.join(dlg._base(), want))
 
 
 def test_a_typed_path_that_names_an_existing_file_is_confirmed_once_with_its_suffix(
@@ -289,7 +325,7 @@ def test_a_typed_path_that_names_an_existing_file_is_confirmed_once_with_its_suf
                         lambda *a, **k: asked.append(a[2]) or QMessageBox.No)
     dlg.accept()
     assert dlg.result() != QDialog.Accepted
-    assert len(asked) == 1 and asked[0].startswith("run7.sal exists")
+    assert len(asked) == 1 and "run7.sal" in asked[0].splitlines()
 
 
 def _pick_format(dlg, key):
@@ -307,7 +343,7 @@ def test_switching_the_format_replaces_only_a_format_extension(typed, fmt, want)
     dlg = _capture_dialog()
     dlg._path.setText(typed)
     _pick_format(dlg, fmt)
-    assert dlg.output_path() == want
+    assert dlg.output_path() == os.path.normpath(os.path.join(dlg._base(), want))
 
 
 def test_a_bin_export_does_not_confirm_replacing_a_file_it_never_writes(tmp_path, monkeypatch):

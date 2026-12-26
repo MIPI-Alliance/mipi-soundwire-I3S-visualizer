@@ -11,8 +11,6 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Dict, Optional
 
-import numpy as np
-
 from ..model.bookmarks import BookmarkSet
 
 if TYPE_CHECKING:
@@ -63,13 +61,10 @@ class BookmarksController:
         """Hit tolerance (samples) for removing/snapping a bookmark: ~half a UI so a
         Ctrl+B on an existing marker toggles it rather than stacking a second one."""
         sess = self._win._session
-        if sess is None:
+        ui_rate = float(getattr(sess, "ui_rate_hz", 0) or 0)
+        if sess is None or not math.isfinite(ui_rate) or ui_rate <= 0:
             return 1
-        try:
-            spu = sess.sample_rate_hz / sess.ui_rate_hz
-            return max(1, int(spu // 2))
-        except Exception:                       # noqa: BLE001 — never break the toggle
-            return 1
+        return max(1, int(float(sess.sample_rate_hz) / ui_rate // 2))
 
     def sample_of(self, bm) -> int:
         """Where a bookmark sits in the ACTIVE Link's samples, which is what the cursor and
@@ -147,18 +142,12 @@ class BookmarksController:
             ui_rate = float(getattr(sess, "ui_rate_hz", 0) or 0)
             return sess, rate, ui_rate, (rate / ui_rate) if (rate and ui_rate) else 0.0
 
-        def ui_of(bm):
-            try:                                    # a COUNT of UIs, exact on both PHYs
-                return f"{self._win._links[bm.link].session.ui_index(int(bm.sample)):,}"
-            except Exception:                       # noqa: BLE001
-                return "—"
+        def ui_of(bm):                              # a COUNT of UIs, exact on both PHYs
+            return f"{self._win._links[bm.link].session.ui_index(int(bm.sample)):,}"
 
         def row_of(bm):
             sess = self._win._links[bm.link].session
-            try:
-                return f"{sess.display_row(sess.bus_row_for_sample(int(bm.sample))):,}"
-            except Exception:                       # noqa: BLE001
-                return "—"
+            return f"{sess.display_row(sess.bus_row_for_sample(int(bm.sample))):,}"
 
         def link_name(i):
             return self._win._links[i].name if 0 <= i < len(self._win._links) else "?"
@@ -200,17 +189,9 @@ class BookmarksController:
         to 16-column commit)."""
         dsamp = a2.sample - a1.sample
         dt = fmt_duration(dsamp / rate) if rate else f"{dsamp:,} smp"
-        try:
-            drows = abs(sess.bus_row_for_sample(a2.sample)
-                        - sess.bus_row_for_sample(a1.sample))
-            drows_s = f"{drows:,}"
-        except Exception:                   # noqa: BLE001
-            drows_s = "—"
-        try:
-            dui = f"{abs(sess.ui_index(a2.sample) - sess.ui_index(a1.sample)):,}"
-        except Exception:                   # noqa: BLE001
-            dui = "—"
-        return dui, drows_s, dt
+        drows = abs(sess.bus_row_for_sample(a2.sample) - sess.bus_row_for_sample(a1.sample))
+        dui = abs(sess.ui_index(a2.sample) - sess.ui_index(a1.sample))
+        return f"{dui:,}", f"{drows:,}", dt
 
     def _cross_link_delta(self, a1, a2):
         """(ΔUI, ΔRows, ΔTime) for a pair on two Links. Time is exact global time. Row
@@ -274,18 +255,16 @@ class BookmarksController:
             self._win.cursor.set_sample(self._win._clamp_to_active(self.sample_of(target)))
 
     def _snap_to_edge(self, sample: int, session=None) -> int:
-        """Snap a dragged sample to the nearest clock edge of `session` (default: the active
-        Link's), so a bookmark lands on a real UI boundary. Falls back to the raw sample if
-        there are no edges."""
+        """Snap a dragged sample to the nearest UI boundary of `session` (default: the active
+        Link's): a sample a UI opens at, or the one the last UI closes at (row_clock), each at
+        most the capture's last sample, so a bookmark lands on a real UI boundary inside the
+        capture; the earlier of two as near; the raw sample when the decode has no UI."""
         src = session if session is not None else self._win._session
-        if src is None:
+        if src is None or src.row_clock.total_uis == 0:
             return int(sample)
-        try:
-            ce = src.capture.clock_edges
-            if len(ce) == 0:
-                return int(sample)
-            i = int(np.searchsorted(ce, sample))
-            cands = [c for c in (i - 1, i) if 0 <= c < len(ce)]
-            return int(min((int(ce[c]) for c in cands), key=lambda e: abs(e - sample)))
-        except Exception:                       # noqa: BLE001 — snap is best-effort
-            return int(sample)
+        clock = src.row_clock
+        last = int(src.last_sample())
+        ui = int(clock.ui_of(max(0, int(sample))))
+        cands = [min(int(clock.first_sample_of_ui(u)), last)
+                 for u in (ui, ui + 1) if u <= clock.total_uis]
+        return min(cands, key=lambda e: abs(e - int(sample)))

@@ -37,7 +37,7 @@ _CDS = "Control Data Stream Transport (CDS)"
 @pytest.fixture
 def view():
     QApplication.instance() or QApplication([])
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     f = DeviceRegisterFile(rmap, 0)
     f.apply_write(_NUM_COLUMNS, bytes([0x0F]))         # staged in NEXT, no commit: CURR is reset
     f.apply_read(_MANUFACTURER_H, bytes([0x01]))
@@ -218,7 +218,7 @@ def test_the_filter_leaves_the_peripheral_block_closed():
     path = os.path.join(library_dir(), "example_amp.json")
     with open(path, encoding="utf-8") as fh:
         pmap = PeripheralRegisterMap.from_json(fh.read())
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     v = RegisterView(rmap)
     v.set_peripheral_maps({0: pmap})
     v.set_files({0: DeviceRegisterFile(rmap, 0)})
@@ -230,7 +230,7 @@ def test_the_filter_leaves_the_peripheral_block_closed():
 def test_a_workspace_keeps_the_filter():
     from swi3s_studio.ui import view_state
     QApplication.instance() or QApplication([])
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     a, b = RegisterView(rmap), RegisterView(rmap)
     for v in (a, b):
         v.set_files({0: DeviceRegisterFile(rmap, 0)})
@@ -252,7 +252,7 @@ def test_a_workspace_keeps_the_column_widths_by_title():
     that do not read) leaves the columns at the defaults."""
     from swi3s_studio.ui import view_state
     QApplication.instance() or QApplication([])
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     a, b = RegisterView(rmap), RegisterView(rmap)
     for v in (a, b):
         v.set_files({0: DeviceRegisterFile(rmap, 0)})
@@ -276,7 +276,7 @@ def test_a_workspace_keeps_the_column_widths_by_title():
 def test_the_default_column_widths():
     """With no workspace widths the columns take RegisterView.DEFAULT_WIDTHS."""
     QApplication.instance() or QApplication([])
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     v = RegisterView(rmap)
     v.set_files({0: DeviceRegisterFile(rmap, 0)})
     assert v.column_widths() == {"Register": 258, "Addr": 63, "Value": 52, "Fields": 407}
@@ -286,7 +286,7 @@ def test_a_phy_found_active_is_marked_and_its_block_stays_as_the_user_left_it():
     """The decode marks the active PHY's block (title and bold); whether any PHY block is
     open stays the user's."""
     QApplication.instance() or QApplication([])
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     v = RegisterView(rmap)
     v.set_files({0: DeviceRegisterFile(rmap, 0)})
     _block(v, "PHY1").setExpanded(True)

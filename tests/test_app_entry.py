@@ -31,7 +31,9 @@ def test_spec_entry_script_runs_as_a_script():
     script = _spec_entry_script()
     assert os.path.isfile(script)
     root = os.path.dirname(os.path.dirname(script))
-    env = dict(os.environ, PYTHONPATH=root)
+    # The tree first, then the run's own PYTHONPATH, where a core built outside the tree is.
+    path = os.pathsep.join(p for p in (root, os.environ.get("PYTHONPATH", "")) if p)
+    env = dict(os.environ, PYTHONPATH=path)
     r = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True,
                        env=env, cwd=os.path.dirname(script), timeout=120)
     assert r.returncode == 0, r.stderr[-500:]

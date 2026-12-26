@@ -17,11 +17,10 @@ import json
 import os
 import pathlib
 import re
-import subprocess
 import sys
 
 import pytest
-from conftest import commit_files, git_in, load_tool
+from conftest import IN_CHECKOUT, commit_files, git_in, load_tool, needs_checkout
 
 pytestmark = pytest.mark.platform
 
@@ -64,24 +63,32 @@ def _yaml_code(path: str) -> str:
 
 # Commands in ci.yml that are SETUP, not checks — they install or prepare, they do not
 # assert anything, so the gate has no counterpart for them.
+# The package job's one install of its own: psutil, at requirements.txt's pin, for the
+# interpreter that runs tools/package_smoke.py (its children run through tools/proctree.py).
+_SMOKE_TOOL_SETUP = "python -m pip install psutil -c requirements.txt"
 _CI_SETUP = ("apt-get", "pip install --upgrade pip", "python -m pip install -r",
-             "pip install -r requirements.txt", "pip install -r requirements-dev.txt")
+             "pip install -r requirements.txt", "pip install -r requirements-dev.txt",
+             _SMOKE_TOOL_SETUP, "python tools/ci_shard.py ", "mv .coverage coverage-shard-",
+             "python -m coverage combine ")
 
 # A CI check the gate deliberately does NOT run, each with the reason. Adding to this list is
 # a conscious decision; the point is that it cannot happen by omission.
 _NOT_IN_GATE = {
-    # Coverage GATES (--cov-fail-under) in CI only. The local gate makes no second,
-    # instrumented pass over the whole suite: the documented "neither gate subsumes the
-    # other" split — see docs/DEVELOPMENT.md.
-    "--cov-fail-under": "coverage gates in CI only; the local gate skips the instrumented "
+    # Coverage GATES (the coverage job's --fail-under) in CI only. The local gate makes no
+    # second, instrumented pass over the whole suite: the documented "neither gate subsumes
+    # the other" split — see docs/DEVELOPMENT.md.
+    "--fail-under=": "coverage gates in CI only; the local gate skips the instrumented "
                         "second pass (see DEVELOPMENT.md, 'Neither gate subsumes the other')",
+    ".github/qt-multimedia-ldd.sh": "checks the libraries the CI runner's system provides; the "
+                                    "suite runs the same script on a Linux guest "
+                                    "(test_qt_multimedia_resolves_every_library_it_loads)",
     "tools/package_smoke.py": "installs the package into a fresh venv from a package index, so "
                               "it is a CI-only check; the local gate does not do a network install",
 }
 
 # CI check -> the fragment that proves tools/gate.py runs the same thing.
 _CI_TO_GATE = {
-    'pytest -q -m "not perf"': 'check_pytest("not perf"',
+    'pytest -q -m "not perf"': '_GUEST_SCOPE if guest else "not perf"',
     'pytest -q -m "(gui or platform or smoke) and not perf"':
         '_GUEST_SCOPE = "(gui or platform or smoke) and not perf"',
     "pytest -q -m perf": 'check_pytest("perf"',
@@ -128,8 +135,9 @@ def test_gate_exists_and_reports_every_failure():
     text = _read(_GATE)
     # It must aggregate failures, not stop at the first one: "pytest failed" alone hides
     # whether ruff and mypy would also have failed, which is half the value of a gate.
-    assert "_FAILED" in text and "return 1" in text, \
-        "gate.py must collect every failure and exit non-zero"
+    assert "results[name] = outcome.check(name, check)" in text and \
+        "outcome.verdict(results" in text, \
+        "gate.py must collect every check's result and exit with the verdict over all of them"
 
 
 def test_gate_is_cross_platform():
@@ -154,7 +162,7 @@ def test_the_gate_runs_the_interpreters_own_linter_and_type_checker(monkeypatch)
     for mod in (gate, mg):
         monkeypatch.setattr(mod.shutil, "which", lambda name: f"/elsewhere/{name}")
         monkeypatch.setattr(mod.importlib.util, "find_spec", lambda name: object())
-    monkeypatch.setattr(gate, "_run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(gate, "_run", lambda cmd, **kw: _child(cmd))
     assert gate._tool("ruff") == [sys.executable, "-m", "ruff"]
     assert mg._mypy_cmd() == [sys.executable, "-m", "mypy"]
     for mod in (gate, mg):
@@ -257,9 +265,16 @@ def test_a_workflow_the_upstream_project_owns_is_not_held_to_the_time_limit(tmp_
 
 def test_the_platform_job_has_time_for_the_slowest_configuration():
     """The platform job's limit exceeds the slowest platform-scope configuration's run with
-    headroom: at least 150 minutes, for windows-latest, the slowest runner."""
+    headroom: at least 300 minutes, for windows-latest, the slowest runner."""
     limit = re.search(r"^    timeout-minutes:\s*(\d+)\s*$", _ci_jobs()["platform"], flags=re.M)
-    assert limit and int(limit.group(1)) >= 150, limit and limit.group(0)
+    assert limit and int(limit.group(1)) >= 300, limit and limit.group(0)
+
+
+def test_the_core_job_has_time_for_the_whole_suite_under_coverage():
+    """The core job's limit exceeds its slowest shard's run under coverage with headroom: at
+    least 350 minutes, below the platform's 360-minute job maximum."""
+    limit = re.search(r"^    timeout-minutes:\s*(\d+)\s*$", _ci_jobs()["core"], flags=re.M)
+    assert limit and 350 <= int(limit.group(1)) < 360, limit and limit.group(0)
 
 
 def test_the_workflow_comments_state_no_measured_run_time():
@@ -298,9 +313,10 @@ def _pytest_runs(job: str) -> list[str]:
 
 
 def test_ci_runs_every_test_once_and_the_platform_scope_on_every_other_configuration():
-    """The core job runs the whole suite but perf, with no file or directory narrowing it, on
-    ubuntu 3.14 with coverage's sys.monitoring core; every other configuration runs the
-    platform scope, the expression the guest gate runs (tools/gate.py, _GUEST_SCOPE). The
+    """The core job runs the whole suite but perf, its shards' files together (the test after
+    this one) and no other narrowing, on ubuntu 3.14 with coverage's sys.monitoring core;
+    every other configuration runs the platform scope, the expression the guest gate runs
+    (tools/gate.py, _GUEST_SCOPE). The
     platform matrix holds ubuntu 3.11 to 3.13, two Windows interpreters and macOS, each once,
     and not the core job's configuration."""
     import shlex
@@ -325,6 +341,34 @@ def test_ci_runs_every_test_once_and_the_platform_scope_on_every_other_configura
     assert {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.12"), ("ubuntu-latest", "3.13"),
             ("macos-latest", "3.12")} <= set(configs), configs
     assert {p for o, p in configs if o == "windows-latest"} == {"3.12", "3.14"}, configs
+
+
+def test_the_core_job_runs_every_test_file_once_across_its_shards_and_combines_their_coverage():
+    """The core job's matrix is shards 1 to N; each runs, under coverage, the files
+    tools/ci_shard.py gives its shard of N, and keeps its data under its shard's name; the
+    coverage job, after it, combines every shard's data and applies the floor."""
+    jobs = _ci_jobs()
+    core, cov = jobs["core"], jobs["coverage"]
+    shards = re.search(r"^        shard: \[([\d, ]+)\]$", core, flags=re.M)
+    assert shards, core
+    numbers = [int(n) for n in shards.group(1).split(",")]
+    count = len(numbers)
+    assert numbers == list(range(1, count + 1)) and count > 1, numbers
+    commands = _ci_run_commands(core)
+    assert f"python tools/ci_shard.py ${{{{ matrix.shard }}}} {count} > shard-files.txt" in commands
+    run = _pytest_runs(core)
+    assert len(run) == 1 and run[0].endswith(" @shard-files.txt") and " --cov " in run[0], run
+    assert "mv .coverage coverage-shard-${{ matrix.shard }}.dat" in commands
+    assert "name: coverage-shard-${{ matrix.shard }}" in core
+    assert "path: coverage-shard-${{ matrix.shard }}.dat" in core
+    assert "if-no-files-found: error" in core
+    assert "pattern: coverage-shard-*" in cov and "path: coverage-data" in cov
+    assert re.search(r"^    needs: core$", cov, flags=re.M), cov
+    combine = [c for c in _ci_run_commands(cov) if c.startswith("python -m coverage combine ")]
+    assert combine == ["python -m coverage combine " + " ".join(
+        f"coverage-data/coverage-shard-{n}.dat" for n in numbers)], combine
+    assert "python -m coverage report --skip-covered --fail-under=82" in _ci_run_commands(cov)
+    assert "--cov-fail-under" not in _yaml_code(_CI)
 
 
 def test_ci_runs_on_a_push_to_main_or_a_release_branch_and_on_every_pull_request():
@@ -472,7 +516,6 @@ def test_the_package_metadata_is_valid_and_ships_its_assets():
     package-data names every file the package reads from beside its modules (the theme's
     icons): a wheel holds only what [tool.setuptools] names. Checked with setuptools' own
     validator, so no build is needed."""
-    import fnmatch
     import warnings
 
     pytest.importorskip("setuptools")
@@ -487,19 +530,72 @@ def test_the_package_metadata_is_valid_and_ships_its_assets():
     on_disk = {".".join(d.relative_to(_ROOT).parts) for d in [pkg_root, *pkg_root.rglob("*")]
                if (d / "__init__.py").is_file()}
     assert set(tool["packages"]) == on_disk
-    data = tool.get("package-data", {})
-    missing = []
-    for f in pkg_root.rglob("*"):
-        if not f.is_file() or f.suffix in (".py", ".pyc") or "__pycache__" in f.parts:
-            continue
-        owner = f.parent
-        while not (owner / "__init__.py").is_file():
-            owner = owner.parent
-        rel = f.relative_to(owner).as_posix()
-        if not any(fnmatch.fnmatch(rel, g) for g in data.get(".".join(
-                owner.relative_to(_ROOT).parts), [])):
-            missing.append(f.relative_to(_ROOT).as_posix())
-    assert not missing, f"not in [tool.setuptools.package-data], so not in a wheel: {missing}"
+    missing = not_in_a_wheel(pathlib.Path(_ROOT))
+    assert not missing, f"not in [tool.setuptools], so not in a wheel: {missing}"
+
+
+def wheel_files(root: pathlib.Path) -> set[str]:
+    """The non-Python files a wheel built from `root` carries, as setuptools expands
+    `[tool.setuptools]`: `build_py.find_data_files` for package-data, the data-files table's
+    own expansion for data-files (root-relative, '/')."""
+    import warnings
+
+    from setuptools.config.pyprojecttoml import apply_configuration
+    from setuptools.dist import Distribution
+    here = os.getcwd()
+    os.chdir(root)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")           # "[tool.setuptools] is still beta"
+            dist = apply_configuration(Distribution(), "pyproject.toml")
+        dist.include_package_data = False
+        cmd = dist.get_command_obj("build_py")
+        cmd.ensure_finalized()
+        cmd.manifest_files = {}
+        found = {f for p in cmd.packages for f in cmd.find_data_files(p, cmd.get_package_dir(p))}
+        found |= {f for _target, files in dist.data_files or [] for f in files}
+    finally:
+        os.chdir(here)
+    return {pathlib.PurePath(f).as_posix() for f in found}
+
+
+def not_in_a_wheel(root: pathlib.Path) -> list[str]:
+    """The files under the package (not Python) and under each subfolder of data/ the
+    data-files table installs from (a subfolder's included) that a wheel built from `root`
+    would not carry."""
+    import tomllib
+    table = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    folders = {f for ps in table["tool"]["setuptools"]["data-files"].values() for p in ps
+               if (f := pathlib.PurePosixPath(p).parent.as_posix()).startswith("data/")}
+    candidates = [f for f in (root / "swi3s_studio").rglob("*") if f.is_file()
+                  and f.suffix not in (".py", ".pyc") and "__pycache__" not in f.parts]
+    candidates += [f for d in folders for f in (root / d).rglob("*") if f.is_file()]
+    shipped = wheel_files(root)
+    return sorted(r for f in candidates if (r := f.relative_to(root).as_posix()) not in shipped)
+
+
+# Planted files: where each lies, and whether a wheel carries it.
+_PLANTED = {"swi3s_studio/ui/assets/sub/x.svg": False, "swi3s_studio/ui/assets/.hidden.svg": False,
+            "swi3s_studio/ui/x.svg": False, "data/regmaps/second_amp.json": False,
+            "data/demos/extra.swi3s": False}
+
+
+@pytest.mark.parametrize("planted", _PLANTED)
+def test_the_package_data_check_agrees_with_setuptools(tmp_path, planted):
+    """A file planted in a copy of the tree is reported exactly when setuptools would leave it
+    out of the wheel."""
+    import shutil
+    pytest.importorskip("setuptools")
+    for rel in ("pyproject.toml", "LICENSE.md", "README.md", "docs/USER_GUIDE.md"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(pathlib.Path(_ROOT, rel), tmp_path / rel)
+    for rel in ("swi3s_studio", "data"):
+        shutil.copytree(pathlib.Path(_ROOT, rel), tmp_path / rel,
+                        ignore=shutil.ignore_patterns("__pycache__", "licenses"))
+    (tmp_path / planted).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / planted).write_text("x", encoding="utf-8")
+    assert (planted in wheel_files(tmp_path)) == _PLANTED[planted]
+    assert not_in_a_wheel(tmp_path) == ([] if _PLANTED[planted] else [planted])
 
 
 def test_ci_runs_the_baselines_mypy_and_compares():
@@ -551,15 +647,18 @@ def test_a_dev_install_names_no_package_of_its_own():
 def test_ci_and_the_setup_scripts_install_the_dev_requirements():
     """One list of what testing needs: requirements-dev.txt carries the runtime set and the
     tools, every CI job installs it rather than naming packages of its own, and the setup
-    scripts install it."""
+    scripts install it. The one exception is the package job's psutil for the smoke tool's
+    interpreter, at requirements.txt's pin, once."""
     lines = [ln.split("#", 1)[0].strip() for ln in _read("requirements-dev.txt").splitlines()]
     names = {re.split(r"[<>=!~ ]", ln, maxsplit=1)[0].lower() for ln in lines if ln}
     assert "-r requirements.txt" in lines
     assert {"pytest", "pytest-cov", "ruff", "mypy"} <= names, names
-    installs = [c for c in _ci_run_commands(_yaml_code(_CI))
-                if "pip install" in c and "--upgrade pip" not in c
+    commands = _ci_run_commands(_yaml_code(_CI))
+    assert commands.count(_SMOKE_TOOL_SETUP) == 1, commands
+    installs = [c for c in commands
+                if "pip install" in c and "--upgrade pip" not in c and c != _SMOKE_TOOL_SETUP
                 and c.split("#", 1)[0].split()[4:] != ["./native"]]      # the core alone
-    assert len(installs) == 4, installs            # core, platform, perf, lint
+    assert len(installs) == 5, installs            # core, platform, perf, lint, coverage
     assert all(_install_arguments(c) in _DEV_INSTALL_ARGUMENTS for c in installs), installs
     for script in ("tools/setup_dev.sh", "tools/setup_dev.ps1"):
         assert "pip install -r requirements-dev.txt" in _read(script), script
@@ -568,16 +667,15 @@ def test_ci_and_the_setup_scripts_install_the_dev_requirements():
 def test_the_ratchet_reads_no_site_packages(monkeypatch):
     """mypy reads no installed package, so its count depends on the source and mypy's own
     version only, and the fingerprint records exactly that."""
-    import subprocess
     m = _load_tool("mypy_gate.py")
     seen = []
 
     def fake_run(cmd, **kw):
         seen.append(cmd)
         if "--version" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "mypy 9.9.9 (compiled: yes)\n", "")
-        return subprocess.CompletedProcess(cmd, 0, "Success: no issues found\n", "")
-    monkeypatch.setattr(m.subprocess, "run", fake_run)
+            return _child(cmd, 0, "mypy 9.9.9 (compiled: yes)\n")
+        return _child(cmd, 0, "Success: no issues found\n")
+    monkeypatch.setattr(m.proctree, "run", fake_run)
     m._run_mypy()
     assert all("--no-site-packages" in c for c in seen), seen
     assert m._env_fingerprint() == {"mypy": "9.9.9", "site_packages": "not read"}
@@ -586,14 +684,13 @@ def test_the_ratchet_reads_no_site_packages(monkeypatch):
 
 def test_mypy_runs_with_a_utf8_environment(monkeypatch):
     """Its output is read as UTF-8, so the child is told to write it."""
-    import subprocess
     m = _load_tool("mypy_gate.py")
     envs = []
 
     def fake_run(cmd, **kw):
         envs.append(kw.get("env"))
-        return subprocess.CompletedProcess(cmd, 0, "Success: no issues found\n", "")
-    monkeypatch.setattr(m.subprocess, "run", fake_run)
+        return _child(cmd, 0, "Success: no issues found\n")
+    monkeypatch.setattr(m.proctree, "run", fake_run)
     m._run_mypy()
     assert envs and all(e and e.get("PYTHONUTF8") == "1" for e in envs), envs
 
@@ -609,7 +706,8 @@ def test_mypy_runs_with_a_utf8_environment(monkeypatch):
 
 _GATE_CHECKS = ("check_native", "check_pytest", "check_suite", "check_native_coverage",
                 "check_tool", "check_mypy", "check_leaks", "check_screenshots",
-                "check_native_cpp", "check_diagram_cover", "check_mypy_typed")
+                "check_native_cpp", "check_diagram_cover", "check_mypy_typed",
+                "check_exception_paths")
 
 
 def _load_tool(filename: str):
@@ -621,16 +719,24 @@ def _load_tool(filename: str):
     return mod
 
 
+def _child(cmd, code=0, out="", err="", timed_out=False):
+    """What tools/proctree.py's run returns for a child `cmd` that ended with `code`."""
+    tools = os.path.join(_ROOT, "tools")
+    if tools not in sys.path:
+        sys.path.append(tools)
+    import proctree
+    return proctree.Run(list(cmd), code, out, err, timed_out)
+
+
 def _stubbed_gate(stub=None):
-    """tools/gate.py with every check in `_GATE_CHECKS` replaced and both outcome lists
-    empty. `stub(g, name)` returns the replacement for check `name`; by default a check does
-    nothing."""
+    """tools/gate.py with every check in `_GATE_CHECKS` replaced. `stub(g, name)` returns the
+    replacement for check `name`, and a replacement that returns None passes; by default a
+    check does nothing and passes."""
     g = _load_tool("gate.py")
     for name in _GATE_CHECKS:
         assert hasattr(g, name), f"gate.py no longer defines {name} — update this test"
-        setattr(g, name, stub(g, name) if stub else (lambda *a, **k: None))
-    g._FAILED[:] = []
-    g._NOT_RUN[:] = []
+        fn = stub(g, name) if stub else (lambda *a, **k: None)
+        setattr(g, name, lambda *a, _fn=fn, **k: _fn(*a, **k) or g.Result(g.Outcome.PASS))
     return g
 
 
@@ -644,15 +750,15 @@ def _gate_main(g, argv):
         sys.argv = saved
 
 
-def _run_gate(failed=(), not_run=(), argv=("tools/gate.py",)):
-    """Run gate.main() with every check stubbed out and the outcome seeded.
-
-    Seeding the two lists the checks would have appended to isolates the aggregation from
-    the checks themselves.
-    """
+def _run_gate(results=(), argv=("tools/gate.py",)):
+    """gate.main() on `argv` with every check passing but those in `results`, (name in
+    `_CHECKS`, Outcome member name, notes) triples, each of which ends as given: the
+    aggregation, apart from the checks themselves."""
     g = _stubbed_gate()
-    g._FAILED[:] = list(failed)
-    g._NOT_RUN[:] = list(not_run)
+    for name, got, notes in results:
+        _check, stages, quick = g._CHECKS[name]
+        g._CHECKS[name] = (lambda got=got, notes=notes: g.Result(g.Outcome[got], list(notes)),
+                           stages, quick)
     return _gate_main(g, argv)
 
 
@@ -663,7 +769,7 @@ def test_the_gate_exits_zero_only_when_nothing_failed():
 def test_the_gate_exits_nonzero_when_a_check_failed():
     """A failed check makes main() return nonzero: "Exit 0 is the gate" (docs/DEVELOPMENT.md,
     the release checklist)."""
-    assert _run_gate(failed=["pytest not-perf"]) == 1, \
+    assert _run_gate([("suite", "FAIL", ["suite (1 files)"])]) == 1, \
         "a failed check must make the gate exit nonzero"
 
 
@@ -676,7 +782,7 @@ def test_the_gate_reports_every_failure_so_one_cannot_hide_the_rest(capsys):
         def failing(*a, **k):
             label = name if not a else f"{name}:{a[0]}"
             ran.append(label)
-            g._FAILED.append(label)
+            return g.Result(g.Outcome.FAIL, [label])
         return failing
 
     g = _stubbed_gate(failing_check)
@@ -687,34 +793,43 @@ def test_the_gate_reports_every_failure_so_one_cannot_hide_the_rest(capsys):
     # the stage ran exactly once and nothing outside it ran.
     assert len(set(ran)) == len(ran) == len(expected) > 3, (ran, expected)
     assert rc == 1
-    assert f"FAIL ({len(ran)})" in out, out
-    for name in ran:
-        assert f"    - {name}\n" in out, f"{name} missing from the summary:\n{out}"
+    # The advisory check's failure is a note under ADVISORY, not one of the failures.
+    assert f"FAIL ({len(expected) - len(g._ADVISORY & set(expected))})" in out, out
+    for label in ran:
+        assert re.search(rf"^    - (\S+: )?{re.escape(label)}$", out, re.M), \
+            f"{label} missing from the summary:\n{out}"
 
 
 def test_a_not_run_check_is_named_and_does_not_by_itself_fail(capsys):
-    """NOT RUN HERE is a third outcome: it must be printed (never silently dropped), and it
-    is not a failure — the reader decides what unrun coverage means for a tag."""
-    rc = _run_gate(not_run=["mypy ratchet (environment differs from the baseline)"])
+    """A part of a check not run here is printed under NOT RUN HERE (never silently dropped)
+    and does not fail the gate; a check that compared nothing is printed under NO RESULT and
+    makes the gate exit 3, neither green nor red."""
+    rc = _run_gate([("leaks", "PASS", ["leak scan: site-specific patterns not run"])])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "NOT RUN HERE (1)" in out, out
-    assert "mypy ratchet" in out
+    assert "NOT RUN HERE (1)" in out and "site-specific patterns not run" in out, out
+    rc = _run_gate([("mypy", "NO_RESULT", ["mypy ratchet: not comparable"])])
+    out = capsys.readouterr().out
+    assert rc == 3
+    assert "NO RESULT (1)" in out and "mypy ratchet: not comparable" in out, out
 
 
 def test_an_unrun_check_never_masks_a_real_failure(capsys):
     """Both sections must appear together. A run that skipped a check AND failed another
     must not report only the skip."""
-    rc = _run_gate(failed=["pytest perf"], not_run=["leak scan: site-specific patterns"])
+    rc = _run_gate([("perf", "FAIL", ["pytest perf: tests failed (exit 1)"]),
+                    ("leaks", "PASS", ["leak scan: site-specific patterns not run"]),
+                    ("mypy", "NO_RESULT", ["mypy ratchet: not comparable"])])
     out = capsys.readouterr().out
     assert rc == 1
-    assert "NOT RUN HERE (1)" in out and "FAIL (1)" in out, out
+    assert "NOT RUN HERE (1)" in out and "NO RESULT (1)" in out and "FAIL (1)" in out, out
 
 
 def test_quick_mode_still_cannot_pass_with_a_failure(capsys):
     """--quick drops the perf ceilings, which is why it says so in the summary —
     but it must not soften the verdict on what it DID run."""
-    rc = _run_gate(failed=["ruff"], argv=("tools/gate.py", "--quick"))
+    rc = _run_gate([("ruff", "FAIL", ["ruff: found a problem (exit 1)"])],
+                   argv=("tools/gate.py", "--quick"))
     assert rc == 1
     assert "FAIL (1)" in capsys.readouterr().out
 
@@ -978,30 +1093,37 @@ def _released_notes(root) -> set[str]:
     """The versions whose notes the checkout at `root` must hold: 3.0.17, and every v3.x.y tag
     from 3.0.17 on that is in HEAD's history (`git tag --merged HEAD`) and whose own tree
     carries docs/releases/<tag>.md. A tag on another branch, or on a commit without its notes
-    (one made before the release commit), adds none; without git, only 3.0.17."""
+    (one made before the release commit), adds none. A git that fails raises."""
     import re as _re
     import subprocess
-    try:
-        tags = subprocess.run(["git", "tag", "--merged", "HEAD", "-l", "v*"], cwd=root,
-                              capture_output=True, text=True).stdout.split()
-        tags = [t for t in tags if _re.fullmatch(r"v3\.\d+\.\d+", t)
-                and tuple(map(int, t[1:].split("."))) >= (3, 0, 17)]
-        carried = subprocess.run(["git", "cat-file", "--batch-check"], cwd=root,
-                                 input="".join(f"{t}:docs/releases/{t}.md\n" for t in tags),
-                                 capture_output=True, text=True).stdout.splitlines()
-    except FileNotFoundError:
-        tags, carried = [], []
+    tags = subprocess.run(["git", "tag", "--merged", "HEAD", "-l", "v*"], cwd=root, check=True,
+                          capture_output=True, text=True).stdout.split()
+    tags = [t for t in tags if _re.fullmatch(r"v3\.\d+\.\d+", t)
+            and tuple(map(int, t[1:].split("."))) >= (3, 0, 17)]
+    carried = subprocess.run(["git", "cat-file", "--batch-check"], cwd=root, check=True,
+                             input="".join(f"{t}:docs/releases/{t}.md\n" for t in tags),
+                             capture_output=True, text=True).stdout.splitlines()
     return {"3.0.17"} | {t[1:] for t, line in zip(tags, carried)
                          if not line.endswith(" missing")}
 
 
+def _notes_present() -> set[str]:
+    import re as _re
+    notes = os.listdir(os.path.join(_ROOT, "docs", "releases"))
+    return {m.group(1) for n in notes if (m := _re.fullmatch(r"v(\d+\.\d+\.\d+)\.md", n))}
+
+
+def test_the_first_v3_release_kept_its_notes():
+    """docs/releases/v3.0.17.md is required in every tree, a checkout or not."""
+    assert "3.0.17" in _notes_present()
+
+
+@needs_checkout
 def test_every_released_version_kept_its_notes():
     """The directory accumulates. A release whose notes vanished cannot be re-described, and
     the publish tool would refuse to rebuild its tree. Every version `_released_notes` names
     for the checkout has its docs/releases/v<version>.md."""
-    import re as _re
-    notes = os.listdir(os.path.join(_ROOT, "docs", "releases"))
-    have = {m.group(1) for n in notes if (m := _re.fullmatch(r"v(\d+\.\d+\.\d+)\.md", n))}
+    have = _notes_present()
     missing = sorted(_released_notes(_ROOT) - have)
     assert not missing, f"docs/releases lost the notes of {missing}; present: {sorted(have)}"
 
@@ -1181,6 +1303,32 @@ def test_only_refuses_an_unknown_or_missing_check_with_a_usage_error(only, messa
     assert not ran
 
 
+@pytest.mark.parametrize("args,accepted", [
+    (["--only", "exception-paths", "--base", "v3.3.0"], True),
+    (["--base", "v3.3.0", "--only", "suite,exception-paths"], True),
+    (["--release", "--base", "v3.3.0"], True),
+    (["--only", "exception-paths", "--base"], False),
+    (["--only", "exception-paths", "--base", "--verbose"], False),
+    (["--base", "v3.3.0"], False),
+    (["--release", "--on-guest", "--base", "v3.3.0"], False),
+    (["--only", "suite", "--base", "v3.3.0"], False)])
+def test_base_goes_with_the_exception_paths_check_and_reaches_it(args, accepted, monkeypatch):
+    """`--base REF` sets the exception-paths check's base, so it is refused (exit 2) where that
+    check does not run, or with no revision; where it runs, the tool is given it."""
+    g = _load_tool("gate.py")
+    assert (g._bad_arguments(["tools/gate.py", *args]) is None) == accepted
+    if not accepted:
+        return
+    cmds = []
+    monkeypatch.setattr(g, "_run", lambda cmd, *a, **k: cmds.append(cmd) or
+                        g.proctree.Run(cmd, 0, "", "", False))
+    for name in _GATE_CHECKS:
+        if name != "check_exception_paths":
+            monkeypatch.setattr(g, name, lambda *a, **k: g.Result(g.Outcome.PASS))
+    _gate_main(g, ["tools/gate.py", *args])
+    assert [c[c.index("--base") + 1:] for c in cmds] == [["v3.3.0"]]
+
+
 def _ran_in(argv):
     """The checks main() runs for `argv`, by the label each passes (check_pytest by its
     marker), with every check stubbed."""
@@ -1214,23 +1362,24 @@ def test_each_stage_runs_its_own_checks():
     """docs/TESTING.md §1.1: the commit gate runs everything once, in parallel; a guest runs
     no lint or type check (the same on every platform); only the release gate adds the
     single-process run, the native coverage and, on the development machine, the diagram
-    cover check."""
+    cover check and the exception-paths check."""
     commit = _ran_in(["tools/gate.py"])
     guest = _ran_in(["tools/gate.py", "--guest"])
     release = _ran_in(["tools/gate.py", "--release"])
-    assert "check_pytest:not perf" not in commit and "check_pytest:perf" in commit
+    assert "check_pytest:gui and not perf" not in commit and "check_pytest:perf" in commit
     assert {"check_tool:ruff", "check_mypy"} <= set(commit)
     assert "check_diagram_cover" not in commit
-    assert not {"check_tool:ruff", "check_mypy", "check_pytest:not perf",
+    assert not {"check_tool:ruff", "check_mypy", "check_pytest:gui and not perf",
                 "check_diagram_cover"} & set(guest)
     assert {"check_native", "check_suite", "check_pytest:perf", "check_leaks",
             "check_screenshots"} <= set(guest)
-    assert set(release) == set(commit) | {"check_pytest:not perf", "check_native_coverage",
-                                          "check_diagram_cover"}
+    assert "check_exception_paths" not in commit
+    assert set(release) == set(commit) | {"check_pytest:gui and not perf", "check_native_coverage",
+                                          "check_diagram_cover", "check_exception_paths"}
     on_guest = _ran_in(["tools/gate.py", "--release", "--on-guest"])
     assert set(on_guest) == set(commit), \
-        "a guest leaves the single-process run, the native coverage and the diagram cover " \
-        "check to the development machine"
+        "a guest leaves the single-process run, the native coverage, the diagram cover and " \
+        "the exception-paths check to the development machine"
 
 
 def test_a_stage_over_its_budget_is_named_but_does_not_fail(capsys, monkeypatch):
@@ -1280,28 +1429,26 @@ def test_each_suite_process_has_its_own_pytest_basetemp_removed_at_the_end(monke
     """Every pytest the suite check spawns gets a distinct `--basetemp` under one per-run
     directory, and that directory is gone when the check returns, so concurrent processes
     never share (and prune) one temporary root."""
-    import subprocess
     g = _load_tool("gate.py")
-    g._FAILED[:] = []
     files = [f"tests/test_fake_{i}.py" for i in range(6)]
     monkeypatch.setattr(g, "_suite_files", lambda guest: [(f, "not perf") for f in files])
     monkeypatch.setattr(g, "_write_durations", lambda *a, **k: None)
     monkeypatch.setattr(g, "_workers", lambda: 4)
     seen, existed = [], []
 
-    def fake(cmd, timeout):
+    def fake(cmd, **kw):
         base = cmd[cmd.index("--basetemp") + 1]
         os.makedirs(base)
         seen.append(base)
         existed.append(os.path.isdir(os.path.dirname(base)))
-        return subprocess.CompletedProcess(cmd, 0, "1 passed", "")
+        return _child(cmd, 0, "1 passed")
 
-    monkeypatch.setattr(g, "_run_bounded", fake)
-    g.check_suite()
+    monkeypatch.setattr(g.proctree, "run", fake)
+    result = g.check_suite()
     assert len(seen) == len(files) and len(set(seen)) == len(files), seen
     assert len({os.path.dirname(b) for b in seen}) == 1 and all(existed)
     assert not os.path.exists(os.path.dirname(seen[0])), "the per-run directory is removed"
-    assert g._FAILED == []
+    assert result.outcome is g.Outcome.PASS, result
 
 
 @pytest.mark.parametrize("statuses, failed", [
@@ -1313,35 +1460,32 @@ def test_a_suite_run_in_which_no_test_ran_is_a_failure(monkeypatch, statuses, fa
     """pytest exits 5 for a file whose `-m` expression selects nothing, which is no failure
     for that file; a run in which every file did so, or in which there was no file, ran no
     test and fails."""
-    import subprocess
     g = _load_tool("gate.py")
-    g._FAILED[:] = []
     monkeypatch.setattr(g, "_suite_files", lambda guest: [
         (f"tests/test_fake_{i}.py", "not perf") for i in range(len(statuses))])
     monkeypatch.setattr(g, "_write_durations", lambda *a, **k: None)
     monkeypatch.setattr(g, "_workers", lambda: 1)
     codes = iter(statuses)
-    monkeypatch.setattr(g, "_run_bounded", lambda cmd, timeout: subprocess.CompletedProcess(
-        cmd, (rc := next(codes)), "1 passed" if rc == 0 else "no tests ran", ""))
-    g.check_suite()
-    assert bool(g._FAILED) == failed, g._FAILED
-    assert not failed or "no test ran" in g._FAILED[0], g._FAILED
+    monkeypatch.setattr(g.proctree, "run", lambda cmd, **kw: _child(
+        cmd, (rc := next(codes)), "1 passed" if rc == 0 else "no tests ran"))
+    result = g.check_suite()
+    assert (result.outcome is g.Outcome.FAIL) == failed, result
+    assert result.outcome in (g.Outcome.PASS, g.Outcome.FAIL), result
+    assert not failed or "no test ran" in result.notes[0], result
 
 
 def test_the_ratchet_reads_plain_output_and_refuses_output_it_cannot_read(monkeypatch):
     # With FORCE_COLOR set, mypy colours even a pipe and no error line parses. The run asks
     # for plain output with the colour variables removed, and a failing run with nothing
     # read is refused.
-    import subprocess
     m = _load_tool("mypy_gate.py")
     seen = {}
 
     def fake_run(cmd, **kw):
         seen["cmd"], seen["env"] = cmd, kw.get("env") or {}
-        return subprocess.CompletedProcess(
-            cmd, 1, "\x1b[1mswi3s_studio/x.py:1: \x1b[31merror:\x1b[m nope\n", "")
+        return _child(cmd, 1, "\x1b[1mswi3s_studio/x.py:1: \x1b[31merror:\x1b[m nope\n")
     monkeypatch.setenv("FORCE_COLOR", "3")
-    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    monkeypatch.setattr(m.proctree, "run", fake_run)
     with pytest.raises(SystemExit) as exc:
         m._run_mypy()
     assert exc.value.code == 2
@@ -1351,9 +1495,8 @@ def test_the_ratchet_reads_plain_output_and_refuses_output_it_cannot_read(monkey
 # --- the native probe asserts WHICH swi3score it imported ---------------------------------
 
 def _check_native_with_probe(monkeypatch, core_path, windows):
-    """Run gate.check_native with the build stubbed green and the probe reporting
+    """The notes of gate.check_native with the build stubbed green and the probe reporting
     `core_path` as swi3score.__file__, at the ABI session.py requires."""
-    import subprocess
     g = _load_tool("gate.py")
     src = _read(os.path.join("swi3s_studio", "session.py"))
     want = re.search(r"_REQUIRED_SCORE_ABI\s*=\s*(\d+)", src).group(1)
@@ -1362,17 +1505,16 @@ def _check_native_with_probe(monkeypatch, core_path, windows):
     def fake_run(cmd, **kw):
         calls.append(cmd)
         out = "" if len(calls) == 1 else f"{want}\n9.9.9\n{core_path}\n"
-        return subprocess.CompletedProcess(cmd, 0, out, "")
+        return _child(cmd, 0, out)
     monkeypatch.setattr(g, "_run", fake_run)
     monkeypatch.setattr(g, "_WINDOWS", windows)
-    g._FAILED[:] = []
-    g.check_native()
-    return list(g._FAILED)
+    result = g.check_native()
+    assert result.outcome is (g.Outcome.FAIL if result.notes else g.Outcome.PASS), result
+    return result.notes
 
 
 def test_the_gate_builds_the_core_without_the_callers_build_overrides(monkeypatch):
     """$SWI3S_NATIVE_OUT and $SWI3S_NATIVE_FLAGS never reach the gate's build of the core."""
-    import subprocess
     g = _load_tool("gate.py")
     monkeypatch.setenv("SWI3S_NATIVE_OUT", "/elsewhere/swi3score.so")
     monkeypatch.setenv("SWI3S_NATIVE_FLAGS", "-O1 -fprofile-instr-generate")
@@ -1380,11 +1522,9 @@ def test_the_gate_builds_the_core_without_the_callers_build_overrides(monkeypatc
 
     def fake_run(cmd, **kw):
         envs.append(kw.get("env"))
-        return subprocess.CompletedProcess(cmd, 1, "", "")
+        return _child(cmd, 1)
     monkeypatch.setattr(g, "_run", fake_run)
-    g._FAILED[:] = []
-    g._NOT_RUN[:] = []
-    g.check_native()
+    assert g.check_native().outcome is g.Outcome.ERROR
     assert envs and envs[0] is not None
     assert not {"SWI3S_NATIVE_OUT", "SWI3S_NATIVE_FLAGS"} & set(envs[0])
     assert envs[0]["PYTHON"] == sys.executable
@@ -1413,19 +1553,19 @@ def test_the_native_probe_requires_the_core_built_beside_the_checkout(monkeypatc
 # --- an empty pattern file, a mypy run that stopped early, check 5's file count, check 6's core
 
 def _check_leaks_with_output(monkeypatch, stdout, returncode=0, patterns="/some/patterns.txt"):
-    """Run gate.check_leaks with the scan reporting `stdout`; (FAILED, NOT_RUN) after it."""
-    import subprocess
+    """gate.check_leaks with the scan reporting `stdout`, as (the notes of a failure, the
+    parts not run)."""
     g = _load_tool("gate.py")
-    monkeypatch.setattr(g, "_run", lambda cmd, **kw: subprocess.CompletedProcess(
-        cmd, returncode, stdout, ""))
+    monkeypatch.setattr(g, "_run", lambda cmd, **kw: _child(cmd, returncode, stdout))
     if patterns is None:
         monkeypatch.delenv("SWI3S_LEAK_PATTERNS", raising=False)
     else:
         monkeypatch.setenv("SWI3S_LEAK_PATTERNS", patterns)
-    g._FAILED[:] = []
-    g._NOT_RUN[:] = []
-    g.check_leaks()
-    return list(g._FAILED), list(g._NOT_RUN)
+    result = g.check_leaks()
+    if result.outcome is g.Outcome.PASS:
+        return [], result.notes
+    assert result.outcome is g.Outcome.FAIL, result
+    return result.notes, []
 
 
 def test_a_pattern_file_with_no_patterns_is_not_run_not_clean(monkeypatch):
@@ -1444,12 +1584,10 @@ def test_a_pattern_file_with_no_patterns_is_not_run_not_clean(monkeypatch):
 def test_the_ratchet_refuses_a_run_that_stopped_before_checking_the_tree(monkeypatch):
     """A blocking error makes mypy print one error line and stop; that one line is not a
     count of the tree, so the run is exit 2 whatever the baseline holds for that file."""
-    import subprocess
     m = _load_tool("mypy_gate.py")
     out = ("swi3s_studio/ui/main_window.py:1: error: Invalid syntax  [syntax]\n"
            "Found 1 error in 1 file (errors prevented further checking)\n")
-    monkeypatch.setattr(m.subprocess, "run",
-                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, out, ""))
+    monkeypatch.setattr(m.proctree, "run", lambda cmd, **kw: _child(cmd, 2, out))
     with pytest.raises(SystemExit) as exc:
         m._run_mypy_on("linux")
     assert exc.value.code == 2
@@ -1472,42 +1610,21 @@ def test_the_publish_leak_check_fails_a_scan_that_read_fewer_files_than_ship(
         "the leak scan read 3 of the 4 files in the assembled tree; every file in it ships"]
 
 
-class _FakePopen:
-    """A pytest child that reports `out` and `code`, or hangs past the timeout."""
-    killed: list = []
-
-    def __init__(self, out="", code=0, hang=False):
-        self.out, self.returncode, self.hang, self.pid = out, code, hang, 4242
-
-    def communicate(self, timeout=None):
-        if self.hang and not _FakePopen.killed:
-            import subprocess
-            raise subprocess.TimeoutExpired("pytest", timeout)
-        return self.out, ""
-
-    def kill(self):
-        pass
-
-
 def test_check_6_names_the_failing_tests_and_bounds_the_suite(tmp_path, monkeypatch, capsys):
     pt = _load_tool("publish_tree.py")
     out = "x\nFAILED tests/test_a.py::test_one - boom\nERROR tests/test_b.py\n2 failed in 1s\n"
-    _FakePopen.killed = []
-    monkeypatch.setattr(pt, "_kill_tree", lambda p: _FakePopen.killed.append(p))
 
-    monkeypatch.setattr(pt.subprocess, "Popen", lambda cmd, **kw: _FakePopen(out, 1))
+    def suite(out="", code=0, timed_out=False):
+        return lambda cmd, **kw: pt.proctree.Run(cmd, code, out, "", timed_out)
+
+    monkeypatch.setattr(pt.proctree, "run", suite(out, 1))
     got = pt.run_assembled_suite(str(tmp_path), {}, timeout=5)
     shown = capsys.readouterr().out
     assert got and "FAILED" in got[0]
     assert "FAILED tests/test_a.py::test_one" in shown and "ERROR tests/test_b.py" in shown
-    assert not _FakePopen.killed
-
-    monkeypatch.setattr(pt.subprocess, "Popen", lambda cmd, **kw: _FakePopen(hang=True))
+    monkeypatch.setattr(pt.proctree, "run", suite(timed_out=True))
     assert "did not finish within 5 s" in pt.run_assembled_suite(str(tmp_path), {}, timeout=5)[0]
-    assert len(_FakePopen.killed) == 1
-
-    monkeypatch.setattr(pt.subprocess, "Popen",
-                        lambda cmd, **kw: _FakePopen("1 passed\n", 0))
+    monkeypatch.setattr(pt.proctree, "run", suite("1 passed\n", 0))
     assert pt.run_assembled_suite(str(tmp_path), {}) == []
 
 
@@ -1536,19 +1653,7 @@ def test_check_6_timeout_kills_the_processes_the_suite_started(tmp_path, monkeyp
         "    p = subprocess.Popen(['sleep', '120'])\n"
         f"    open({str(pidfile)!r}, 'w').write(str(p.pid))\n"
         "    time.sleep(120)\n", encoding="utf-8")
-    real_popen = pt.subprocess.Popen
-
-    class _AfterStart(real_popen):
-        """communicate() waits for the suite to start its child before the time limit runs."""
-        def communicate(self, input=None, timeout=None):
-            deadline = time.monotonic() + 120
-            while not pidfile.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            time.sleep(0.2)
-            return super().communicate(input, timeout=2)
-
-    monkeypatch.setattr(pt.subprocess, "Popen", _AfterStart)
-    got = pt.run_assembled_suite(str(tmp_path), dict(os.environ), timeout=2)
+    got = pt.run_assembled_suite(str(tmp_path), dict(os.environ), timeout=10)
     assert "did not finish" in got[0]
     pid = int(pidfile.read_text(encoding="utf-8"))
     for _ in range(50):
@@ -1556,6 +1661,7 @@ def test_check_6_timeout_kills_the_processes_the_suite_started(tmp_path, monkeyp
             return
         time.sleep(0.1)
     os.kill(pid, 9)
+    raise AssertionError(f"the suite's child {pid} outlived the timed-out suite")
     raise AssertionError("the suite's child process outlived the timeout")
 
 
@@ -1576,7 +1682,6 @@ def test_check_6_compiles_the_core_from_the_assembled_trees_own_sources(tmp_path
     work directory outside it, never copied from beside this checkout, with no
     $SWI3S_NATIVE_OUT or $SWI3S_NATIVE_FLAGS from the caller; a failed build is a problem,
     not a fallback."""
-    import subprocess
     pt = _load_tool("publish_tree.py")
     monkeypatch.setattr(pt, "_WINDOWS", False)
     monkeypatch.setenv("SWI3S_NATIVE_OUT", str(tmp_path / "elsewhere.so"))
@@ -1595,15 +1700,15 @@ def test_check_6_compiles_the_core_from_the_assembled_trees_own_sources(tmp_path
         script = pathlib.Path(cmd[-1])
         assert script.read_text(encoding="utf-8") == "# published rev\n"
         (script.parent.parent / "swi3score.cpython-312-test.so").write_bytes(b"core")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-    monkeypatch.setattr(pt.subprocess, "run", fake_build)
+        return pt.proctree.Run(cmd, 0, "", "", False)
+    monkeypatch.setattr(pt.proctree, "run", fake_build)
     lib, problem = pt.build_core(str(dest), str(work))
     assert problem is None and os.listdir(lib) == ["swi3score.cpython-312-test.so"]
     assert str(work) in calls[0][-1] and str(dest) not in calls[0][-1]
     assert sorted(p.name for p in dest.rglob("*")) == ["build_local.sh", "native"]
 
-    monkeypatch.setattr(pt.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
-        cmd, 1, "", "compiler error\n"))
+    monkeypatch.setattr(pt.proctree, "run", lambda cmd, **kw: pt.proctree.Run(
+        cmd, 1, "", "compiler error\n", False))
     lib, problem = pt.build_core(str(dest), str(tmp_path / "work2"))
     assert lib is None and "did not build" in problem and "compiler error" in problem
 
@@ -1644,7 +1749,7 @@ def test_a_symlink_to_a_directory_is_counted_and_checked(tmp_path, monkeypatch):
     assert pt.check_leak_scan(str(dest)) == ["leak scan failed on the assembled tree"]
     (dest / "docs" / "internal").mkdir(parents=True)
     os.symlink("internal", dest / "docs" / "tier")
-    assert pt.check_dangling(str(dest)) == ["docs/tier"]
+    assert pt.check_dangling(str(dest), frozenset({"docs/" + "internal"})) == ["docs/tier"]
 
 
 def test_the_publish_tree_is_built_from_head_and_says_so(tmp_path, monkeypatch, isolated_git):
@@ -1713,7 +1818,7 @@ def test_the_scanners_report_a_line_the_console_cannot_encode(tmp_path):
     env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
     env.pop("SWI3S_LEAK_PATTERNS", None)
     runs = [("leak_scan.py", [f"--tree={leak}"])]
-    if os.path.exists(os.path.join(_ROOT, ".git")):   # name_review reads its baseline from git
+    if IN_CHECKOUT:                          # name_review reads its baseline from git
         runs.append(("name_review.py", [f"--tree={tree}", "--baseline=HEAD"]))
     for script, args in runs:
         done = subprocess.run([sys.executable, os.path.join(_ROOT, "tools", script), *args],
@@ -1763,11 +1868,10 @@ def _abi_verdict(changed, then, now):
     return None
 
 
+@needs_checkout
 def test_a_native_change_since_the_release_moves_the_abi_past_it():
     """A core built from the last release must fail the ABI check against this tree whenever
     the native sources changed since that release's tag."""
-    if not os.path.exists(os.path.join(_ROOT, ".git")):
-        pytest.skip("not a git checkout")
     got = _abi_since_last_release(_ROOT)
     if got is None:
         pytest.skip("no release tag reachable from HEAD in this checkout")
@@ -1857,12 +1961,12 @@ _TYPED_OUT = ("swi3s_studio/a.py:3: error: x  [misc]\n"
 
 def _typed_gate(monkeypatch, outcome):
     """tools/gate.py with every check stubbed but the advisory mypy run, whose mypy process is
-    `outcome(cmd)`: a CompletedProcess to return, or an exception to raise."""
+    `outcome(cmd)`: a proctree Run to return, or an exception to raise."""
     g = _stubbed_gate(lambda g, name: getattr(g, name) if name == "check_mypy_typed"
                       else (lambda *a, **k: None))
     cmds = []
 
-    def run_bounded(cmd, timeout):
+    def run(cmd, **kw):
         cmds.append(cmd)
         r = outcome(cmd)
         if isinstance(r, BaseException):
@@ -1870,12 +1974,12 @@ def _typed_gate(monkeypatch, outcome):
         return r
 
     monkeypatch.setattr(g, "_tool", lambda name: ["mypy"])
-    monkeypatch.setattr(g, "_run_bounded", run_bounded)
+    monkeypatch.setattr(g.proctree, "run", run)
     return g, cmds
 
 
-def _proc(rc, out):
-    return subprocess.CompletedProcess(["mypy"], rc, out, "")
+def _proc(rc, out, timed_out=False):
+    return _child(["mypy"], rc, out, "", timed_out)
 
 
 def test_the_advisory_mypy_run_reports_its_count_with_the_installed_types(monkeypatch, capsys):
@@ -1893,21 +1997,24 @@ def test_the_advisory_mypy_run_reports_its_count_with_the_installed_types(monkey
 def test_the_advisory_mypy_run_cannot_fail_the_gate_and_says_when_it_could_not_run(
         monkeypatch, capsys):
     """Whatever the run does (exit 2, a blocking error, unreadable output, a timeout, a
-    crash, no mypy), the gate exits 0, nothing is listed failed or not run, and the summary
-    says the run could not run."""
+    crash, no mypy), the gate exits 0, nothing is listed failed, not run or without a result,
+    and the summary says under ADVISORY why the run has no count."""
     outcomes = {
         "exit 2": lambda cmd: _proc(2, "usage: mypy\n"),
         "blocking": lambda cmd: _proc(1, "x.py:1: error: s\nerrors prevented further checking\n"),
         "unreadable": lambda cmd: _proc(1, "something else\n"),
-        "timeout": lambda cmd: subprocess.TimeoutExpired(cmd, 600),
+        "timeout": lambda cmd: _proc(-9, "", timed_out=True),
         "crash": lambda cmd: OSError("exec format error"),
     }
     for label, outcome in outcomes.items():
         g, _ = _typed_gate(monkeypatch, outcome)
         assert _gate_main(g, ["tools/gate.py"]) == 0, label
         out = capsys.readouterr().out
-        assert "mypy with installed types: could not run" in out, (label, out)
-        assert g._FAILED == [] and g._NOT_RUN == [], label
+        advisory = out.split("ADVISORY (not part of the result):", 1)[-1]
+        why = "OSError: exec format error" if label == "crash" else \
+            "mypy with installed types: could not run"
+        assert why in advisory, (label, out)
+        assert not re.search(r"^  (FAIL|NOT RUN HERE|NO RESULT)", out, re.M), (label, out)
         assert "PASS" in out, (label, out)
     g, _ = _typed_gate(monkeypatch, lambda cmd: _proc(1, _TYPED_OUT))
     monkeypatch.setattr(g, "_tool", lambda name: None)

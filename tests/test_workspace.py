@@ -194,7 +194,8 @@ def test_gui_save_open_restores_view_prefs(monkeypatch):
         win.save_workspace()
         saved = Workspace.load(path).view
         assert saved["tx_map"] and saved["tx_persist"] and saved["grid_rows"] == 32
-        assert saved["show_clock"] is False
+        assert "show_clock" not in saved              # per Link, in its capture view
+        assert Workspace.load(path).links[0].view["capture"]["show_clock"] is False
 
         win2 = MainWindow()
         win2.open_workspace()
@@ -365,7 +366,7 @@ def test_load_reads_no_more_than_the_workspace_limit(tmp_path, monkeypatch):
     assert len(Workspace.load(str(at_limit)).links) == 1
     over = tmp_path / "over.swi3s"
     over.write_text(body + " " * (65 - len(body)), encoding="utf-8")
-    with pytest.raises(ValueError, match="too large for a workspace") as e:
+    with pytest.raises(ValueError, match="too large to read") as e:
         Workspace.load(str(over))
     assert str(over) in str(e.value)
 
@@ -388,7 +389,7 @@ def test_load_reads_an_endless_stream_no_further_than_the_limit(monkeypatch):
             asked.append(n)
             return "x" * n
     monkeypatch.setattr(workspace, "open", lambda *a, **k: Endless(), raising=False)
-    with pytest.raises(ValueError, match="too large for a workspace"):
+    with pytest.raises(ValueError, match="too large to read"):
         Workspace.load("endless")
     assert asked == [65]
 
@@ -397,7 +398,7 @@ def test_load_reads_an_endless_stream_no_further_than_the_limit(monkeypatch):
 def test_load_of_a_device_that_never_ends_raises(monkeypatch):
     from swi3s_studio import workspace
     monkeypatch.setattr(workspace, "MAX_WORKSPACE_CHARS", 64)
-    with pytest.raises(ValueError, match="too large for a workspace"):
+    with pytest.raises(ValueError, match="too large to read"):
         Workspace.load("/dev/zero")
 
 

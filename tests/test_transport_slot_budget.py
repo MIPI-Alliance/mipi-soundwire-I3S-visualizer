@@ -18,6 +18,7 @@ import tempfile
 
 import pytest
 import swi3score
+from config_text import text_of
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CSV = os.path.join(os.path.dirname(_HERE), "visualizer_examples", "directed_tests",
@@ -59,7 +60,7 @@ def _config(nch: int, cg: int, sg: int, ss: int, *, rows: int = _ROWS) -> str:
 
 
 def _data_cells(path: str, dp: int = 0, rows: int = _ROWS):
-    return [c for c in swi3score.grid_from_csv(path, rows)
+    return [c for c in swi3score.grid_from_config(text_of(path), rows)
             if not c["is_cds"] and c.get("dp", -1) == dp and c["slot"] == 1]
 
 

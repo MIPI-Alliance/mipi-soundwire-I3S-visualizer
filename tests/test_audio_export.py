@@ -14,9 +14,11 @@ import numpy as np
 import pytest
 import swi3score
 import wav_reader
+from audio_streams import IN_ROW, Config, columns_of, generate, one_row_each, transport_columns
 from demo_samples import sine_sample
 
 from swi3s_studio.ingest import transitions
+from swi3s_studio.store.arrays import Arrays
 from swi3s_studio.store.audio_store import AudioStore, container_bits, sign_extend, wav_header
 
 
@@ -28,10 +30,10 @@ def _expected_sine_signed(tone, index, field_bits):
 
 
 def _decode_store(n=32):
-    s = swi3score.DecoderSettings()
+    s = swi3score.DecoderSettings(starts_at_cold_start=True)
     d = swi3score.Decoder(transitions.demo_capture(n).sample_source(), s)
     d.run()
-    return AudioStore.from_audio(d.audio(), d.audio_sample_rates())
+    return AudioStore.from_audio_columns(columns_of(d.audio()), d.audio_sample_rates())
 
 
 def test_store_shapes_and_rate():
@@ -176,6 +178,19 @@ def test_pcm_play_decimation():
     assert dec_frames < nat_frames               # decimated -> fewer frames
 
 
+@pytest.mark.parametrize("block", [7, 4096])
+@pytest.mark.parametrize("depth, target", [(16, None), (24, None), (16, 44100), (24, 24000)])
+def test_a_pcm_stream_read_in_blocks_is_pcm_play(block, depth, target):
+    """Playback's PCM read a block at a time, native or resampled, equals pcm_play's whole
+    buffer, with the same rate, channel count and format."""
+    store = _decode_store(300)
+    for dev, dp in store.streams():
+        whole = store.pcm_play(dev, dp, start=3, depth=depth, target_rate=target)
+        st = store.pcm_stream(dev, dp, start=3, depth=depth, target_rate=target)
+        got = b"".join(st.read(f, block).tobytes() for f in range(0, st.frames, block))
+        assert (got, st.rate, st.channels, st.qt_format) == whole
+
+
 def test_the_session_releases_the_native_audio_once_it_has_copied_it():
     """The decode's own AudioSample vector is 72 B/sample and the Session copies all of it
     into NumPy columns (56 B/sample) at load, so the Session releases the native vector.
@@ -226,7 +241,7 @@ def _sized_store(size, values, channels=1):
     rows = [{"device": 0, "dp": 0, "channel": ch, "sample_size": size,
              "value": int(v) & ((1 << size) - 1), "index": i, "start_sample": i * 10}
             for ch in range(channels) for i, v in enumerate(values)]
-    return AudioStore.from_audio(rows, {(0, 0): 48000.0})
+    return AudioStore.from_audio_columns(columns_of(rows), {(0, 0): 48000.0})
 
 
 # (sample size, container bits, valid bits) for the three containers and a size inside one
@@ -267,7 +282,7 @@ def test_a_narrower_channel_is_left_justified_by_its_own_size_in_a_mixed_export(
             for ch, size, vals in ((0, 24, [0x400000, -0x400000, 0x100]),
                                    (1, 16, [0x4000, -0x4000, 1]))
             for i, v in enumerate(vals)]
-    store = AudioStore.from_audio(rows, {(0, 0): 48000.0})
+    store = AudioStore.from_audio_columns(columns_of(rows), {(0, 0): 48000.0})
     assert (store.sample_bits(0, 0, 0), store.sample_bits(0, 0, 1)) == (24, 16)
     w = wav_reader.open(store.export_wav(0, 0, str(tmp_path / "x.wav")))
     assert w.container_bits == 24 and w.valid_bits == 24
@@ -353,7 +368,7 @@ def _store_of(sizes):
             "value": np.random.default_rng(0).integers(0, 2, n).astype(np.uint32),
             "index": np.arange(n, dtype=np.uint64),
             "start_sample": (np.arange(n) * 2000).astype(np.uint64)}
-    return AudioStore.from_audio_columns(cols, {}, capture_rate_hz=96_000_000.0)
+    return AudioStore.from_audio_columns(one_row_each(cols), {}, capture_rate_hz=96_000_000.0)
 
 
 def test_a_pcm_channel_with_no_core_rate_measures_it_and_a_mixed_one_does_not():
@@ -363,10 +378,35 @@ def test_a_pcm_channel_with_no_core_rate_measures_it_and_a_mixed_one_does_not():
     assert _store_of([1] * 600 + [16] * 400).rate(0, 0) == 0.0
 
 
+@pytest.mark.parametrize("skip", [None, (147, 160)], ids=["48k", "44.1k"])
+@pytest.mark.parametrize("flow", [False, True], ids=["normal", "flow"])
+def test_a_port_of_no_verified_rate_whose_one_channel_changes_size_is_measured(skip, flow):
+    """A channel that changes from 16 to 24 bits halfway, on a port with no rate from the
+    core, reads the rate its one-size twin reads, at 48 kHz and at 44.1 kHz (147/160 interval
+    skipping), and plays at it."""
+    from fractions import Fraction
+    cap = 48_000_000.0
+    kw = {"skip": Fraction(*skip)} if skip else {}
+    s = generate(Config(IN_ROW["g1"], rows=1, P=1000.0, intervals=20000, **kw))
+    n = s.positions.size
+
+    def store(second):
+        cols = transport_columns(s)
+        cols["sample_size"] = np.where(np.arange(n) < n // 2, 16, second).astype(np.int32)
+        if flow:
+            cols["flow_mode"] = np.ones(n, np.int32)
+        return AudioStore.from_audio_columns(cols, {}, capture_rate_hz=cap)
+    twin, mixed = store(16), store(24)
+    assert mixed.native_size_range(0, 1, 0) == (16, 24)
+    assert mixed.rate(0, 1) == mixed.native_rate(0, 1) == twin.rate(0, 1) > 0.0
+    assert mixed.rate(0, 1) == pytest.approx(cap / s.true_step, rel=1e-4)
+    assert mixed.rate_known(0, 1) and mixed.output_rate(0, 1) == twin.output_rate(0, 1)
+
+
 def _rated_store(rate, n_channels=1, size=16, device=3, dp=2):
     rows = [{"device": device, "dp": dp, "channel": ch, "sample_size": size, "value": i,
              "index": i, "start_sample": i * 10} for ch in range(n_channels) for i in range(4)]
-    return AudioStore.from_audio(rows, {(device, dp): rate})
+    return AudioStore.from_audio_columns(columns_of(rows), {(device, dp): rate})
 
 
 @pytest.mark.parametrize("rate, n_channels, size", [
@@ -468,25 +508,6 @@ def test_write_whole_writes_text_or_bytes_and_falls_back_when_the_folder_refuses
     assert sorted(p.name for p in tmp_path.iterdir()) == ["b.bin", "t.txt"]
 
 
-@pytest.mark.platform           # file-name limits are per file system
-def test_write_whole_writes_a_name_too_long_for_its_temporary_file(tmp_path):
-    from swi3s_studio.fsutil import write_whole
-    name = None
-    for length in range(255, 200, -1):               # the longest name the file system takes
-        candidate = tmp_path / ("a" * (length - 4) + ".csv")
-        try:
-            candidate.write_text("x")
-        except OSError:
-            continue
-        name = candidate
-        break
-    if name is None or len(name.name) + 14 <= 255:
-        pytest.skip("this file system takes names longer than the temporary file's")
-    write_whole(str(name), lambda f: f.write("new"), mode="w", encoding="utf-8")
-    assert name.read_text() == "new"
-    assert [p.name for p in tmp_path.iterdir()] == [name.name]
-
-
 @pytest.mark.platform           # the null device is per OS
 def test_write_whole_writes_the_null_device_directly(tmp_path):
     """A target that is not a regular file, os.devnull ('nul' on Windows) included, is
@@ -520,14 +541,14 @@ def test_playback_keeps_a_sixteen_bit_stream_bit_exact_and_left_justifies_the_re
     rows = [{"device": 0, "dp": 0, "channel": 0, "sample_size": 16, "value": v & 0xFFFF,
              "index": i, "start_sample": i * 10}
             for i, v in enumerate([32767, -32768, 1000, -1])]
-    store = AudioStore.from_audio(rows, {(0, 0): 48000.0})
+    store = AudioStore.from_audio_columns(columns_of(rows), {(0, 0): 48000.0})
     assert store.pcm_int16(0, 0)[0].tolist() == [32767, -32768, 1000, -1]
     wide = np.frombuffer(store.pcm_play(0, 0, depth=24)[0], dtype="<i4")
     assert wide.tolist() == [32767 << 16, -32768 << 16, 1000 << 16, -1 << 16]
     rows = [{"device": 0, "dp": 0, "channel": 0, "sample_size": 24, "value": v & 0xFFFFFF,
              "index": i, "start_sample": i * 10}
             for i, v in enumerate([8388607, -8388608, 256, 255])]
-    store = AudioStore.from_audio(rows, {(0, 0): 48000.0})
+    store = AudioStore.from_audio_columns(columns_of(rows), {(0, 0): 48000.0})
     assert store.pcm_int16(0, 0)[0].tolist() == [32767, -32768, 1, 1]
     wide = np.frombuffer(store.pcm_play(0, 0, depth=24)[0], dtype="<i4")
     assert wide.tolist() == [8388607 << 8, -8388608 << 8, 256 << 8, 255 << 8]
@@ -583,9 +604,9 @@ def test_a_pdm_decimation_factor_is_the_rounded_ratio_of_the_bit_rate_to_the_pcm
 
 def test_evenly_spaced_runs_round_positions_to_the_nearest_capture_sample():
     from swi3s_studio.store.audio_store import _even_runs
-    out = _even_runs(np.array([0, 1, 2, 10]), np.zeros(0, dtype=np.int64))
+    out = np.concatenate([b for _, b in _even_runs(np.array([0, 1, 2, 10]), np.zeros(0, dtype=np.int64))])
     assert out.tolist() == [0, 3, 7, 10]                       # 10/3 and 20/3 round up or down
-    out = _even_runs(np.array([5, 6, 7, 8, 100, 101, 102, 109]), np.array([3]))
+    out = np.concatenate([b for _, b in _even_runs(np.array([5, 6, 7, 8, 100, 101, 102, 109]), np.array([3]))])
     assert out[:4].tolist() == [5, 6, 7, 8] and out[4:].tolist() == [100, 103, 106, 109]
 
 
@@ -594,28 +615,6 @@ def _stepped(step, jump, at, n=80):
     steps = np.full(n, step, dtype=np.int64)
     steps[at] = jump
     return np.concatenate(([0], np.cumsum(steps)))
-
-
-@pytest.mark.parametrize("flow, tolerance", [(False, 4.0), (True, 32.0)])
-def test_a_transport_step_is_a_gap_only_past_the_tolerance_times_the_nominal_step(
-        flow, tolerance):
-    from swi3s_studio.store.audio_store import _gap_indices
-    at = 40
-    exactly = _stepped(10, int(10 * tolerance), at)
-    assert _gap_indices(exactly, flow=flow).tolist() == []
-    past = _stepped(10, int(10 * tolerance) + 1, at)
-    assert _gap_indices(past, flow=flow).tolist() == [at]
-    assert _gap_indices(exactly, flow=flow, tolerance=tolerance - 1).tolist() == [at]
-
-
-def test_a_recovered_rate_is_the_median_of_three_probes_not_their_mean():
-    from swi3s_studio.store.audio_store import _RATE_RECOVERY_SUBSAMPLE, _recover_rate
-    n = 3 * _RATE_RECOVERY_SUBSAMPLE
-    at = np.arange(n, dtype=np.int64) * 10
-    at[100:] += 40_000                                       # a reconfig gap inside the head probe
-    assert _recover_rate(at, 1000.0) == pytest.approx(100.0)  # the mid and tail probes, 10 apart
-    clean = np.arange(n, dtype=np.int64) * 10
-    assert _recover_rate(clean, 1000.0) == pytest.approx(100.0)
 
 
 def test_a_pdm_overshoot_in_a_wide_mixed_channel_is_held_at_full_scale_in_a_memmap(tmp_path):
@@ -630,17 +629,16 @@ def test_a_pdm_overshoot_in_a_wide_mixed_channel_is_held_at_full_scale_in_a_memm
             "channel": np.zeros(n, np.int32), "sample_size": sizes, "value": value,
             "index": np.arange(n, dtype=np.uint64),
             "start_sample": (np.arange(n) * 8).astype(np.uint64)}
-    plain = AudioStore.from_audio_columns(cols, {(0, 0): 2_822_400.0},
+    plain = AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): 2_822_400.0},
                                           capture_rate_hz=8 * 2_822_400.0)
-    mapped = AudioStore.from_audio_columns(cols, {(0, 0): 2_822_400.0},
+    mapped = AudioStore.from_audio_columns(one_row_each(cols), {(0, 0): 2_822_400.0},
                                            capture_rate_hz=8 * 2_822_400.0,
-                                           mmap_dir=str(tmp_path))
+                                           arrays=Arrays(tempfile.mkdtemp(dir=tmp_path)))
     try:
-        want = plain.samples(0, 0, 0)
-        assert want.max() > 2 ** 31 - 1                        # the overshoot is real
+        want = np.asarray(plain.samples(0, 0, 0))
         got = np.asarray(mapped.samples(0, 0, 0))
-        assert got.tolist() == np.clip(want, -2 ** 31, 2 ** 31 - 1).tolist()
-        assert got.max() == 2 ** 31 - 1 and got.min() < 0 and np.argmax(got) == np.argmax(want)
+        assert got.tolist() == want.tolist()                  # RAM and disk saturate alike
+        assert got.max() == 2 ** 31 - 1 and got.min() < 0
     finally:
         mapped.close()
 

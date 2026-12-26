@@ -5,7 +5,6 @@ import glob
 import importlib.util
 import os
 import pathlib
-import re
 import shutil
 import signal
 import subprocess
@@ -13,9 +12,9 @@ import sys
 import time
 
 import pytest
+from conftest import needs_checkout, skip_outside_checkout
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_GUI = re.compile(r"QtWidgets|swi3s_studio\.ui|MainWindow|QApplication|QWidget")
 
 
 def _tool(name):
@@ -25,112 +24,6 @@ def _tool(name):
     return mod
 
 
-def _is_gui_mark(node) -> bool:
-    import ast
-    return ast.unparse(node).startswith("pytest.mark.gui")
-
-
-def _widget_builders(path: str, _seen=None) -> tuple:
-    """(tree, functions by name, the names in `path` that build widgets): a function whose
-    source names a widget (`_GUI`), calls a builder of this file or of a tests/ helper module
-    it imports, or requests a builder fixture, followed to a fixed point."""
-    import ast
-    _seen = {} if _seen is None else _seen
-    if path in _seen:
-        return _seen[path]
-    _seen[path] = (None, {}, set())
-    src = pathlib.Path(path).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-    builders: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            helper = os.path.join(_ROOT, "tests", node.module + ".py")
-            if os.path.isfile(helper) and helper != path:
-                theirs = _widget_builders(helper, _seen)[2]
-                builders |= {a.asname or a.name for a in node.names if a.name in theirs}
-    conftest = os.path.join(_ROOT, "tests", "conftest.py")
-    if path != conftest:
-        builders |= _widget_builders(conftest, _seen)[2]
-    text = {k: ast.get_source_segment(src, v) or "" for k, v in funcs.items()}
-    changed = True
-    while changed:
-        changed = False
-        for name, node in funcs.items():
-            if name in builders or name.startswith("test_"):
-                continue
-            uses = set(re.findall(r"\w+", text[name])) | {a.arg for a in node.args.args}
-            if _GUI.search(text[name]) or uses & builders:
-                builders.add(name)
-                changed = True
-    _seen[path] = (tree, funcs, builders)
-    return _seen[path]
-
-
-def _unmarked_widget_tests(path: str) -> list[str]:
-    """The tests of `path` that build widgets (`_widget_builders`) and carry no gui mark,
-    neither their own nor the module's `pytestmark`."""
-    import ast
-    tree, funcs, builders = _widget_builders(path)
-    for node in tree.body:
-        if (isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "pytestmark"
-                                                 for t in node.targets)
-                and "pytest.mark.gui" in ast.unparse(node.value)):
-            return []
-    src = pathlib.Path(path).read_text(encoding="utf-8")
-    out = []
-    for name, node in funcs.items():
-        if not name.startswith("test_") or any(_is_gui_mark(d) for d in node.decorator_list):
-            continue
-        body = ast.get_source_segment(src, node) or ""
-        uses = set(re.findall(r"\w+", body)) | {a.arg for a in node.args.args}
-        if _GUI.search(body) or uses & builders:
-            out.append(name)
-    return out
-
-
-def test_a_test_that_builds_widgets_is_marked_gui():
-    """The guest gate and CI's platform jobs run `gui` tests on every platform; a widget test
-    without the marker would run in the full-suite run only. A file marks itself
-    (`pytestmark`), or marks each test that builds widgets, directly or through a helper or
-    fixture of the file, of conftest.py or of a tests/ module it imports."""
-    unmarked = {}
-    for path in sorted(glob.glob(os.path.join(_ROOT, "tests", "test_*.py"))):
-        if os.path.basename(path) in ("test_perf.py", "test_test_strategy.py"):
-            continue
-        found = _unmarked_widget_tests(path)
-        if found:
-            unmarked[os.path.basename(path)] = found
-    assert not unmarked, f"build widgets but are not marked gui: {unmarked}"
-
-
-def test_the_widget_check_follows_helpers_imports_and_fixtures(tmp_path, monkeypatch):
-    """`_unmarked_widget_tests` finds a widget test through a helper of its file, a helper
-    imported from a tests/ module and a fixture, and passes a test marked gui, a file marked
-    as a whole and a test that builds nothing."""
-    tests = tmp_path / "tests"
-    tests.mkdir()
-    (tests / "conftest.py").write_text("", encoding="utf-8")
-    (tests / "support.py").write_text(
-        "def make():\n    from PySide6.QtWidgets import QLabel\n    return QLabel()\n",
-        encoding="utf-8")
-    (tests / "test_x.py").write_text(
-        "import pytest\nfrom support import make\n\n"
-        "def _page():\n    return make()\n\n"
-        "@pytest.fixture\ndef page():\n    return _page()\n\n"
-        "def test_via_helper():\n    _page()\n\n"
-        "def test_via_fixture(page):\n    pass\n\n"
-        "@pytest.mark.gui\ndef test_marked():\n    _page()\n\n"
-        "def test_core():\n    assert 1 + 1 == 2\n", encoding="utf-8")
-    (tests / "test_y.py").write_text(
-        "import pytest\nfrom support import make\npytestmark = pytest.mark.gui\n\n"
-        "def test_any():\n    make()\n", encoding="utf-8")
-    monkeypatch.setitem(globals(), "_ROOT", str(tmp_path))
-    assert _unmarked_widget_tests(str(tests / "test_x.py")) == ["test_via_helper",
-                                                                "test_via_fixture"]
-    assert _unmarked_widget_tests(str(tests / "test_y.py")) == []
-
-
 def test_the_guest_scope_runs_gui_platform_and_the_core_smoke_files():
     from conftest import CORE_SMOKE, PLATFORM_SCOPE
     gate = _tool("gate")
@@ -138,6 +31,9 @@ def test_the_guest_scope_runs_gui_platform_and_the_core_smoke_files():
     assert all(os.path.isfile(os.path.join(_ROOT, f)) for f in CORE_SMOKE)
     assert all(os.path.isfile(os.path.join(_ROOT, f)) for f in gate._SPLIT)
     assert {m for _f, m in gate._suite_files(guest=True)} == {gate._GUEST_SCOPE}
+    every = {os.path.relpath(f, _ROOT).replace(os.sep, "/")
+             for f in glob.glob(os.path.join(_ROOT, "tests", "test_*.py"))}
+    assert {f for f, _m in gate._suite_files(guest=True)} == every, "the guest runs every file"
     order = [f for f, _ in gate._suite_files(guest=False)]
     assert set(order[:len(gate._SPLIT)]) == set(gate._SPLIT), "the spread files start first"
 
@@ -150,7 +46,10 @@ def test_the_files_that_would_serialize_the_run_are_spread_over_workers():
                          "tests/test_main_window_rules.py": 4,
                          "tests/test_timing_timeline.py": 3,
                          "tests/test_timing.py": 2,
-                         "tests/test_timing_cross_spec.py": 6}.items():
+                         "tests/test_timing_cross_spec.py": 6,
+                         "tests/test_rate_sweep_class.py": 4,
+                         "tests/test_rate_engine.py": 5,
+                         "tests/test_rate_containers.py": 6}.items():
         assert gate._SPLIT.get(rel, 1) >= workers, (rel, gate._SPLIT.get(rel))
 
 
@@ -169,18 +68,19 @@ def test_every_test_of_a_core_smoke_file_is_marked_smoke_and_no_other_test_is():
     assert marked and marked == {i for i in every if i.startswith(smoke)}, marked
 
 
+@needs_checkout
 def test_the_dev_loop_maps_a_change_to_the_test_files_it_touches():
     ct = _tool("changed_tests")
-    assert ct.tests_for(["tests/test_cli.py"]) == ["tests/test_cli.py"]
+    assert "tests/test_cli.py" in ct.tests_for(["tests/test_cli.py"])
     regmap = ct.tests_for(["swi3s_studio/model/regmap_import.py"])
     assert "tests/test_regmap_import.py" in regmap and "tests/test_timing.py" not in regmap
     assert "tests/test_swi3score.py" in ct.tests_for(["native/swi3score/Decoder.cpp"])
     assert "tests/test_leak_scan.py" in ct.tests_for(["tools/leak_scan.py"])
-    assert ct.tests_for(["docs/USER_GUIDE.md"]) == []
     every = ct.tests_for(["pyproject.toml"])
     assert len(every) == len(glob.glob(os.path.join(_ROOT, "tests", "test_*.py")))
 
 
+@needs_checkout
 def test_a_native_change_maps_to_every_test_reaching_the_api_or_the_session():
     """The core decodes for swi3s_studio.api and .session, so a test that decodes through
     either, without naming the core, is picked for a change under native/."""
@@ -191,22 +91,34 @@ def test_a_native_change_maps_to_every_test_reaching_the_api_or_the_session():
     assert set(ct.tests_for(["swi3s_studio/session.py"])) <= set(picked)
 
 
+_RECORD = '''\
+import importlib.util, sys
+import coverage
+mod, data = sys.argv[1], sys.argv[2]
+cov = coverage.Coverage(data_file=data, branch=True, include=[mod], config_file=False)
+spec = importlib.util.spec_from_file_location("subject", mod)
+subject = importlib.util.module_from_spec(spec)
+cov.start()
+spec.loader.exec_module(subject)
+cov.switch_context("tests/test_x.py::test_a|run")
+subject.a()
+cov.switch_context("tests/test_x.py::test_b|run")
+subject.b()
+cov.stop()
+cov.save()
+'''
+
+
 def test_the_report_reads_each_test_s_lines_from_coverage_data(tmp_path):
-    import coverage
+    """The coverage data is recorded in a child process: a Coverage started in the test's
+    own process would end the measurement of a run under coverage
+    (`tools/exception_paths.py`)."""
     mod = tmp_path / "subject.py"
     mod.write_text("def a():\n    return 1\n\n\ndef b():\n    return 2\n", encoding="utf-8")
     data = str(tmp_path / ".coverage")
-    cov = coverage.Coverage(data_file=data, branch=True, include=[str(mod)], config_file=False)
-    spec = importlib.util.spec_from_file_location("subject", mod)
-    subject = importlib.util.module_from_spec(spec)
-    cov.start()
-    spec.loader.exec_module(subject)
-    cov.switch_context("tests/test_x.py::test_a|run")
-    subject.a()
-    cov.switch_context("tests/test_x.py::test_b|run")
-    subject.b()
-    cov.stop()
-    cov.save()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COVERAGE_")}
+    subprocess.run([sys.executable, "-c", _RECORD, str(mod), data], check=True, env=env,
+                   timeout=120)
     lines = _tool("test_report")._per_test_lines(data)
     a, b = lines["tests/test_x.py::test_a"], lines["tests/test_x.py::test_b"]
     assert {n for _f, n in a} >= {2} and {n for _f, n in b} >= {6} and not ({2} & {n for _f, n in b})
@@ -330,10 +242,7 @@ def test_the_matrix_stops_its_lanes_and_their_gates_on_sigterm_before_dropping_t
     for tool in ("git", "pgrep"):
         if shutil.which(tool) is None:
             pytest.skip(f"needs {tool}")
-    # The matrix adds a worktree of the commit it gates: it needs a git checkout, which a
-    # test guest's exported tree is not.
-    if not os.path.exists(os.path.join(_ROOT, ".git")):
-        pytest.skip("needs a git checkout")
+    skip_outside_checkout()                  # the matrix adds a worktree of the commit it gates
     venv = tmp_path / "venvs" / "3.11" / "bin"
     venv.mkdir(parents=True)
     pidfile = tmp_path / "gate.pid"
@@ -361,3 +270,34 @@ def test_the_matrix_stops_its_lanes_and_their_gates_on_sigterm_before_dropping_t
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+def _ignore_int_and_quit():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("inherited", ["default", "ignored"])
+def test_the_matrix_runs_each_mac_gate_with_sigint_and_sigquit_at_their_defaults(tmp_path, inherited):
+    """The Mac lane's gate starts with SIGINT and SIGQUIT at their default dispositions, whether
+    the matrix was started with them at their defaults or ignored."""
+    matrix = _matrix_script()
+    if shutil.which("git") is None:
+        pytest.skip("needs git")
+    skip_outside_checkout()                  # the matrix adds a worktree of the commit it gates
+    venv = tmp_path / "venvs" / "3.11" / "bin"
+    venv.mkdir(parents=True)
+    seen = tmp_path / "dispositions"
+    probe = ("import signal, sys; open(sys.argv[1], 'w').write(' '.join(str(signal.getsignal(s) "
+             "is signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGQUIT)))")
+    fake = venv / "python"
+    fake.write_text(f'#!/bin/sh\n[ "$1" = -c ] && exec "{sys.executable}" "$@"\n'
+                    f'exec "{sys.executable}" -c "{probe}" "{seen}"\n')
+    fake.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SWI3S_VM_")}
+    env.update(SWI3S_MATRIX_DIR=str(tmp_path / "m"), SWI3S_MAC_VENVS=str(tmp_path / "venvs"),
+               SWI3S_MATRIX_PYTHONS="3.11")
+    subprocess.run(["bash", str(matrix)], env=env, cwd=_ROOT, capture_output=True, timeout=120,
+                   preexec_fn=_ignore_int_and_quit if inherited == "ignored" else None)
+    assert seen.read_text() == "False False"

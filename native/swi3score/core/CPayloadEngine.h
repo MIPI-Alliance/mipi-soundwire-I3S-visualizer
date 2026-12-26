@@ -38,6 +38,9 @@ struct AudioSample
     U64 index = 0;          // running per-(dp,channel) sample count
     U64 startSample = 0;
     U64 endSample = 0;
+    // The bus row at which the interval that carried the sample opened; with
+    // SubRowInterval, the sample's own row. In the decode's continuous row count.
+    long long transportRow = 0;
     // --- Flow control (ABI 7) -------------------------------------------------
     // The owning port's flow mode (0 NORMAL, 1 TX_CONTROLLED, 2 RX_CONTROLLED,
     // 3 ASYNC). NORMAL samples always transport; in the flow-controlled modes a
@@ -186,6 +189,11 @@ public:
     // Advance every dataport by one UI. 'level' is the physical data-line bit
     // for this UI (true = high). Appends any completed samples to 'out'.
     void Tick(bool level, U64 sampleNumber, std::vector<AudioSample>& out);
+    // The bus row of the UIs Tick is given from now on (AudioSample::transportRow).
+    void SetBusRow(long long row) { mBusRow = row; }
+
+    // True once a Configure or Reconfigure gave the engine an enabled port with a channel.
+    bool ConfiguredPort() const { return mConfiguredPort; }
 
     // Flow-control handshake validation (SWI3S §14.2.2 {ASW5205}). Accumulated since the
     // last full Configure(), each of which starts the accounting afresh whether or not it
@@ -195,15 +203,23 @@ public:
     // handshake. Only RxControlled/Async ports contribute.
     struct FlowControlStats {
         U64 checked = 0;    // transport opportunities validated against a DRQ
-        U64 fails = 0;      // {ASW5205} violations (unrequested / withheld data)
+        U64 fails = 0;      // {ASW5205} violations (unrequested or held-back data)
         U64 drqBits = 0;    // DRQ bits observed on the bus
     };
     const FlowControlStats& flowControlStats() const { return mFcStats; }
 
-    // Samples not emitted because a bit of them was recovered while a scrambled channel's
-    // descrambler was settling (see ChannelRuntime), per (device, dp, channel), since the
-    // engine was built. Configure does not clear it.
-    const std::map<std::tuple<int, int, int>, U64>& withheld() const { return mWithheld; }
+    // Port `dp` of device `device`, just configured, was running before the decode knew its
+    // state (a join, or a config imposed on a capture that starts with it running): every
+    // scrambled channel's descrambler settles on the wire's bits (ChannelRuntime::settling),
+    // and its handshakes are checked from the first interval whose Earlier_FCP_DRQ the
+    // capture holds rather than from the startup rule. A port not configured is ignored.
+    void MarkJoinedRunning(int device, int dp);
+
+    // The samples emitted while a bit of them was recovered from a settling descrambler
+    // (see ChannelRuntime), per (device, dp, channel): their count and the start sample of
+    // the first, since the engine was built. Configure does not clear it.
+    struct Settling { U64 samples = 0; U64 firstSample = 0; };
+    const std::map<std::tuple<int, int, int>, Settling>& settling() const { return mSettling; }
 
 private:
     struct ChannelRuntime {
@@ -211,6 +227,7 @@ private:
         U64 acc = 0;
         U64 index = 0;
         U64 startSample = 0;
+        long long transportRow = 0;      // see AudioSample::transportRow
         // Flow control: validity of the sample currently being assembled, latched
         // from the TX_PRESENT bit that precedes each channel's sample. Defaults
         // true so NORMAL-mode ports (no TX_PRESENT bit) always emit. A sample
@@ -221,11 +238,12 @@ private:
         // The sample being assembled began before the decode's first UI (AnchorBeforeSsp
         // phases a port partway into one): it is not emitted, and the next MSB clears it.
         bool startedEarlier = false;
-        // A scrambled channel AnchorBeforeSsp phases has a descrambler whose state the
-        // wire set before the decode's first UI: a bit is recovered from a known state once
-        // 9 received bits fill the LFSR and a received bit has differed from the one before
-        // (the No-Toggle run is then counted from the wire). A sample with a bit, or a
-        // TX_PRESENT, recovered before that is not emitted and is counted in withheld().
+        // A scrambled channel AnchorBeforeSsp phases, or of a port MarkJoinedRunning names,
+        // has a descrambler whose state the wire set before the decode knew it: a bit is
+        // recovered from a known state once 9 received bits fill the LFSR and a received bit
+        // has differed from the one before (the No-Toggle run is then counted from the
+        // wire). A sample with a bit, or a TX_PRESENT, recovered before that is emitted and
+        // counted in settling().
         bool settling = false;
         int  settleSeen = 0;
         bool settleToggled = false;
@@ -251,7 +269,8 @@ private:
         // DIAGNOSTIC (SWI3S_SRC_SHIFT): delay the level<->bit association for a
         // source port by N UIs, to probe peripheral clock-to-data round-trip skew.
         struct PendingBit { bool has = false; int channel = 0; int bitInChannel = 0;
-                            int sampleSize = 0; bool isData = false; };
+                            int sampleSize = 0; bool isData = false;
+                            long long transportRow = 0; };
         std::deque<PendingBit> pending;
         // Flow control (RxControlled / Async): DRQ bits read at the FCP sample point,
         // indexed by NON-SKIPPED interval number so the handshake lookback is robust
@@ -267,9 +286,16 @@ private:
         U64 drqCount = 0;              // total DRQ intervals seen (next interval index)
         U64 txpInterval = 0;           // validated TxPresent intervals so far
         U64 lastDrqSample = 0;         // capture sample of the most recent DRQ bit
+        // The port was running before the decode knew its state (MarkJoinedRunning): an
+        // interval whose Earlier_FCP_DRQ the history does not hold is not checked.
+        bool joined = false;
     };
 
     SwI3sConfig mCfg;
+    // The transport row of a bit in the UI `rt`'s port is about to tick: the bus row its
+    // interval opened at (the row's own with SubRowInterval). Read before the tick, which in
+    // a row's last UI advances the port to the next row.
+    long long transportRowOf(const DpRuntime& rt) const;
     std::vector<DpRuntime> mDps;
     // Build one runtime for an enabled dataport (Configure + Initialize at mStartColumn),
     // shared by Configure and Reconfigure. `idx` seeds dpIndex only when the config lacks
@@ -285,7 +311,7 @@ private:
     // Debug dump (EnableBitDump).
     bool mDumpOpened = false;
     std::FILE* mDumpFile = nullptr;
-    long mDumpMax = 0, mDumpCount = 0;
+    std::int64_t mDumpMax = 0, mDumpCount = 0;
     int  mDumpDp = -1;
     // Diagnostic per-bit collection (SetCollectBits): accumulates across the whole
     // run; capped so a pathological capture can't exhaust memory.
@@ -293,8 +319,10 @@ private:
     U64  mBitSampleStart = 0;      // windowed collection: skip bit points before this sample
     std::vector<BitSample> mBitSamples;
     static const std::size_t kMaxBitSamples = 24000000;
-    std::map<std::tuple<int, int, int>, U64> mWithheld;
+    std::map<std::tuple<int, int, int>, Settling> mSettling;
     FlowControlStats mFcStats;     // DRQ<->TxPresent handshake validation accumulators
+    bool mConfiguredPort = false;  // see ConfiguredPort()
+    long long mBusRow = 0;         // see SetBusRow()
 };
 
 #endif // SWI3S_CPAYLOADENGINE_H

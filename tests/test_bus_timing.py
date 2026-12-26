@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
+import pytest
 
 from swi3s_studio.analysis.bus_timing import measure_bus_timing
 from swi3s_studio.ingest.capture import Capture
@@ -22,7 +23,7 @@ def _synthetic(ui_samples=20, data_offset=4, n=4000):
     clk = np.arange(ui_samples, ui_samples * (n + 1), ui_samples, dtype=np.uint64)
     dat = clk + data_offset
     return Capture(clock_edges=clk, data_edges=dat.astype(np.uint64),
-                   initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                   initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
 
 
 def test_a_clock_pause_inside_a_region_is_not_measured():
@@ -36,7 +37,7 @@ def test_a_clock_pause_inside_a_region_is_not_measured():
     dat[k:] += pause
     dat[k - 1] = clk[k - 1] + 10_000                     # a data edge in the paused UI
     paused = Capture(clock_edges=clk.astype(np.uint64), data_edges=dat.astype(np.uint64),
-                     initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                     initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     whole, t = measure_bus_timing(cap), measure_bus_timing(paused)
     one_ui_and_a_sample = t.ui_ns + 1e9 / RATE
     assert max(t.tr_setup_ns.max(), t.tr_hold_ns.max()) <= one_ui_and_a_sample
@@ -89,7 +90,7 @@ def test_transition_phase():
 def test_too_few_edges_returns_none():
     cap = Capture(clock_edges=np.arange(10, dtype=np.uint64),
                   data_edges=np.arange(5, dtype=np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                  initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     assert measure_bus_timing(cap) is None
 
 
@@ -108,7 +109,7 @@ def test_held_bits_no_multi_ui():
     clk = np.arange(ui, ui * (n + 1), ui, dtype=np.uint64)
     dat = (clk[::stride] + off).astype(np.uint64)
     cap = Capture(clock_edges=clk, data_edges=dat,
-                  initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                  initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     t = measure_bus_timing(cap)
     assert t is not None
     assert abs(float(np.median(t.tr_setup_ns)) - 64.0) < 4.0, np.median(t.tr_setup_ns)
@@ -132,9 +133,22 @@ def test_region_bounds_exclude_out_of_range():
 def test_n_clock_edges_counts_the_region_not_the_capture():
     cap = _synthetic(ui_samples=20, data_offset=4, n=4000)
     whole = measure_bus_timing(cap)
-    half = measure_bus_timing(cap, start_sample=20_000, end_sample=40_000)
+    half = measure_bus_timing(cap, start_sample=19_999, end_sample=40_000)
     assert whole.n_clock_edges == 4000
-    assert half.n_clock_edges == 1000        # clock edges in [20000, 40000), one per 20 samples
+    assert half.n_clock_edges == 1000        # clock edges in [19999, 40000), one per 20 samples
+
+
+@pytest.mark.parametrize("ui", [20, 21])
+def test_a_region_that_starts_on_a_clock_edge_is_measured_as_cut_out(ui):
+    """The clock edge at a region's start is the level it starts at, as `Capture.subcapture`
+    folds it: neither it nor the transition after it is counted or measured."""
+    cap = _synthetic(ui_samples=ui, data_offset=4, n=4000)
+    lo, hi = int(cap.clock_edges[1000]), int(cap.clock_edges[2000])
+    region = measure_bus_timing(cap, start_sample=lo, end_sample=hi)
+    cut = measure_bus_timing(cap.subcapture(lo, hi))
+    cut.tr_sample = cut.tr_sample + lo
+    assert region.n_clock_edges == 999
+    _assert_same(region, cut)
 
 
 def _dlv_capture(rows=200, cols=16, ui=20, offset=3):
@@ -143,7 +157,7 @@ def _dlv_capture(rows=200, cols=16, ui=20, offset=3):
     syncs = np.arange(rows + 1, dtype=np.int64) * row + 100
     dp = (syncs[:-1, None] + np.arange(cols)[None, :] * ui + offset).reshape(-1)
     cap = Capture(clock_edges=dp.astype(np.uint64), data_edges=dp.astype(np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                  initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     return cap, (syncs, float(ui)), [{"start_sample": int(syncs[0]), "start_ui": 0,
                                       "column_count": cols}]
 
@@ -192,7 +206,7 @@ def _eye_capture(groups=300):
     off = np.tile(np.array([2, 5, 8, 11]), groups)
     dat = clk[end_i - 1] + off
     cap = Capture(clock_edges=clk.astype(np.uint64), data_edges=dat.astype(np.uint64),
-                  initial_clock=False, initial_data=False, sample_rate_hz=RATE)
+                  initial_clock=False, initial_data=False, sample_rate_hz=RATE, source="test")
     return cap, clk, dat, end_i
 
 
@@ -234,7 +248,7 @@ def test_the_edge_count_floors_are_exact():
         clk = np.arange(1, n_clk + 1, dtype=np.uint64) * 20
         dat = clk[10:10 + n_dat] + 4
         return Capture(clock_edges=clk, data_edges=dat, initial_clock=False,
-                       initial_data=False, sample_rate_hz=RATE)
+                       initial_data=False, sample_rate_hz=RATE, source="test")
     assert measure_bus_timing(cap(99, 40)) is None
     assert measure_bus_timing(cap(100, 40)) is not None
     assert measure_bus_timing(cap(200, 15)) is None
@@ -252,3 +266,165 @@ def test_dlv_columns_name_the_column_that_latches_each_transition():
     stop = int(t.tr_sample[40])
     cut = measure_bus_timing(cap, segments=segs, recovered_clock=rc, end_sample=stop)
     assert cut.tr_sample.max() < stop
+
+
+# ---- a region is measured as if it were cut out --------------------------------------------
+
+_BIG_UI = {"1M": 1_000_000, "4M": 4_000_000}
+
+
+def _sparse(n_ui, ui=20, every=1):
+    """A clock toggling every `ui` samples for `n_ui` UIs, its data line moving 4 samples into
+    every `every`-th UI, and two decode segments (16 columns, then 8 from the middle)."""
+    clk = np.arange(1, n_ui + 1, dtype=np.uint64) * np.uint64(ui)
+    dat = clk[::every] + np.uint64(4)
+    cap = Capture(clock_edges=clk, data_edges=dat, initial_clock=False, initial_data=False,
+                  sample_rate_hz=RATE, source="test")
+    return cap, [{"start_ui": 0, "column_count": 16},
+                 {"start_ui": n_ui // 2 + 3, "column_count": 8}]
+
+
+def _cut_out(cap, segs, lo, hi):
+    """measure_bus_timing of the region [lo, hi) of `cap`, and of the same region of `cap` cut
+    to [lo - 2 UI, hi + 2 UI), its samples and UI indices shifted back to `cap`'s."""
+    whole = measure_bus_timing(cap, segments=segs, start_sample=lo, end_sample=hi)
+    c0 = lo - 40
+    cut = cap.subcapture(c0, hi + 40)
+    k0 = int(np.searchsorted(cap.clock_edges, c0, side="right"))
+    shifted = [dict(s, start_ui=int(s["start_ui"]) - k0) for s in segs]
+    alone = measure_bus_timing(cut, segments=shifted, start_sample=lo - c0, end_sample=hi - c0)
+    if alone is not None:
+        alone.tr_sample = alone.tr_sample + c0
+    return whole, alone
+
+
+def _assert_same(a, b):
+    assert (a is None) == (b is None)
+    if a is None:
+        return
+    for f in ("ui_ns", "clock_high_ns", "clock_low_ns", "n_clock_edges", "n_data_edges"):
+        assert getattr(a, f) == getattr(b, f), f
+    for f in ("tr_setup_ns", "tr_hold_ns", "tr_data_rising", "tr_setup_clk_rising",
+              "tr_hold_clk_rising", "tr_sample", "tr_column"):
+        assert np.array_equal(getattr(a, f), getattr(b, f)), f
+
+
+@pytest.mark.parametrize("where", ["start", "middle", "end"])
+@pytest.mark.parametrize("region_ui", [20_000, 2_000_000])
+@pytest.mark.parametrize("size", list(_BIG_UI))
+def test_a_region_is_measured_as_if_cut_out(size, region_ui, where):
+    n = _BIG_UI[size]
+    if region_ui >= n:
+        pytest.skip("the region is the capture")
+    cap, segs = _sparse(n)
+    k = {"start": 5, "middle": n // 2 - region_ui // 2, "end": n - region_ui - 5}[where]
+    lo, hi = int(cap.clock_edges[k]), int(cap.clock_edges[k + region_ui])
+    _assert_same(*_cut_out(cap, segs, lo, hi))
+
+
+@pytest.mark.parametrize("clock,data", [(99, None), (100, None), (101, None),
+                                        (None, 15), (None, 16), (None, 17)])
+def test_the_edge_count_gate_counts_the_region(clock, data):
+    """A region of 99, 100 or 101 clock edges, or of 15, 16 or 17 data edges, inside a large
+    capture is measured as it is cut out: None below the gate, a result at it."""
+    every = 1 if data is None else 20
+    cap, segs = _sparse(1_000_000, every=every)
+    k = 400_000
+    if clock is not None:
+        lo, hi = int(cap.clock_edges[k]) - 1, int(cap.clock_edges[k + clock])
+    else:
+        lo = int(cap.data_edges[k // 20]) - 4
+        hi = int(cap.data_edges[k // 20 + data]) - 4
+    whole, alone = _cut_out(cap, segs, lo, hi)
+    _assert_same(whole, alone)
+    assert (whole is None) == ((clock or 100) < 100 or (data or 16) < 16)
+
+
+def _big_dlv(rows, cols=16, ui=20):
+    cap, (syncs, u), segs = _dlv_capture(rows=rows, cols=cols, ui=ui)
+    return cap, syncs, u, segs
+
+
+@pytest.mark.parametrize("dp_edges", [15, 16, 17])
+def test_a_dlv_region_gate_counts_the_regions_dp_edges(dp_edges):
+    """A DLV region holding 15, 16 or 17 DP edges inside a large capture is measured as it is
+    cut out: None below 16, a result at it."""
+    cap, (syncs, ui), segs = _dlv_capture(rows=20_000)
+    dp = syncs[:-1] + 3                                # one DP edge per row
+    cap = Capture(clock_edges=dp.astype(np.uint64), data_edges=dp.astype(np.uint64),
+                  initial_clock=False, initial_data=True, sample_rate_hz=RATE, source="test")
+    lo, hi = int(syncs[10_000]) - 1, int(syncs[10_000 + dp_edges]) - 1
+    t = measure_bus_timing(cap, segments=segs, start_sample=lo, end_sample=hi,
+                           recovered_clock=(syncs, ui))
+    c0 = lo - 400
+    alone = measure_bus_timing(cap.subcapture(c0, hi + 400),
+                               segments=[dict(s, start_sample=int(s["start_sample"]) - c0)
+                                         for s in segs],
+                               start_sample=lo - c0, end_sample=hi - c0,
+                               recovered_clock=(syncs - c0, ui))
+    assert (t is None) == (alone is None) == (dp_edges < 16)
+    if t is not None:
+        assert np.array_equal(t.tr_sample, alone.tr_sample + c0)
+        assert np.array_equal(t.tr_column, alone.tr_column)
+
+
+@pytest.mark.parametrize("path", ["fbcse", "dlv"])
+def test_a_regions_memory_follows_the_region(path):
+    """Measuring a 20000-UI region of a 4M-UI capture takes at most four times the memory of
+    measuring the region cut out, plus 1 MB."""
+    import tracemalloc
+    if path == "fbcse":
+        cap, segs = _sparse(4_000_000)
+        k = 2_000_000
+        lo, hi = int(cap.clock_edges[k]), int(cap.clock_edges[k + 20_000])
+        kw = {"segments": segs}
+        cut = cap.subcapture(lo - 40, hi + 40)
+        cut_kw = {"segments": [dict(s, start_ui=int(s["start_ui"]) - k + 2) for s in segs],
+                  "start_sample": 40, "end_sample": hi - lo + 40}
+    else:
+        cap, syncs, ui, segs = _big_dlv(250_000)
+        lo, hi = int(syncs[125_000]), int(syncs[125_000 + 1250])
+        kw = {"segments": segs, "recovered_clock": (syncs, ui)}
+        cut = cap.subcapture(lo - 400, hi + 400)
+        cut_kw = {"segments": [dict(s, start_sample=int(s["start_sample"]) - lo + 400)
+                               for s in segs],
+                  "recovered_clock": (syncs - (lo - 400), ui),
+                  "start_sample": 400, "end_sample": hi - lo + 400}
+
+    def peak(fn):
+        tracemalloc.start()
+        try:
+            fn()
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    region = peak(lambda: measure_bus_timing(cap, start_sample=lo, end_sample=hi, **kw))
+    alone = peak(lambda: measure_bus_timing(cut, **cut_kw))
+    assert region <= 4 * alone + (1 << 20), (region, alone)
+
+
+def test_a_dlv_region_reads_the_row_syncs_in_place():
+    """A DLV region of 20000 UI of a 2e7-UI capture whose row syncs are read-only uint64 (as
+    the Session holds them) reads them in place: the peak stays under half of one copy of them."""
+    import tracemalloc
+
+    from swi3s_studio.ingest.capture import Capture
+    spu, cols, n_ui = 10, 16, 20_000_000
+    syncs = np.arange(0, n_ui * spu, cols * spu, dtype=np.uint64)
+    syncs.flags.writeable = False
+    u0 = n_ui // 2
+    flips = np.flatnonzero(np.random.default_rng(7).integers(0, 2, 20_000).astype(bool))
+    dp = ((u0 + flips) * spu).astype(np.uint64)
+    cap = Capture(dp, dp + 1, False, True, 100_000_000, source="test")
+    lo, hi = u0 * spu, (u0 + 20_000) * spu
+    tracemalloc.start()
+    try:
+        t = measure_bus_timing(cap, start_sample=lo, end_sample=hi,
+                               recovered_clock=(syncs, float(spu)),
+                               segments=[{"start_ui": 0, "start_sample": 0, "column_count": cols}])
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert t is not None and t.n_data_edges > 1000
+    assert peak < syncs.nbytes // 2, (peak, syncs.nbytes)

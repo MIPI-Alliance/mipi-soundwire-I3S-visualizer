@@ -161,7 +161,7 @@ def test_a_re_decode_queued_behind_another_forks_what_the_first_left(monkeypatch
     def rescramble(s):
         s.set_scrambler_overrides({(1, 1): True})
         return s
-    win._redecode_preserving(rescramble)
+    win._load_async(rescramble, kind="redecode")
     pump_loads(win, seconds=_WAIT_S)
     assert base.hub_depths == {1: 1}
     assert base.scrambler_overrides == {(1, 1): True}
@@ -184,14 +184,13 @@ def test_a_re_decode_that_returns_another_session_fails_and_leaves_the_link(monk
 
 
 def _results_seen(session, store):
-    """What a reader of `session` sees of its on-disk results: the directory and its files,
-    the command table and the audio samples."""
+    """What a reader of `session` sees of its audio on disk: the store's scratch folder and its
+    files, the commands and the audio samples."""
     import numpy as np
-    root = session.results_dir
-    files = sorted(os.path.relpath(os.path.join(d, f), root)
-                   for d, _dirs, names in os.walk(root) for f in names)
+    root = store._arrays.folder
+    files = sorted(os.listdir(root))
     channels = {k: np.asarray(v).copy() for k, v in store._channels.items()}
-    return root, session.commands_path, files, session.commands_table(), channels
+    return root, len(session.commands), files, None, channels
 
 
 def _assert_results_unchanged(session, store, before):
@@ -199,7 +198,6 @@ def _assert_results_unchanged(session, store, before):
     root, path, files, table, channels = before
     now = _results_seen(session, store)
     assert now[:3] == (root, path, files)
-    assert now[3].equals(table)
     assert now[4].keys() == channels.keys()
     assert all(np.array_equal(now[4][k], channels[k]) for k in channels)
 
@@ -224,7 +222,7 @@ def test_a_re_decode_writes_its_own_results_and_one_not_adopted_leaves_the_live_
     def paused(self, *a, **k):
         out = real(self, *a, **k)
         if isinstance(self, _SessionFork):
-            forks.append(self.results_dir)
+            forks.append(out._arrays.folder)
             reached.set()
             assert release.wait(_WAIT_S)
         return out
@@ -239,7 +237,7 @@ def test_a_re_decode_writes_its_own_results_and_one_not_adopted_leaves_the_live_
             fork.audio_store()
             raise RuntimeError("a step after the decode failed")
         return fork
-    win._redecode_preserving(redecode)
+    win._load_async(redecode, kind="redecode")
     try:
         _pump_until(reached.is_set, "the re-decode's results")
         assert forks[0] not in (None, before[0]) and os.listdir(forks[0])

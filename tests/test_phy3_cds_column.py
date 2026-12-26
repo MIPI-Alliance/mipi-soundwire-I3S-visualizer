@@ -16,6 +16,7 @@ import io
 
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.ingest import transitions
 from swi3s_studio.model.bus_config import demo_config
@@ -94,12 +95,12 @@ def test_an_authored_phy3_config_places_the_cds_as_the_visualizer_does(tmp_path,
     _bus, iface, _viz = build_bus_model(path)
     want = iface.CDS_HorizontalStart_REG
     assert want == 1 + tail + (1 if handover else 0)
-    assert {c["col"] for c in swi3score.grid_from_csv(path, 4) if c["is_cds"]} == {want}
-    values = {v for _d, a, v in swi3score.registers_from_csv(path) if a == _CDS_H}
+    assert {c["col"] for c in swi3score.grid_from_config(text_of(path), 4) if c["is_cds"]} == {want}
+    values = {v for _d, a, v in swi3score.registers_from_config(text_of(path)) if a == _CDS_H}
     assert values == (set() if want == 2 else {want})       # 2 is the reset value
 
 
 def test_a_fbcse_config_keeps_the_cds_at_column_0(tmp_path):
     path = _csv(tmp_path, {"S1TailWidth_REG": "2"})
-    assert {c["col"] for c in swi3score.grid_from_csv(path, 4) if c["is_cds"]} == {0}
-    assert not [a for _d, a, _v in swi3score.registers_from_csv(path) if a == _CDS_H]
+    assert {c["col"] for c in swi3score.grid_from_config(text_of(path), 4) if c["is_cds"]} == {0}
+    assert not [a for _d, a, _v in swi3score.registers_from_config(text_of(path)) if a == _CDS_H]

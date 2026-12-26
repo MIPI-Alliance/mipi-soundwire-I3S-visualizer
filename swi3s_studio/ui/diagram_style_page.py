@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from typing import Dict, Optional
 
 from PySide6.QtCore import Signal
@@ -26,7 +27,6 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QToolButton,
@@ -34,9 +34,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import import_notes
+from .. import import_notes, untrusted
+from ..fsutil import write_whole
 from . import diagram_style as ds
-from .save_path import suffixed_save_path
+from . import plain
+from .save_path import last_folder, remember_folder, suffixed_save_path
 from .theme import _PALETTES, contrast
 
 MIN_CONTRAST = 3.0
@@ -88,6 +90,15 @@ def default_units() -> tuple[float, int]:
     return QFontMetricsF(f).height(), f.pixelSize()
 
 
+def _bold(text: str):
+    """A column heading: `text` as plain text in a bold font."""
+    w = plain.label(text)
+    font = w.font()
+    font.setBold(True)
+    w.setFont(font)
+    return w
+
+
 class DiagramStylePage(QWidget):
     """The Timing Diagrams tab; `preferences()` is the working copy."""
 
@@ -114,7 +125,7 @@ class DiagramStylePage(QWidget):
         lay = QVBoxLayout(body)
         lay.addWidget(self._lines_box())
         lay.addWidget(self._fonts_box())
-        note = QLabel(f"Swatches sit on each theme's diagram background; ⚠ marks a colour "
+        note = plain.label(f"Swatches sit on each theme's diagram background; ⚠ marks a colour "
                       f"below {MIN_CONTRAST:g}:1 on it. Weights and sizes are in px at the "
                       f"diagram's full size, and follow its font.")
         note.setWordWrap(True)
@@ -144,9 +155,9 @@ class DiagramStylePage(QWidget):
         grid.setHorizontalSpacing(8)
         for col, text in enumerate(("", "Dark", "Light", "Weight", "Style", "Size"), start=0):
             if text:
-                grid.addWidget(QLabel(f"<b>{text}</b>"), 0, col)
+                grid.addWidget(_bold(text), 0, col)
         for row, (label, ckey, wkey, dkey, skey, prefix) in enumerate(LINE_ROWS, start=1):
-            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(plain.label(label), row, 0)
             if ckey:
                 for col, mode in enumerate(MODES, start=1):
                     grid.addWidget(self._swatch(mode, ckey, label), row, col)
@@ -165,10 +176,10 @@ class DiagramStylePage(QWidget):
         box = QGroupBox("Fonts")
         grid = QGridLayout(box)
         for col, text in enumerate(("Family", "Size", "Weight"), start=1):
-            grid.addWidget(QLabel(f"<b>{text}</b>"), 0, col)
+            grid.addWidget(_bold(text), 0, col)
         families = QFontDatabase.families()
         for row, (key, label, _size, _weight) in enumerate(ds.FONTS, start=1):
-            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(plain.label(label), row, 0)
             fam = QComboBox()
             fam.addItem("Default", "")
             for name in families:
@@ -212,7 +223,6 @@ class DiagramStylePage(QWidget):
         spin.setDecimals(decimals)
         spin.setSingleStep(step)
         spin.setSuffix(suffix)
-        spin.setKeyboardTracking(False)
         spin.valueChanged.connect(lambda v, k=key: self._spun(k, v))
         self._spins[key] = spin
         return spin
@@ -344,51 +354,57 @@ class DiagramStylePage(QWidget):
 
     # ---- files ----
     def export_settings(self, path: str) -> None:
-        """Write every setting the working copy gives, defaults included, to `path`.
-        Raises OSError where it cannot be written."""
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(ds.to_json(self._prefs))
+        """Write every setting the working copy gives, defaults included, to `path`, whole or
+        not at all (`fsutil.write_whole`): a failure leaves the file it replaces as it was.
+        Each line ends in LF on every platform. Raises OSError where it cannot be written,
+        and ValueError where the settings cannot be written as text."""
+        prefs = self._prefs
+        write_whole(path, lambda f: f.write(ds.to_json(prefs)), mode="w", encoding="utf-8",
+                    newline="\n")
 
     def import_settings(self, path: str) -> list:
         """Read the settings file at `path` into the working copy; returns the import
-        warnings (import_notes.ImportNote), each entry skipped or clamped. Raises OSError or
+        warnings (import_notes.ImportNote), each entry skipped or clamped and a text read in
+        another encoding than UTF-8 (`untrusted.read_text_file`). Raises OSError or
         ValueError where the file cannot be read as settings, the working copy unchanged."""
-        with open(path, "rb") as f:
-            data = f.read(_MAX_FILE_BYTES + 1)
-        if len(data) > _MAX_FILE_BYTES:
-            raise ValueError(f"the file is larger than {_MAX_FILE_BYTES >> 10} KiB")
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"the file is not UTF-8 text ({exc.reason})") from None
+        name = import_notes.source_name(path)
+        text, read_notes = untrusted.read_text_file(path, _MAX_FILE_BYTES, source=name,
+                                                    what="Diagram Settings")
         with import_notes.collect() as notes:
-            prefs = ds.from_json(text, import_notes.source_name(path))
+            for msg in read_notes:
+                import_notes.warn(name, msg)
+            prefs = ds.from_json(text, name)
         self.set_preferences(prefs)
         return list(notes)
 
     def _ask_export(self) -> None:
         title = "Export Diagram Settings"
-        path, _ = QFileDialog.getSaveFileName(self, title, "timing_diagram_settings.json",
-                                              "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, title, os.path.join(last_folder("timing"), "timing_diagram_settings.json"),
+            "JSON (*.json)")
         if not path:
             return
+        remember_folder("timing", path)
         path = suffixed_save_path(self, path, ".json", title)
         if not path:
             return
         try:
             self.export_settings(path)
-        except OSError as exc:
-            QMessageBox.critical(self, title, f"Export failed: {exc}")
+        except (OSError, ValueError) as exc:
+            plain.critical(self, title, f"Export of {os.path.basename(path)} failed: "
+                                              f"{exc}")
 
     def _ask_import(self) -> None:
         title = "Import Diagram Settings"
-        path, _ = QFileDialog.getOpenFileName(self, title, "", "JSON (*.json);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, title, last_folder("timing"),
+                                              "JSON (*.json);;All files (*)")
         if not path:
             return
+        remember_folder("timing", path)
         try:
             notes = self.import_settings(path)
         except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, title, f"Import failed: {exc}")
+            plain.critical(self, title, f"Import failed: {exc}")
             return
         if notes:
             from .import_warnings_dialog import ImportWarningsDialog

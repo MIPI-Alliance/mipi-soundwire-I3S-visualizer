@@ -17,7 +17,7 @@ Pinned here:
   of the column's width;
 - a shown diagram finds its floor once a width change settles, keeping the last one until
   then, and keeps it across a `show_term` that draws the same panels;
-- the drawn segments are held as contiguous columns (`_seg_array`), and `_crosses` over them
+- the drawn segments are held as contiguous columns (`_seg_array`), and `_hit_rects` over them
   agrees with `_seg_hits` over each segment;
 - the line height is measured once per font, again after the widget's font changes;
 - a paint at the minimum height places every label where `_row_floor`'s unseen layout placed
@@ -733,22 +733,66 @@ def test_a_shown_diagram_finds_its_floor_once_a_width_change_settles(monkeypatch
 
 def test_segment_bounds_are_contiguous_columns_and_crossing_reads_them():
     """`_seg_array` holds x0, y0, x1, y1 and the bounds (x min, x max, y min, y max) as eight
-    contiguous rows, one column per segment, and `_crosses` is `_seg_hits` over them."""
+    contiguous rows, one column per segment, and `_hit_rects` is `_seg_hits` over them."""
     import numpy as np
     from PySide6.QtCore import QRectF
 
-    from swi3s_studio.ui.timing_diagram import _crosses, _seg_array, _seg_hits
+    from swi3s_studio.ui.timing_diagram import _edges, _hit_rects, _seg_array, _seg_hits
     rng = np.random.default_rng(7)
     segs = [tuple(v) for v in rng.uniform(0.0, 100.0, (60, 4)).tolist()]
     a = _seg_array(segs)
     assert a.shape == (8, 60) and a.flags.c_contiguous
     assert a[4].tolist() == [min(s[0], s[2]) for s in segs]
     assert a[7].tolist() == [max(s[1], s[3]) for s in segs]
-    assert _seg_array([]).shape == (8, 0) and not _crosses(_seg_array([]), QRectF(0, 0, 9, 9))
+    assert _seg_array([]).shape == (8, 0) and not _hit_rects(_seg_array([]), _edges([QRectF(0, 0, 9, 9)]))[0]
     for k in range(400):
         x, y, w, h = rng.uniform(0.0, 100.0, 2).tolist() + rng.uniform(0.0, 25.0, 2).tolist()
         r, some = QRectF(x, y, w, h), segs[k % 55:k % 55 + 6]
-        assert _crosses(_seg_array(some), r) == any(_seg_hits(*s, r) for s in some), (k, r)
+        assert _hit_rects(_seg_array(some), _edges([r]))[0] == any(_seg_hits(*s, r) for s in some), (k, r)
+
+
+def test_near_pairs_come_in_groups_no_larger_than_near(monkeypatch):
+    """`_near` yields every pair of a query and a segment whose bounds overlap, edges
+    included, with the runs (`_blocks`) or without, in groups of at most `_NEAR` pairs."""
+    import numpy as np
+
+    from swi3s_studio.ui import timing_diagram as td
+    monkeypatch.setattr(td, "_NEAR", 256)
+    rng = np.random.default_rng(11)
+    segs = td._seg_array([tuple(v) for v in rng.uniform(0.0, 100.0, (500, 4)).tolist()])
+    q = rng.uniform(0.0, 100.0, (2, 300))
+    x0, y0 = q
+    x1, y1 = x0 + rng.uniform(0.0, 30.0, 300), y0 + rng.uniform(0.0, 30.0, 300)
+    want = {(i, j) for i in range(300) for j in range(500)
+            if segs[4][j] <= x1[i] and segs[5][j] >= x0[i]
+            and segs[6][j] <= y1[i] and segs[7][j] >= y0[i]}
+    for blocks in (None, td._blocks(segs)):
+        groups = list(td._near(segs, x0, x1, y0, y1, blocks))
+        assert len(groups) > 1 and all(len(i) <= td._NEAR for i, _ in groups)
+        got = [(int(a), int(b)) for i, j in groups for a, b in zip(i, j)]
+        assert len(got) == len(set(got)) and set(got) == want
+
+
+def test_one_box_is_judged_by_its_segments_bounds_without_grouping(monkeypatch):
+    """`_seg_rect_hits` of one box finds its segments by their bounds alone, not through
+    `_near`'s groups, and agrees with `_seg_hits` over each segment."""
+    import numpy as np
+    from PySide6.QtCore import QRectF
+
+    from swi3s_studio.ui import timing_diagram as td
+
+    def grouped(*_a, **_k):
+        raise AssertionError("one box judged through _near")
+
+    monkeypatch.setattr(td, "_near", grouped)
+    rng = np.random.default_rng(5)
+    segs = [tuple(v) for v in rng.uniform(0.0, 100.0, (80, 4)).tolist()]
+    arr = td._seg_array(segs)
+    for _ in range(200):
+        x, y, w, h = rng.uniform(0.0, 100.0, 2).tolist() + rng.uniform(0.0, 25.0, 2).tolist()
+        r = QRectF(x, y, w, h)
+        _i, j = td._seg_rect_hits(arr, td._edges([r]), td._blocks(arr))
+        assert sorted(j.tolist()) == [k for k, s in enumerate(segs) if td._seg_hits(*s, r)]
 
 
 def test_the_line_height_is_measured_once_per_font(monkeypatch):

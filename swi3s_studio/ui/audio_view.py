@@ -15,7 +15,16 @@ from typing import Any, List, Optional, Tuple
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QIcon, QPainter, QPixmap, QPolygonF
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QFontMetrics,
+    QIcon,
+    QPainter,
+    QPixmap,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -30,26 +39,26 @@ from PySide6.QtWidgets import (
 )
 
 from ..dsp.spectrogram import FRAME_SIZES, NFFT, held_spectrogram, spectrogram
+from ..store.audio_store import PcmStream
 from . import line_style
+from .empty_hint import EmptyHint
 from .nav import install_jog_shortcuts, match_timeline_label, paged_range
 from .plot_widgets import XWheelViewBox
-from .port_names import menu_text, port_identity, port_label
+from .port_names import menu_text, port_identity, port_label, rate_label
 from .theme import VizTheme, analyzer_stylesheet, legible_text_color
+from .time_ticks import time_label, time_ticks
 
 # Audio playback is optional: QtMultimedia (and an output device) may be absent
 # in a headless/offscreen environment. Guard it so the view still constructs.
 try:
     from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
     _HAVE_AUDIO = True
-except Exception:                                  # pragma: no cover - env dependent
+    _AUDIO_IMPORT_ERROR = ""
+except Exception as exc:                           # pragma: no cover - env dependent
     _HAVE_AUDIO = False
+    _AUDIO_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
 _MAX_POINTS = 2000
-# Break the waveform between two envelope bins whose x-positions are further apart
-# than this multiple of the median bin pitch. Decimated bins are near-uniform, so a
-# real dropout (orders of magnitude wider) is unambiguous; the margin only has to
-# clear the rounding of a bin boundary and the ragged last bin.
-_GAP_BIN_TOLERANCE = 4.0
 # Zoomed in until each sample has this many pixels of the track's width, a waveform is
 # drawn as its samples: a stem from zero to each value, with a dot on it. Closer than
 # this the dots merge, and the line through the samples (or their min/max) reads better.
@@ -113,28 +122,84 @@ def _transport_icon(kind: str, color: str = "#ffffff", px: int = 13) -> QIcon:
     return QIcon(pm)
 
 
+def _ramp(frames: np.ndarray, gain: np.ndarray) -> np.ndarray:
+    """`frames` (frames x channels, an integer dtype) times `gain` (one factor per frame),
+    computed in float64, rounded to nearest and clipped to the dtype's range."""
+    info = np.iinfo(frames.dtype)
+    scaled = np.rint(frames.astype(np.float64) * gain[:, None])
+    return np.clip(scaled, info.min, info.max).astype(frames.dtype)
+
+
+class _BytesPcm:
+    """Interleaved PCM held in bytes, read as a `PcmStream` is."""
+
+    def __init__(self, pcm: bytes, channels: int, dtype):
+        self._buf = np.frombuffer(pcm, dtype=dtype)
+        self._nch = max(1, int(channels))
+        self.frames = self._buf.size // self._nch
+
+    def read(self, frame: int, count: int) -> np.ndarray:
+        f0, f1 = max(0, frame), min(self.frames, frame + count)
+        return self._buf[f0 * self._nch:max(f0, f1) * self._nch]
+
+
+class _MixPcm(PcmStream):
+    """A mono int16 mix of int16 `PcmStream`s, made a block at a time as it is read. Each
+    part (lead, stream) starts `lead` frames in; its channels are averaged to mono, the parts
+    summed in float32 and scaled by 1/N, then rounded and clipped. With no part the mix has
+    no channel and rate 0."""
+
+    def __init__(self, parts: List[Tuple[int, PcmStream]], rate: int):
+        super().__init__([], 16, rate if parts else 0)
+        self._parts = parts
+        self.frames = max((lead + st.frames for lead, st in parts), default=0)
+        self.channels = 1 if self.frames else 0
+
+    def read(self, frame: int, count: int) -> np.ndarray:
+        f0, f1 = max(0, frame), min(self.frames, frame + count)
+        mix = np.zeros(max(0, f1 - f0), dtype=np.float32)
+        for lead, st in self._parts:
+            lo, hi = max(f0, lead), min(f1, lead + st.frames)
+            if hi > lo:
+                arr = st.read(lo - lead, hi - lo).astype(np.float32)
+                if st.channels > 1:
+                    arr = arr.reshape(-1, st.channels).mean(axis=1)
+                mix[lo - f0:hi - f0] += arr
+        mix *= 1.0 / len(self._parts)                      # anti-clip: average, don't sum
+        return np.clip(np.rint(mix), -32768, 32767).astype("<i2")
+
+
 class _PcmSource(QIODevice):
     """Pull-mode audio source for QAudioSink.
 
-    It serves the decoded PCM and then silence indefinitely, never a short read and never
-    end-of-data, so the sink does not stop itself. Playback ends only when the owner calls
-    stop() while the source is emitting silence (a cut at zero).
+    It serves the PCM of `pcm` (bytes, or a `PcmStream` read a block at a time as the sink
+    asks) and then silence indefinitely, never a short read and never end-of-data, so the
+    sink does not stop itself. Playback ends only when the owner calls stop() while the
+    source is emitting silence (a cut at zero).
 
-    stop_fade() ramps the audio handed to the sink from unity to zero over `fade_frames`
-    (continuing the real samples as it ramps, then silence). The ramp is applied in the
-    sample stream; the sink's mixer volume is not used. readData runs on the sink's audio
-    thread; the only field it shares with the GUI thread is `_fade_at` (one idempotent int
-    assignment)."""
+    With `declick_frames` the first and last max(1, min(declick_frames, total // 2)) frames
+    of a clip of two or more frames are ramped from zero and to zero (`_ramp`), so playback
+    starts and ends at zero; the decoded audio is not touched. stop_fade() ramps the audio
+    handed to the sink from unity to zero over `fade_frames` (continuing the real samples as
+    it ramps, then silence). Both ramps are applied in the sample stream, de-click first; the
+    sink's mixer volume is not used, and frames at unity gain are passed through unchanged.
+    readData runs on the sink's audio thread; the only field it shares with the GUI thread is
+    `_fade_at` (one idempotent int assignment)."""
 
-    def __init__(self, pcm: bytes, channels: int, sample_bytes: int, fade_frames: int):
+    def __init__(self, pcm, channels: int, sample_bytes: int, fade_frames: int,
+                 declick_frames: Optional[int] = None):
         super().__init__()
-        self._pcm = pcm                       # keep alive; _buf is a view into it
         self._dtype = np.int32 if sample_bytes == 4 else np.int16
-        self._buf = np.frombuffer(pcm, dtype=self._dtype)
         self._nch = max(1, int(channels))
+        self._pcm = _BytesPcm(pcm, self._nch, self._dtype) if isinstance(pcm, bytes) else pcm
         self._sample_bytes = int(sample_bytes)
-        self._total_frames = self._buf.size // self._nch
+        self._total_frames = int(self._pcm.frames)
         self._fade_frames = max(1, int(fade_frames))
+        self._nfade = 0
+        if declick_frames is not None and self._total_frames >= 2:
+            self._nfade = max(1, min(int(declick_frames), self._total_frames // 2))
+            self._fade_in = np.linspace(0.0, 1.0, self._nfade)
+            self._fade_out = np.linspace(1.0, 0.0, self._nfade)
         self._frame = 0                       # next source frame (audio thread)
         self._fade_at: Optional[int] = None   # source frame where stop-fade began
         self.open(QIODevice.ReadOnly)
@@ -151,6 +216,18 @@ class _PcmSource(QIODevice):
     @property
     def total_frames(self) -> int:
         return self._total_frames
+
+    def _declick(self, blk: np.ndarray, first: int) -> None:
+        """Ramp the frames of `blk` (source frames from `first`) that lie in the clip's first
+        or last `_nfade` frames, in place."""
+        a, b, n = first, first + len(blk), self._nfade
+        if a < n:
+            k = min(b, n)
+            blk[:k - a] = _ramp(blk[:k - a], self._fade_in[a:k])
+        lo = self._total_frames - n
+        if b > lo:
+            k = max(a, lo)
+            blk[k - a:] = _ramp(blk[k - a:], self._fade_out[k - lo:b - lo])
 
     # -- QIODevice (readData runs on the sink's audio thread) --
     def isSequential(self) -> bool:
@@ -171,14 +248,16 @@ class _PcmSource(QIODevice):
         avail = self._total_frames - self._frame
         take = nframes if avail >= nframes else max(0, avail)
         if take > 0:                          # copy PCM; the rest stays silence
-            s = self._frame * self._nch
-            out[:take * self._nch] = self._buf[s:s + take * self._nch]
+            out[:take * self._nch] = self._pcm.read(self._frame, take)
+            if self._nfade:
+                self._declick(out[:take * self._nch].reshape(take, self._nch), self._frame)
         fa = self._fade_at
-        if fa is not None:                    # ramp 1 -> 0 across this block, then 0
-            i = np.arange(nframes, dtype=np.float32) + float(self._frame - fa)
-            gain = np.clip(1.0 - i / float(self._fade_frames), 0.0, 1.0)
-            blk = out.reshape(nframes, self._nch).astype(np.float32) * gain[:, None]
-            out = np.rint(blk).astype(self._dtype).reshape(-1)
+        if fa is not None:                    # ramp 1 -> 0 from frame fa, then 0
+            i = np.arange(nframes, dtype=np.float64) + float(self._frame - fa)
+            ramped = i > 0
+            blk = out.reshape(nframes, self._nch)
+            blk[ramped] = _ramp(blk[ramped],
+                                np.clip(1.0 - i[ramped] / self._fade_frames, 0.0, 1.0))
         self._frame += nframes
         return out.tobytes()
 
@@ -186,9 +265,10 @@ class _PcmSource(QIODevice):
 class _TimeAxis(pg.AxisItem):
     """Bottom axis that displays the audio-sample-index coordinate as time. The plot's
     internal x stays in sample index; only the tick labels are converted via the stream's
-    sample rate. The unit adapts to the tick spacing: seconds when coarse, else
-    milliseconds or microseconds, with thousands separated (`6,268,390 µs`). The unit is
-    shown per tick, so the axis label carries no fixed unit."""
+    sample rate, by `time_ticks`: the unit adapts to the tick spacing, seconds when coarse,
+    else milliseconds or microseconds, with thousands separated (`6,268,390 µs`) and the
+    decimals the step needs. The unit is shown per tick, so the axis label carries no fixed
+    unit."""
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
@@ -200,29 +280,25 @@ class _TimeAxis(pg.AxisItem):
         self._rate = float(rate_hz or 0.0)
 
     def tickValues(self, minVal, maxVal, size):
-        """Ticks at round values of the LABELLED time (see set_time_offset), so the
-        offset lanes of All Links tick at the same instants. The axis is in samples, so
-        the offset is too."""
-        off = self._offset * self._rate
-        if not off:
-            return super().tickValues(minVal, maxVal, size)
-        return [(sp, [v - off for v in vals])
-                for sp, vals in super().tickValues(minVal + off, maxVal + off, size)]
+        """Ticks by `time_ticks` at round values of the LABELLED time (see
+        set_time_offset), so the offset lanes of All Links tick at the same instants, in
+        the unit the step reads in (`by_step`)."""
+        fm = QFontMetrics(self.style.get("tickFont") or self.font())
+        ticks = time_ticks(minVal, maxVal, rate_hz=self._rate, px=size,
+                           width=fm.horizontalAdvance, offset_s=self._offset)
+        self._labels = {t.pos: t.text for t in ticks}
+        spacing = ticks[1].pos - ticks[0].pos if len(ticks) > 1 else maxVal - minVal
+        return [(spacing, [t.pos for t in ticks])]
 
     def tickStrings(self, values, scale, spacing):
+        """The labels `tickValues` chose; a value it did not tick is labelled by the same
+        rule at `spacing` (`time_label`)."""
+        labels = getattr(self, "_labels", {})
         if not self._rate:
-            return [f"{v:,.0f}" for v in values]
-        values = [v + self._offset * self._rate for v in values]
-        step_s = (spacing / self._rate) if spacing else 0.0     # tick spacing in seconds
-        if step_s == 0 or step_s >= 1.0:
-            unit, mul = "s", 1.0
-        elif step_s >= 1e-3:
-            unit, mul = "ms", 1e3
-        else:
-            unit, mul = "µs", 1e6
-        step_u = step_s * mul
-        dec = 0 if step_u >= 1 else int(min(6, np.ceil(-np.log10(step_u)) + 1))
-        return [f"{v / self._rate * mul:,.{dec}f} {unit}" for v in values]
+            return [labels.get(v, f"{v:,.0f}") for v in values]
+        step = (spacing or 1.0) / self._rate
+        return [labels.get(v) or time_label(v / self._rate + self._offset, step)
+                for v in values]
 
 
 def _spectro_nyquist(rate) -> float:
@@ -337,6 +413,8 @@ class AudioView(QWidget):
         self._tracks_scroll.setWidgetResizable(True)
         self._tracks_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self._tracks_scroll.setWidget(self._tracks_host)
+        self._empty_note = EmptyHint(self._tracks_scroll.viewport())
+        self._empty_note.say(None)
 
         self._splitter = QSplitter(Qt.Horizontal)
         self._splitter.addWidget(self._chan_scroll)
@@ -432,10 +510,14 @@ class AudioView(QWidget):
         self._lane_colors: dict[tuple, Any] = {}   # (dev, dp, ch) -> QColor (stable; checkbox + curve)
         self._stream_overrides: line_style.Overrides = {}   # the shown Link's stream colours
         self._stream_names: dict = {}            # the shown Link's data-port names (port_names)
-        self._link = None
+        self._link = None                        # the first track, which the others X-link to
+        # The pane's window in capture samples, None for the whole extent. It outlives the
+        # tracks: a rebuild applies it, and only the first track's range signal, connected
+        # after the rebuild applied it, set_x_range_seconds, jog and the cursor follow
+        # write it.
+        self._window: Optional[tuple] = None
         self._cursor_lines: list[Any] = []       # InfiniteLine per plot, parallel to self._plots
         self._bm_marks: list[tuple] = []         # [(sample, label)] to draw across every track
-        self._bm_lines: dict[tuple, Any] = {}    # (id(plot), label) -> InfiniteLine; reused across calls/plots
         self._cursor_sample = 0
         self._row_label = None    # fn(sample) -> 0-based display row, for the hover readout
         # The X axis is in CAPTURE-sample space (not per-channel audio index), so each
@@ -674,6 +756,7 @@ class AudioView(QWidget):
         bookmark lines (new plots, new lines), backgrounds and cursors pick up the new
         theme."""
         self.setStyleSheet(analyzer_stylesheet())
+        self._empty_note.retheme()
         self._recolor_streams()
 
     def _recolor_streams(self) -> None:
@@ -861,6 +944,17 @@ class AudioView(QWidget):
         if changed:
             self._rebuild_plots()
 
+    def _empty_reason(self):
+        """Why the pane has no track, or None: no audio decoded, or every channel hidden.
+        With no store the window's own note says no capture is open."""
+        if self._store is None:
+            return None
+        if not self._store.streams():
+            return "No audio decoded in this capture."
+        if not self._selected():
+            return "Every channel is hidden: tick one in the channel list."
+        return None
+
     def _clear_tracks(self) -> None:
         while self._tracks_layout.count():
             item = self._tracks_layout.takeAt(0)
@@ -875,27 +969,23 @@ class AudioView(QWidget):
         self._link = None
 
     def _rebuild_plots(self, preserve_zoom: bool = True) -> None:
+        """Rebuild the tracks at the pane's window (`_window`); `preserve_zoom=False`, for a
+        new capture, refits it to the whole extent."""
+        self._empty_note.say(self._empty_reason())
         if self._store is None:
             return
-        # Preserve the current X zoom across a channel show/hide (a selection change
-        # shouldn't reset the view); only a new capture (set_store) refits from zero.
-        prev_range = None
-        if preserve_zoom and self._link is not None:
-            try:
-                prev_range = tuple(self._link.getViewBox().viewRange()[0])
-            except Exception:
-                prev_range = None
+        if not preserve_zoom:
+            self._window = None
         self._clear_tracks()
         x_lo, x_hi = self._x_extent()
         for dev, dp, ch in self._selected():
             rate = self._store.rate(dev, dp)             # stored/render rate (not used for x)
-            native = self._store.native_rate(dev, dp)    # on-bus rate (label)
             bits = self._store.sample_bits(dev, dp, ch)
             proc = self._store.processing(dev, dp)
             spectro = (dev, dp, ch) in self._spectro
             name = (self._stream_names.get((dev, dp)) or "").strip()
             title = ((f"{name} · " if name else "") + f"Dev{dev} · DP{dp} · CH{ch}"
-                     + (f" · {native/1000:.1f} kHz" if native else "")
+                     + f" · {rate_label(self._store, dev, dp)}"
                      + (f" · {proc.describe()}" if proc else "")
                      + (f" · spectrogram, {self.spectrogram_frame((dev, dp, ch))}-point"
                         if spectro else ""))
@@ -944,7 +1034,6 @@ class AudioView(QWidget):
                 plot.setXLink(self._link)
             else:
                 self._link = plot
-                plot.sigXRangeChanged.connect(self._emit_range)
             # Shared-cursor line — X is the capture sample directly (no per-channel map).
             line = pg.InfiniteLine(angle=90, movable=False,
                                    pen=pg.mkPen(VizTheme.CURSOR, width=1, style=Qt.DashLine))
@@ -957,15 +1046,17 @@ class AudioView(QWidget):
             pw.scene().sigMouseMoved.connect(
                 lambda pos, p=plot: self._on_plot_hover(pos, p))
             self._tracks_layout.addWidget(pw)
+            plot.bookmark_lines = {}              # label -> InfiniteLine, dies with the plot
             self._plots.append((plot, curve, dev, dp, ch, n))
             self._cursor_lines.append(line)
         # Bound the X view to the full capture so the user can't zoom OUT past it or pan
         # off either end (the tracks are X-linked, so the same extent applies to all).
         for plot, *_rest in self._plots:
             plot.getViewBox().setLimits(xMin=x_lo, xMax=x_hi, maxXRange=x_hi - x_lo)
-        # Restore the pre-rebuild zoom (X-linked, so the link carries every track).
-        if prev_range is not None and self._link is not None:
-            self._link.setXRange(prev_range[0], prev_range[1], padding=0)
+        if self._link is not None:                # X-linked: the first track carries them all
+            lo, hi = self._shown_window() or (x_lo, x_hi)
+            self._link.setXRange(max(x_lo, lo), min(x_hi, hi), padding=0)
+            self._link.sigXRangeChanged.connect(self._on_window)
         self._flush_spectro()                 # each spectrogram lane drawn once, at its range
         # Make the host tall enough that the scroll area actually scrolls.
         self._tracks_host.setMinimumHeight(_TRACK_H * max(1, len(self._plots)) + 8)
@@ -980,25 +1071,16 @@ class AudioView(QWidget):
         self._apply_bookmark_lines()
 
     def _apply_bookmark_lines(self) -> None:
-        """Diff/reuse (like raw_view.set_bookmarks): keep existing lines, update their
-        position/colour/label in place, only create lines for new labels and drop lines
-        for gone labels or plots that no longer exist (e.g. after a channel-selection
-        rebuild); lines are not recreated on every call."""
-        live_plots = {id(plot) for plot, *_rest in self._plots}
-        want = {(pid, label): s for pid in live_plots
-                for s, label in self._bm_marks}
-        for key in list(self._bm_lines):                       # drop stale (plot, label) pairs
-            if key not in want:
-                pid, _label = key
-                plot = next((p for p, *_r in self._plots if id(p) == pid), None)
-                if plot is not None:
-                    plot.removeItem(self._bm_lines[key])
-                del self._bm_lines[key]
+        """Diff/reuse (like raw_view.set_bookmarks): each track keeps its own lines by label
+        (`plot.bookmark_lines`), moved in place, created for new labels and dropped for gone
+        ones; a track's lines go with it."""
+        want = {label for _s, label in self._bm_marks}
         for plot, *_rest in self._plots:
-            pid = id(plot)
+            lines = plot.bookmark_lines
+            for label in [lb for lb in lines if lb not in want]:
+                plot.removeItem(lines.pop(label))
             for sample, label in self._bm_marks:
-                key = (pid, label)
-                line = self._bm_lines.get(key)
+                line = lines.get(label)
                 if line is None:
                     bmc = _bookmark_pair_color(label).name()   # per-pair colour (rotates DP palette)
                     line = pg.InfiniteLine(angle=90, movable=True, pos=sample,
@@ -1010,7 +1092,7 @@ class AudioView(QWidget):
                     line.sigPositionChangeFinished.connect(
                         lambda ln=line, lb=label: self.bookmarkMoved.emit(lb, int(round(ln.value())), True))
                     plot.addItem(line, ignoreBounds=True)
-                    self._bm_lines[key] = line
+                    lines[label] = line
                 elif not getattr(line, "moving", False):        # don't fight an active drag
                     line.setValue(sample)
 
@@ -1040,7 +1122,7 @@ class AudioView(QWidget):
         """Draw a lane for a new range: a waveform at once, a spectrogram lane once the
         burst of range changes ends (or at the next _flush_spectro)."""
         if isinstance(curve, pg.ImageItem):
-            self._spectro_pending[id(plot)] = (plot, curve, dev, dp, ch, bits)
+            self._spectro_pending[plot] = (curve, dev, dp, ch, bits)
             self._spectro_timer.start()
         else:
             self._render(plot, curve, dev, dp, ch, rng, bits)
@@ -1049,13 +1131,15 @@ class AudioView(QWidget):
         """Draw every waiting spectrogram lane now, at its plot's current range."""
         self._spectro_timer.stop()
         pending, self._spectro_pending = self._spectro_pending, {}
-        live = {id(plot) for plot, *_rest in self._plots}
-        for key, (plot, curve, dev, dp, ch, bits) in pending.items():
-            if key in live:
-                self._render(plot, curve, dev, dp, ch, plot.getViewBox().viewRange()[0], bits)
+        for plot, curve, dev, dp, ch, _n in self._plots:
+            if plot in pending:
+                self._render(plot, curve, dev, dp, ch, plot.getViewBox().viewRange()[0],
+                             pending[plot][4])
 
     def _render(self, plot, curve, dev, dp, ch, rng, bits=0) -> None:
-        if self._store is None:
+        """Draw a lane at `rng`; nothing with no store or a closed one (a range change can
+        still arrive while the window closes)."""
+        if self._store is None or self._store.closed:
             return
         if isinstance(curve, pg.ImageItem):
             self._render_spectro(plot, curve, dev, dp, ch, rng, bits)
@@ -1094,9 +1178,8 @@ class AudioView(QWidget):
         ys = np.empty(x.size * 2, dtype=np.float64)
         ys[0::2] = lo
         ys[1::2] = hi
-        curve.setData(xs, ys, connect=self._connect_mask(dev, dp, ch, xi if
-                                                         (sat is not None and sat.size) else None,
-                                                         x))
+        curve.setData(xs, ys, connect=self._connect_mask(
+            dev, dp, ch, np.asarray(x_idx, dtype=np.int64), x))
         self._fit_y(plot, lo, hi)
 
     def _render_stems(self, plot, curve, dots, dev, dp, ch, i0, i1, bits) -> None:
@@ -1186,48 +1269,28 @@ class AudioView(QWidget):
                            nyq + bin_hz))
 
     def _connect_mask(self, dev, dp, ch, xi, x):
-        """Per-point connect mask for the min/max ladder, breaking the line across
-        stretches where no samples were decoded.
+        """Per-point connect mask for the min/max ladder: the line breaks at the store's
+        transport gaps (`AudioStore.transport_gaps`), and nowhere else.
 
-        The waveform is one polyline, so without this a port that stops transporting
-        and resumes later is joined by a straight segment implying audio values that
-        were never on the bus. pyqtgraph's `connect` array is per-VERTEX: entry i is 1
-        to draw i->i+1. Each envelope bin
-        contributes two vertices (lo, hi), and the lo->hi pair must stay joined (it is
-        the bin's extent bar), so only the hi->next-lo link — the odd entries — is
-        cleared at a gap.
+        pyqtgraph's `connect` array is per-VERTEX: entry i is 1 to draw i->i+1. Each
+        envelope bin contributes two vertices (lo, hi), and the lo->hi pair must stay joined
+        (it is the bin's extent bar), so only the hi->next-lo link — the odd entries — is
+        cleared, between bins k and k+1 whose audio-sample indices `xi` straddle a gap
+        index g (xi[k] <= g < xi[k+1]).
 
-        Gaps are found on the RENDERED points, not just the raw sample stream: the
-        envelope decimates to ~2048 bins, so a bin can straddle a hole that no
-        per-bin flag would show. A bin PAIR is disconnected when the underlying
-        index range [xi[k], xi[k+1]] contains a known gap index (searchsorted into
-        the store's gap list), and additionally whenever consecutive bin x-positions
-        jump far beyond the local bin pitch — which also covers the no-position
-        fallback where xi is None.
-
-        Returns the string ``'all'`` when the trace is continuous, so the common
-        case keeps pyqtgraph's default fast path and allocates nothing. It must be
-        ``'all'`` and NOT ``None``: pyqtgraph raises ``ValueError`` on None, and since
-        _render runs from sigXRangeChanged the curve would then not update on zoom."""
+        Returns the string ``'all'`` when the trace is continuous, so the common case keeps
+        pyqtgraph's default fast path and allocates nothing. It must be ``'all'`` and NOT
+        ``None``: pyqtgraph raises ``ValueError`` on None, and since _render runs from
+        sigXRangeChanged the curve would then not update on zoom."""
         n = int(x.size)
-        if n < 2:
+        if n < 2 or self._store is None:
+            return 'all'
+        gaps = self._store.transport_gaps(dev, dp, ch)
+        if not gaps.size:
             return 'all'
         broken = np.zeros(n, dtype=bool)          # broken[k] -> cut bin k -> k+1
-        if xi is not None and self._store is not None:
-            gaps = self._store.transport_gaps(dev, dp, ch)
-            if gaps.size:
-                # A bin pair straddles a gap when some gap index g satisfies
-                # xi[k] <= g < xi[k+1]; count them with one searchsorted per side.
-                lo_i, hi_i = xi[:-1], xi[1:]
-                broken[:-1] |= (np.searchsorted(gaps, hi_i, side="left") -
-                                np.searchsorted(gaps, lo_i, side="left")) > 0
-        # Positional guard: a jump >> the typical bin pitch is a hole regardless of
-        # index bookkeeping (and is the only signal when xi is None). Median pitch is
-        # robust to the gaps themselves.
-        dx = np.diff(x)
-        pitch = float(np.median(dx)) if dx.size else 0.0
-        if np.isfinite(pitch) and pitch > 0.0:
-            broken[:-1] |= dx > pitch * _GAP_BIN_TOLERANCE
+        broken[:-1] = (np.searchsorted(gaps, xi[1:], side="left")
+                       - np.searchsorted(gaps, xi[:-1], side="left")) > 0
         if not broken.any():
             return 'all'                           # continuous — default fast path
         conn = np.ones(n * 2, dtype=np.uint8)
@@ -1248,6 +1311,7 @@ class AudioView(QWidget):
 
     def reset_zoom(self) -> None:
         """Re-fit every track: X to the full capture (Y re-fits via _render)."""
+        self._window = None
         x_lo, x_hi = self._x_extent()
         for plot, _curve, _dev, _dp, _ch, _n in self._plots:
             plot.setXRange(x_lo, x_hi, padding=0)
@@ -1256,37 +1320,59 @@ class AudioView(QWidget):
     def jog(self, direction: int) -> None:
         """Page the view one whole visible width left (direction < 0) or right
         (> 0), keeping the zoom span — for stepping across the capture a screen at a
-        time. Clamped to the full-capture extent. No-op if nothing is plotted."""
-        if self._link is None or not self._plots:
+        time. Clamped to the full-capture extent; with no track it moves the window kept for
+        the next one."""
+        shown = self._shown_window()
+        if shown is None:
             return
-        x0, x1 = self._link.getViewBox().viewRange()[0]
         lo, hi = self._x_extent()
-        rng = paged_range(x0, x1, lo, hi, direction)
+        rng = paged_range(shown[0], shown[1], lo, hi, direction)
         if rng is not None:
-            self._link.setXRange(rng[0], rng[1], padding=0)
+            self._set_window(rng[0], rng[1])
+
+    def _set_window(self, lo: float, hi: float) -> None:
+        """Make lo..hi capture samples, ordered and clamped into the extent the tracks may
+        show (no wider than it, shifted inside it), the pane's window, and show it on the
+        tracks. The window is what the tracks then show."""
+        x_lo, x_hi = self._x_extent()
+        lo, hi = sorted((float(lo), float(hi)))
+        span = min(hi - lo, x_hi - x_lo)
+        lo = min(max(lo, x_lo), x_hi - span)
+        self._window = (lo, lo + span)
+        if self._link is not None:
+            self._link.setXRange(lo, lo + span, padding=0)
+            x0, x1 = self._link.getViewBox().viewRange()[0]
+            self._window = (float(x0), float(x1))
             self._flush_spectro()
 
+    def _shown_window(self) -> Optional[tuple]:
+        """The pane's window in capture samples: the one kept, else with tracks the whole
+        extent, else None."""
+        if self._window is not None:
+            return self._window
+        return self._x_extent() if self._plots else None
+
     # ---- lanes (ui/link_lanes.py): X in seconds of this capture ----
-    def _emit_range(self, _vb, rng) -> None:
+    def _on_window(self, _vb, rng) -> None:
+        """The first track's range changed: it is the pane's window."""
+        self._window = (float(rng[0]), float(rng[1]))
         rate = self._capture_rate or 1.0
-        self.viewRangeChanged.emit(float(rng[0]) / rate, float(rng[1]) / rate)
+        self.viewRangeChanged.emit(self._window[0] / rate, self._window[1] / rate)
 
     def x_range_seconds(self):
-        if self._link is None:
+        shown = self._shown_window()
+        if shown is None:
             return None
-        x0, x1 = self._link.getViewBox().viewRange()[0]
         rate = self._capture_rate or 1.0
-        return float(x0) / rate, float(x1) / rate
+        return shown[0] / rate, shown[1] / rate
 
     def set_x_range_seconds(self, t0: float, t1: float) -> None:
-        """Show t0..t1 seconds of the capture; a range whose samples are not finite numbers
-        is not applied."""
-        if self._link is not None:
-            rate = self._capture_rate or 1.0
-            lo, hi = t0 * rate, t1 * rate
-            if math.isfinite(lo) and math.isfinite(hi):
-                self._link.setXRange(lo, hi, padding=0)
-                self._flush_spectro()
+        """Show t0..t1 seconds of the capture, kept as the pane's window with or without a
+        track; a range whose samples are not finite numbers is not applied."""
+        rate = self._capture_rate or 1.0
+        lo, hi = t0 * rate, t1 * rate
+        if math.isfinite(lo) and math.isfinite(hi):
+            self._set_window(lo, hi)
 
     def _x_extent(self):
         """The X range the tracks may show, in capture samples: the capture, or in All
@@ -1346,11 +1432,12 @@ class AudioView(QWidget):
         if self._store is None:
             return
         s = self._cursor_sample
-        if self._link is not None and self.isVisible() and not self.is_playing:
-            x0, x1 = self._link.getViewBox().viewRange()[0]
+        shown = self._shown_window()
+        if shown is not None and self.isVisible() and not self.is_playing:
+            x0, x1 = shown
             span = x1 - x0
             if span > 0 and not (x0 <= s <= x1):
-                self._link.setXRange(s - span / 2, s + span / 2, padding=0)
+                self._set_window(s - span / 2, s + span / 2)
 
     def _on_plot_click(self, ev, plot, dev, dp, ch) -> None:
         if self._store is None or ev.button() != Qt.LeftButton:
@@ -1391,14 +1478,10 @@ class AudioView(QWidget):
             QToolTip.hideText()
             return
         x = plot.vb.mapSceneToView(scene_pos).x()      # capture sample under the pointer
-        if x < 0:
+        if not 0 <= x < math.inf:                       # left of the capture, or no number
             QToolTip.hideText()
             return
-        try:
-            row = int(self._row_label(int(round(x))))
-        except Exception:                               # noqa: BLE001 - never break hover
-            QToolTip.hideText()
-            return
+        row = int(self._row_label(int(round(x))))
         text = f"Row {row:,}"
         if any(p is plot and isinstance(c, pg.ImageItem) for p, c, *_r in self._plots):
             f = plot.vb.mapSceneToView(scene_pos).y()  # a spectrogram's Y is frequency
@@ -1417,50 +1500,29 @@ class AudioView(QWidget):
         gap = int(first) - int(self._cursor_sample)
         return int(round(gap * float(rate) / self._capture_rate)) if gap > 0 else 0
 
-    def _mix_selected(self, sel, dps):
+    def _mix_selected(self, sel, dps) -> PcmStream:
         """Mono mix of every selected (dev, dp)'s channels at a common 48 kHz rate,
-        attenuated by 1/N so summed full-scale tones don't clip. Each data port's selected
-        channels are averaged to mono, then the port monos are summed and scaled. From the
-        shared cursor; a port whose first sample after the cursor comes later starts that
-        much later in the mix. Returns (bytes, rate, 1, "Int16"); (b"", 0, 0, "Int16") if
-        empty."""
+        attenuated by 1/N so summed full-scale tones don't clip (`_MixPcm`), made a block at
+        a time as it is read. Each data port's selected channels are averaged to mono, then
+        the port monos are summed and scaled. From the shared cursor; a port whose first
+        sample after the cursor comes later starts that much later in the mix, and the mix
+        runs to the end of the longest selected stream, zero-filled where a port has not
+        started or has ended. The mix is one channel of 16-bit PCM ("Int16"); a mix of
+        nothing has no channel and rate 0."""
         target = 48000
-        monos = []
-        leads = []
+        parts = []
         for (d, p) in dps:
             chans = [c for (dd, pp, c) in sel if dd == d and pp == p]
             if not chans:
                 continue
             i0, _ = self._store.index_range_for_samples(
                 d, p, chans[0], self._cursor_sample, self._cursor_sample)
-            pcm, r, nch, _q = self._store.pcm_play(d, p, chans, start=i0, depth=16,
-                                                   target_rate=target)
-            if not pcm or nch == 0:
+            stream = self._store.pcm_stream(d, p, chans, start=i0, depth=16,
+                                            target_rate=target)
+            if not stream.frames or stream.channels == 0:
                 continue
-            arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
-            if nch > 1:
-                arr = arr.reshape(-1, nch).mean(axis=1)   # this DP's channels -> mono
-            # pcm_play reports the rate it produced, which can differ from `target` (a port
-            # of unknown rate is not resampled). Resample to `target` whenever it differs,
-            # so every port is on one clock.
-            if r and int(r) != target:
-                from swi3s_studio.dsp import resample
-                arr = resample(arr, int(r), target).astype(np.float32)
-            monos.append(arr)
-            leads.append(self._lead_frames(d, p, chans[0], i0, target))
-        if not monos:
-            return b"", 0, 0, "Int16"
-        # The mix runs to the end of the longest selected stream, zero-filled where a port
-        # has not started or has ended.
-        n = max(lead + a.size for lead, a in zip(leads, monos))
-        if n == 0:
-            return b"", 0, 0, "Int16"
-        mix = np.zeros(n, dtype=np.float32)
-        for lead, a in zip(leads, monos):
-            mix[lead:lead + a.size] += a
-        mix *= 1.0 / len(monos)                            # anti-clip: average, don't sum
-        out = np.clip(np.rint(mix), -32768, 32767).astype("<i2")
-        return out.tobytes(), target, 1, "Int16"
+            parts.append((self._lead_frames(d, p, chans[0], i0, target), stream))
+        return _MixPcm(parts, target)
 
     def _sweep_reference(self, dps, sel, rate):
         """Pick the selected (dev, dp) whose stream reaches FURTHEST from the cursor,
@@ -1476,7 +1538,7 @@ class AudioView(QWidget):
             c0 = c0s[0]
             j0, _ = self._store.index_range_for_samples(
                 d, p, c0, self._cursor_sample, self._cursor_sample)
-            nat = int(round(self._store.rate(d, p))) or int(rate)
+            nat = self._store.output_rate(d, p)
             remaining = max(0, self._store.samples(d, p, c0)[j0:].size)
             reach = (remaining * (float(rate) / float(max(1, nat)))   # frames in the play-rate domain
                      + self._lead_frames(d, p, c0, j0, int(rate)))
@@ -1507,12 +1569,13 @@ class AudioView(QWidget):
         i0, _i1 = self._store.index_range_for_samples(
             dev, dp, chans[0], self._cursor_sample, self._cursor_sample)
         if len(dps) == 1:
-            pcm, rate, nch, qfmt = self._store.pcm_play(
+            stream = self._store.pcm_stream(
                 dev, dp, chans, start=i0, depth=self._depth,
                 target_rate=self._play_rate_targets.get((int(dev), int(dp))))
         else:
-            pcm, rate, nch, qfmt = self._mix_selected(sel, dps)
-        if nch == 0 or not pcm:
+            stream = self._mix_selected(sel, dps)
+        rate, nch, qfmt = stream.rate, stream.channels, stream.qt_format
+        if nch == 0 or not stream.frames:
             return
         device = self._selected_device()
         if device is None or device.isNull():
@@ -1522,7 +1585,6 @@ class AudioView(QWidget):
         if self._play_origin is None or self._paused_at != self._cursor_sample:
             self._play_origin = int(self._cursor_sample)
         self._paused_at = None
-        pcm = self._declick(pcm, int(rate), int(nch), qfmt)
         fmt = QAudioFormat()
         fmt.setSampleRate(int(rate))
         fmt.setChannelCount(int(nch))
@@ -1531,8 +1593,10 @@ class AudioView(QWidget):
         sample_bytes = 4 if qfmt == "Int32" else 2
         fade_frames = max(1, int(rate * _FADE_MS / 1000.0))
         # Feed from a never-short-reading source (see _PcmSource): no underrun
-        # glitches, no end-of-data, and stop() fades in software.
-        self._source = _PcmSource(pcm, int(nch), sample_bytes, fade_frames)
+        # glitches, no end-of-data, de-click ramps at the clip's ends, and stop() fades in
+        # software.
+        self._source = _PcmSource(stream, int(nch), sample_bytes, fade_frames,
+                                  declick_frames=int(rate * _FADE_MS / 1000.0))
         self._sink.start(self._source)
         self.assumed_rate_streams = [(d, p) for d, p in dps if not self._store.rate_known(d, p)]
         self.playStarted.emit()
@@ -1543,8 +1607,8 @@ class AudioView(QWidget):
         #
         # Cursor sweep reference: the selected data port whose stream extends FURTHEST
         # from the cursor, since the mix plays to the LONGEST stream (_sweep_reference).
-        ref = self._sweep_reference(dps, sel, int(rate)) or (dev, dp, chans[0], i0,
-                                                             int(round(self._store.rate(dev, dp))) or int(rate))
+        ref = (self._sweep_reference(dps, sel, int(rate))
+               or (dev, dp, chans[0], i0, self._store.output_rate(dev, dp)))
         ref_dev, ref_dp, ref_ch, ref_i0, ref_native = ref
         self._play_dev, self._play_dp, self._play_chan0 = ref_dev, ref_dp, ref_ch
         self._play_start_idx = int(ref_i0)
@@ -1552,7 +1616,7 @@ class AudioView(QWidget):
                                   if len(dps) > 1 else 0)
         self._play_rate = int(rate)
         self._play_idx_per_frame = (ref_native / float(rate)) if rate else 1.0
-        self._play_nframes = len(pcm) // (nch * sample_bytes)
+        self._play_nframes = self._source.total_frames
         self._play_fade_frames = fade_frames
         self._play_timer.start()
         self._want_play = True
@@ -1635,23 +1699,6 @@ class AudioView(QWidget):
             self._apply_cursor()                 # move our own lines immediately
             self.playCursorMoved.emit(int(samp))  # and the shared cursor
 
-    def _declick(self, pcm: bytes, rate: int, nch: int, qfmt: str) -> bytes:
-        """Apply a 50 ms fade-in and fade-out to the PLAYBACK pcm buffer (a copy
-        extracted for output — the decoded audio is left untouched), so playback
-        starts and ends at zero instead of a discontinuity that pops. Start/stop
-        points are arbitrary within the decoded waveform, hence the ramp lives on
-        the playback copy here, not in the stored samples."""
-        dtype = np.int32 if qfmt == "Int32" else np.int16
-        a = np.frombuffer(pcm, dtype=dtype)
-        frames = a.size // nch if nch else 0
-        if frames < 2:
-            return pcm
-        nfade = max(1, min(int(rate * _FADE_MS / 1000.0), frames // 2))
-        block = a.reshape(frames, nch).astype(np.float32)
-        block[:nfade] *= np.linspace(0.0, 1.0, nfade, dtype=np.float32)[:, None]
-        block[frames - nfade:] *= np.linspace(1.0, 0.0, nfade, dtype=np.float32)[:, None]
-        return np.rint(block).astype(dtype).tobytes()
-
     def stop(self) -> None:
         """User-initiated stop/pause: ask the source to ramp to silence over 50 ms (a fade in
         the sample stream, see _PcmSource; the sink volume is not used), then let the sweep
@@ -1715,43 +1762,10 @@ class AudioView(QWidget):
         return len(self._plots)
 
     def visible_sample_range(self):
-        """The visible window as a capture-sample span (s0, s1), the X range every
-        track shares, or None with no tracks. Each stream maps it to its own sample
-        indices (AudioStore.stream_index_range), since streams differ in rate and
-        start position."""
-        if not self._plots or self._store is None:
+        """The pane's window as a capture-sample span (s0, s1), with or without tracks, or
+        None with no window and no track. Each stream maps it to its own sample indices
+        (AudioStore.stream_index_range), since streams differ in rate and start position."""
+        shown = self._shown_window() if self._store is not None else None
+        if shown is None:
             return None
-        x0, x1 = self._plots[0][0].viewRange()[0]
-        return int(max(0, x0)), int(max(0, x1))
-
-    def visible_index_range(self):
-        """The visible window as the first plot channel's [i0, i1) audio-sample-index
-        slice, the form set_visible_index_range restores. The plot X is capture
-        samples, so map it back through the channel's sample positions. The indices
-        belong to that one channel: another stream's slice of the same window comes
-        from visible_sample_range."""
-        if not self._plots or self._store is None:
-            return None
-        plot, _c, dev, dp, ch, _n = self._plots[0]
-        x0, x1 = plot.viewRange()[0]
-        i0, i1 = self._store.index_range_for_samples(
-            dev, dp, ch, int(max(0, x0)), int(max(0, x1)))
-        return int(i0), int(i1)
-
-    def set_visible_index_range(self, rng) -> None:
-        """Restore a previously captured index-domain window (used to hold the zoom
-        across a re-decode that keeps the same streams, e.g. an SSP phase step). The
-        plot X is capture samples, so convert the index range through the first plot
-        channel's positions. No-op if there are no plots or the range is degenerate."""
-        if not self._plots or self._link is None or not rng or self._store is None:
-            return
-        i0, i1 = rng
-        if i1 <= i0:
-            return
-        _plot, _c, dev, dp, ch, _n = self._plots[0]
-        s0 = self._store.sample_at_index(dev, dp, ch, int(i0))
-        s1 = self._store.sample_at_index(dev, dp, ch, int(i1))
-        if s0 is None or s1 is None or s1 <= s0:
-            return
-        self._link.setXRange(int(s0), int(s1), padding=0)
-        self._flush_spectro()
+        return int(max(0, shown[0])), int(max(0, shown[1]))

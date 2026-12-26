@@ -13,6 +13,7 @@ import io
 
 import pytest
 import swi3score
+from config_text import text_of
 
 from swi3s_studio.model.bus_config import BusConfig, demo_config
 from swi3s_studio.model.viz_engine import build_bus_model
@@ -32,8 +33,8 @@ def _csv(tmp_path, cells: dict[str, str], dp1: dict[str, str] | None = None) -> 
 
 
 def _core_rate_khz(path: str) -> float:
-    settings = swi3score.DecoderSettings()
-    settings.config_csv_path = path
+    settings = swi3score.DecoderSettings(starts_at_cold_start=True)
+    settings.config_text = text_of(path)
     d = swi3score.Decoder(swi3score.MemorySampleSource([False] * 20_000, 98_304_000, 4),
                           settings)
     d.run()
@@ -82,7 +83,7 @@ def test_a_disabled_port_with_channels_is_left_out_of_the_ssp_interval(panel, tm
     assert not viz.data_ports[1].enabled and iface.data_ports[1].config._num_channels == 1
     assert panel._ssp_value.text() == "8"
     assert iface.pattern_lcm([d.enabled for d in viz.data_ports]) == 8
-    assert swi3score.pattern_period(path, 1 << 20) == 8
+    assert swi3score.pattern_period(text_of(path), 1 << 20) == 8
     assert iface.interval_lcm == 24
 
 

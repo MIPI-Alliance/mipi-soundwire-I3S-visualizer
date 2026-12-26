@@ -16,9 +16,10 @@ import io
 
 import pytest
 import swi3score
+from config_files import current_file
+from config_text import text_of
 
 from swi3s_studio import import_notes
-from swi3s_studio.ingest import visualizer_csv
 from swi3s_studio.model import viz_engine
 from swi3s_studio.model.bus_config import BusConfig, demo_config
 from swi3s_studio.model.grid_slots import GridSlot
@@ -74,7 +75,7 @@ def _legacy(tmp_path, enabled, polarity):
                     f"CDS Guard Enabled,{enabled}\nCDS Guard Polarity,{polarity}\n",
                     encoding="utf-8")
     with import_notes.collect() as notes:
-        out = visualizer_csv.normalized_path(str(path))
+        out = current_file(str(path))
     assert [n.message for n in notes] == []
     return out
 
@@ -90,7 +91,7 @@ def _loaders(path):
     and the BusConfig notes."""
     with import_notes.collect() as bus_notes:
         cfg = BusConfig.from_csv(path)
-    native = swi3score.config_from_csv(path)
+    native = swi3score.read_config(text_of(path)).fields
     with import_notes.collect():
         _model, iface, _viz = build_bus_model(path, 4)
     got = [
@@ -110,7 +111,7 @@ def test_the_three_loaders_read_enable_and_polarity_alike(tmp_path, case):
     assert got == [(enable, polarity)] * 3
     # The polarity is never reported, whatever the enables.
     assert not any("CDS_GuardPolarity" in m for m in notes)
-    assert not any("CDS_GuardPolarity" in w for w in swi3score.csv_warnings(path))
+    assert not any("CDS_GuardPolarity" in w for w in swi3score.read_config(text_of(path)).warnings)
 
 
 @pytest.mark.parametrize("enabled,polarity,en,pol", [
@@ -150,8 +151,7 @@ def test_a_csv_round_trip_keeps_polarity_1_with_the_guard_off(tmp_path):
 def test_a_disabled_guard_s_polarity_reaches_the_expected_register(tmp_path):
     """Device 0's guard is off and its polarity row reads 1: its expected CDS register
     carries GuardPolarity and not GuardEnable."""
-    regs = {(d, a): v for d, a, v in swi3score.registers_from_csv(
-        _write(tmp_path, [_row("CDS_GuardPolarity_REG_PerSource", _POL)]))}
+    regs = {(d, a): v for d, a, v in swi3score.registers_from_config(text_of(_write(tmp_path, [_row("CDS_GuardPolarity_REG_PerSource", _POL)])))}
     assert (regs[(0, _CDS_GUARD_REG)] >> 2) & 0x3 == 0b01
 
 

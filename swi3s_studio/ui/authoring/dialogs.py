@@ -44,10 +44,15 @@ from ...model.bus_config import (
     CDS_DRIVE_SPECIAL,
     CDS_EDE_FULL_UI,
     CDS_EDE_HALF_EARLY,
+    MAX_DEVICE_NUMBER,
+    Device,
+    DeviceRef,
+    Manager,
+    device_label,
 )
+from .. import plain
 from ..theme import VizTheme
 
-MANAGER = -1                              # device id for the Manager
 _SELECTED = "#4CAF50"                     # green
 _UNSELECTED = "#808080"                   # grey
 # One selected colour for every selector, "Off" included: green means "this is the chosen
@@ -159,40 +164,42 @@ class _OkCancel(QDialogButtonBox):
 
 
 class DeviceSelectorDialog(QDialog):
-    def __init__(self, parent, initial_device: int = 0, dp_index: int = 0) -> None:
+    """Pick the Manager or Device 0..MAX_DEVICE_NUMBER for a data port. `device` is the
+    selection; a port whose device names no device on the bus opens with no button selected
+    and keeps that device unless one is picked."""
+
+    def __init__(self, parent, initial_device: DeviceRef = Device(0),
+                 dp_index: int = 0) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"DP{dp_index} Device Selection")
-        self.device = initial_device
-        self._btns: dict[int, QPushButton] = {}
+        self.device: DeviceRef = initial_device
+        self._btns: dict[DeviceRef, QPushButton] = {}
 
         root = QVBoxLayout(self)
         root.addWidget(QLabel("Select Device:"))
         grid = QGridLayout()
-        order = [MANAGER] + list(range(12))
-        labels = {MANAGER: "M", **{i: str(i) for i in range(12)}}
-        for n in order:
-            b = _toggle_btn(labels[n])
+        order: List[DeviceRef] = [Manager()]
+        order += [Device(i) for i in range(MAX_DEVICE_NUMBER + 1)]
+        for ref in order:
+            b = _toggle_btn(str(ref.number) if isinstance(ref, Device) else "M")
             b.setFixedWidth(38)
-            b.clicked.connect(lambda _c=False, d=n: self._select(d))
-            self._btns[n] = b
+            b.clicked.connect(lambda _c=False, d=ref: self._select(d))
+            self._btns[ref] = b
         # Row 0: M + 0..6 ; Row 1: 7..11
-        grid.addWidget(self._btns[MANAGER], 0, 0)
-        for i in range(7):
-            grid.addWidget(self._btns[i], 0, i + 1)
-        for i in range(7, 12):
-            grid.addWidget(self._btns[i], 1, i - 7)
+        for k, ref in enumerate(order):
+            grid.addWidget(self._btns[ref], k // 8, k % 8)
         root.addLayout(grid)
-        self._sel_label = QLabel()
+        self._sel_label = plain.label()
         root.addWidget(self._sel_label)
         root.addWidget(_OkCancel(self))
         self._select(initial_device)
 
-    def _select(self, d: int) -> None:
+    def _select(self, d: DeviceRef) -> None:
         self.device = d
         for n, b in self._btns.items():
             b.setStyleSheet(_SEL_CSS if n == d else _UNSEL_CSS)
-        self._sel_label.setText("Selected: Manager" if d == MANAGER
-                                else f"Selected: Device {d}")
+        self._sel_label.setText(f"Selected: {device_label(d)}" if d in self._btns
+                                else f"Selected: {device_label(d)} (names no device)")
 
 
 class ChannelSelectorDialog(QDialog):
@@ -212,7 +219,7 @@ class ChannelSelectorDialog(QDialog):
             self._btns.append(b)
             row.addWidget(b)
         root.addLayout(row)
-        self._count = QLabel()
+        self._count = plain.label()
         root.addWidget(self._count)
         actions = QHBoxLayout()
         clear = QPushButton("Clear"); clear.clicked.connect(self._clear)
@@ -274,7 +281,7 @@ class GuardSelectorDialog(QDialog):
         grid.setVerticalSpacing(8)
         grid.setColumnStretch(1, 1)
         for row, text in enumerate(("Enable", "Polarity")):
-            lab = QLabel(text)
+            lab = plain.label(text)
             lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             grid.addWidget(lab, row, 0)
         root.addWidget(QLabel("Select Guard:"))
@@ -447,7 +454,7 @@ class DisplayOptionsDialog(QDialog):
         for w in (self._s, self._c, self._b):
             row.addWidget(w)
         root.addLayout(row)
-        self._preview = QLabel()
+        self._preview = plain.label()
         root.addWidget(self._preview)
         root.addWidget(_OkCancel(self))
         self._refresh()
@@ -505,7 +512,7 @@ class GridLabelFieldsDialog(QDialog):
         for w in (self._s, self._c, self._b):
             row.addWidget(w)
         root.addLayout(row)
-        self._preview = QLabel()
+        self._preview = plain.label()
         root.addWidget(self._preview)
         self._all = None
         if apply_all:
@@ -607,7 +614,7 @@ class _CdsPerSourceDialog(QDialog):
         self._rows: List[dict] = []
 
         root = QVBoxLayout(self)
-        root.addWidget(QLabel(self.PROMPT))
+        root.addWidget(plain.label(self.PROMPT))
 
         # One grid, no scroll area: thirteen rows at ~34 px is a ~560 px dialog, and the
         # "All sources" strip shares the rows' columns.
@@ -631,7 +638,7 @@ class _CdsPerSourceDialog(QDialog):
         grid.addWidget(_hline(), 1, 0, 1, len(self.OPTIONS) + 1)
 
         for i, label in enumerate(_CDS_SOURCE_LABELS):
-            lab = QLabel(label)
+            lab = plain.label(label)
             lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             grid.addWidget(lab, i + 2, 0)
             every_label.append(lab)
@@ -694,13 +701,13 @@ class CdsGuardDialog(QDialog):
         self._rows: List[dict] = []
 
         root = QVBoxLayout(self)
-        root.addWidget(QLabel(self.PROMPT))
+        root.addWidget(plain.label(self.PROMPT))
         grid = QGridLayout()
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(4)
 
         for col, text in ((1, "Enable"), (2, "Polarity")):
-            head = QLabel(text)
+            head = plain.label(text)
             head.setStyleSheet(f"color:{VizTheme.TEXT_DIM};")
             grid.addWidget(head, 0, col, 1, 1 if col == 1 else 2, alignment=Qt.AlignLeft)
 
@@ -732,7 +739,7 @@ class CdsGuardDialog(QDialog):
         grid.addWidget(_hline(), 2, 0, 1, 4)
 
         for i, label in enumerate(_CDS_SOURCE_LABELS):
-            lab = QLabel(label)
+            lab = plain.label(label)
             lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             grid.addWidget(lab, i + 3, 0)
             every_label.append(lab)
@@ -978,7 +985,7 @@ class CdsSettingsDialog(QDialog):
         self.setFixedWidth(max(self._WIDTH, self.sizeHint().width(), _title_width(self)))
 
     def _add_label(self, text: str) -> None:
-        lab = QLabel(text)
+        lab = plain.label(text)
         lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._grid.addWidget(lab, self._row, 0)
 

@@ -6,11 +6,20 @@ it recurs in a big capture, so the caller can drop a bookmark at each occurrence
 
 **Logical data pattern — rate-independent.** Each capture is reduced to its per-UI
 DATA bits: the data-line level (0/1) sampled at each clock edge, in order — the same
-bit stream the decoder reads off the wire (the clock defines the sampling points, so
-the (data, clock) waveform is captured with the clock implicit). Because it is the
-ORDERED sequence of sampled bits — not absolute sample counts — it carries no
-sample-rate information, so the same signal captured at a different rate reduces to the
-SAME sequence.
+bit stream the decoder reads off the wire — with the clock's gaps in time and the data
+activity inside each gap beside them. The bits are the ORDERED sequence, not absolute
+sample counts, so the same signal captured at a different rate reduces to the SAME bits.
+
+RULE: a match agrees on at least `score_threshold` of the data bits, and on every clock gap
+and every gap's data activity: each clock gap of the sub, in time, equals the main's
+corresponding gap within one sample of each capture plus a jitter budget of one sample of
+the coarser capture on each edge (`_shape_tolerance`); and each gap's extra data activity
+(its data edges, less one if the data level changed across it) is equal, where a data edge
+within the tolerance of a clock edge may count on either side of it (`_activity`). A gap
+whose true difference exceeds twice the tolerance, or a pair of data edges further than twice
+the tolerance from every clock edge that one capture holds and the other does not, is always
+refused; one waveform sampled by two captures at any phases, with edge jitter within the
+budget, is always accepted.
 
 **Matching.** Finding the sub is a direct search for its bit SEQUENCE inside the main's.
 For normal-size captures the per-offset match count is computed with a direct sliding
@@ -29,7 +38,6 @@ import os
 import sys
 import time
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -45,20 +53,15 @@ def _timed(label, fn, *args, **kw):
         return fn(*args, **kw)
     t = time.perf_counter()
     r = fn(*args, **kw)
-    n = None
-    if args and hasattr(args[0], "__len__"):
-        try:
-            n = len(args[0])
-        except Exception:  # noqa: BLE001
-            n = None
+    n = len(args[0]) if args and isinstance(args[0], SymbolSequence) else None
     print(f"[locate] {label}: {time.perf_counter() - t:.2f}s"
           + (f" (n={n:,})" if n else ""), file=sys.stderr, flush=True)
     return r
 
-# A match must agree on at least this FRACTION of the sub's symbols. We look
-# for near-exact occurrences: a genuine recurrence reproduces the logical (data, clock)
-# waveform exactly (score 1.0) even across sample rates, while a coincidental overlap of
-# unrelated traffic scores far lower. 0.98 admits only a stray flipped symbol.
+# A match must agree on at least this FRACTION of the sub's data bits (and on the clock's
+# timing, module header). A genuine recurrence reproduces the data bits exactly (score 1.0)
+# even across sample rates, while a coincidental overlap of unrelated traffic scores far
+# lower. 0.98 admits only a stray flipped bit.
 DEFAULT_SCORE_THRESHOLD = 0.98
 
 # Above this many (offsets × sub-symbols) multiply-adds, the direct numpy.convolve
@@ -75,30 +78,26 @@ _MAX_HITS = 8192
 
 @dataclass
 class SymbolSequence:
-    """A capture reduced to its rate-independent logical DATA pattern.
+    """A capture reduced to its logical (data, clock) pattern.
 
     ``syms``    one uint8 per clock edge: the data-line level (0/1) sampled at that
-                clock edge — the per-UI data bit the decoder reads off the wire. The
-                clock defines the sampling points, so this sequence is the logical
-                (data, clock) waveform with the clock implicit; it carries no absolute
-                sample-rate information, so the same signal at a different rate reduces
-                to the SAME sequence.
-    ``samples`` the MAIN-capture sample number of each clock edge, so a match index
-                maps back to a sample number for bookmarking.
+                clock edge — the per-UI data bit the decoder reads off the wire. It
+                carries no absolute sample-rate information, so the same signal at a
+                different rate reduces to the SAME sequence.
+    ``samples`` the capture's sample number of each clock edge, so a match index maps
+                back to a sample number for bookmarking.
+    ``gaps``    the samples between consecutive clock edges (one fewer than edges).
+    ``data``    the capture's data edges, as it holds them.
+    ``rate``    the capture's sample rate, which puts `gaps` in time.
     """
     syms: np.ndarray
     samples: np.ndarray
+    gaps: np.ndarray = None  # type: ignore[assignment]
+    data: np.ndarray = None  # type: ignore[assignment]
+    rate: float = 1.0
 
     def __len__(self) -> int:
         return int(self.syms.size)
-
-
-def _levels_at(edges: np.ndarray, initial: bool, points: np.ndarray) -> np.ndarray:
-    """Vectorised logic level of a line at each of `points`: `initial` XORed with the
-    parity of the number of transitions at or before the point (each edge toggles the
-    level). One searchsorted call."""
-    n = _ss(edges, np.asarray(points, dtype=np.int64), side="right")
-    return np.bool_(initial) ^ (n.astype(np.int64) & 1).astype(bool)
 
 
 def capture_to_symbols(capture) -> SymbolSequence:
@@ -110,25 +109,62 @@ def capture_to_symbols(capture) -> SymbolSequence:
     decoder's rule: a data transition ON a clock-edge sample is not yet seen by that edge."""
     clk = np.asarray(capture.clock_edges, dtype=np.int64)
     dat = np.asarray(capture.data_edges, dtype=np.int64)
+    rate = float(capture.sample_rate_hz) or 1.0
     if clk.size == 0:
         return SymbolSequence(syms=np.zeros(0, dtype=np.uint8),
-                              samples=np.zeros(0, dtype=np.uint64))
-    dlevel = _levels_at(dat, capture.initial_data,          # data bit at each clock edge
-                        np.maximum(clk - 1, 0))
-    return SymbolSequence(syms=dlevel.astype(np.uint8),
-                          samples=clk.astype(np.uint64))
+                              samples=np.zeros(0, dtype=np.uint64),
+                              gaps=np.zeros(0, dtype=np.int64),
+                              data=capture.data_edges, rate=rate)
+    seen = _ss(dat, np.maximum(clk - 1, 0), side="right").astype(np.int64)  # data edges read
+    dlevel = np.bool_(capture.initial_data) ^ ((seen & 1) == 1)   # data bit at each clock edge
+    return SymbolSequence(syms=dlevel.astype(np.uint8), samples=clk.astype(np.uint64),
+                          gaps=np.diff(clk), data=capture.data_edges, rate=rate)
 
 
-def _swapped(capture):
-    """A view of `capture` with clock and data lines exchanged. Different acquisitions
-    may disagree on which physical line is 'clock' (a .wfm auto-picks the busier line; a
-    digital import may fix it to a channel index). Locating tries this swapped view as a
-    fallback. capture_to_symbols only reads these four attributes."""
-    return SimpleNamespace(clock_edges=capture.data_edges,
-                           data_edges=capture.clock_edges,
-                           initial_clock=capture.initial_data,
-                           initial_data=capture.initial_clock,
-                           sample_rate_hz=capture.sample_rate_hz)
+# Gaps compared at a time when a candidate's clock timing is checked (bounded scratch).
+_SHAPE_CHUNK = 1 << 16
+
+
+def _shape_tolerance(main: SymbolSequence, sub: SymbolSequence) -> float:
+    """The seconds two corresponding clock gaps may differ by: one sample of each capture
+    (each quantises an edge to under one of its samples) plus a jitter budget of one sample
+    of the coarser capture on each of the gap's two edges."""
+    return 1.0 / main.rate + 1.0 / sub.rate + 2.0 / min(main.rate, sub.rate)
+
+
+def _activity(seq: SymbolSequence, lo: int, hi: int, tol: float) -> tuple:
+    """(low, high): per clock gap lo..hi-1 of `seq`, the least and most extra data activity it
+    can hold (its data edges, less one when odd). A data edge on a clock edge's sample is in
+    the gap that edge opens; one within `tol` seconds of a clock edge may count in either gap
+    beside that edge."""
+    c = seq.samples[lo:hi + 1].astype(np.int64)
+    d = seq.data[int(_ss(seq.data, int(c[0]))):int(_ss(seq.data, int(c[-1])))].astype(np.int64)
+    g = np.searchsorted(c, d, side="right") - 1
+    n = hi - lo
+    opens = (d - c[g]) / seq.rate <= tol
+    closes = (c[g + 1] - d) / seq.rate <= tol
+    inner = np.bincount(g[~(opens | closes)], minlength=n)
+    spill = np.bincount(g, minlength=n)
+    spill[1:] += np.bincount(g[closes], minlength=n)[:-1]     # from the gap before, across
+    spill[:-1] += np.bincount(g[opens], minlength=n)[1:]      # from the gap after, across
+    return inner & ~np.int64(1), spill & ~np.int64(1)
+
+
+def _shape_matches(main: SymbolSequence, sub: SymbolSequence, o: int) -> bool:
+    """Whether the main's clock gaps and their data activity from clock edge `o` agree with
+    the sub's (module header)."""
+    m = int(sub.gaps.size)
+    tol = _shape_tolerance(main, sub)
+    for lo in range(0, m, _SHAPE_CHUNK):
+        hi = min(m, lo + _SHAPE_CHUNK)
+        a = main.gaps[o + lo:o + hi] / main.rate
+        if np.any(np.abs(a - sub.gaps[lo:hi] / sub.rate) > tol):
+            return False
+        main_lo, main_hi = _activity(main, o + lo, o + hi, tol)
+        sub_lo, sub_hi = _activity(sub, lo, hi, tol)
+        if np.any(np.maximum(main_lo, sub_lo) > np.minimum(main_hi, sub_hi)):
+            return False
+    return True
 
 
 def _match_counts(main_syms: np.ndarray, sub_syms: np.ndarray) -> np.ndarray:
@@ -255,7 +291,12 @@ def _search_one(main_seq, sub_seq, score_threshold: float, max_matches: int):
         if hit.size > _MAX_HITS:
             hit = hit[:_MAX_HITS]
             cuts["hits_capped"] = True
-        collapsed = _collapse(list(hit), [counts[i] / m for i in hit], m)
+        hit = [int(o) for o in hit if _shape_matches(main_seq, sub_seq, int(o))]
+        if not hit:
+            return [], dict(best, shape_matched=False), cuts
+        top = max(hit, key=lambda o: counts[o])
+        best = _rec(top, counts[top] / m)
+        collapsed = _collapse(hit, [counts[i] / m for i in hit], m)
         matches = [_rec(o, sc) for o, sc in collapsed]
     else:
         # Huge main: exact byte-substring search (O(N)); a genuine occurrence is exact.
@@ -264,6 +305,10 @@ def _search_one(main_seq, sub_seq, score_threshold: float, max_matches: int):
         # then collapse to one occurrence; beyond the cap the sub simply isn't distinctive.
         hits, cuts["hits_capped"] = _exact_offsets(main_seq.syms, sub_seq.syms,
                                                    limit=_MAX_HITS)
+        shaped = [o for o in hits if _shape_matches(main_seq, sub_seq, int(o))]
+        if hits and not shaped:
+            return [], dict(_rec(hits[0], 1.0), shape_matched=False), cuts
+        hits = shaped
         if not hits:
             frac, bi = _best_partial(main_seq.syms, sub_seq.syms)
             return [], (_rec(bi, frac) if bi is not None else dict(_NONE)), cuts
@@ -292,9 +337,9 @@ def locate_subcapture(main, sub, *, max_matches: int = 64,
     rate-independent. `score_threshold` is the minimum fraction of matching symbols
     (default near-exact).
 
-    Raises ValueError for a PHY3 (DLV) capture, `main` or `sub`: its two lines are
-    complementary, so sampling the data line at the clock edges yields a bit stream with
-    no information (it alternates), and every sub would match everywhere.
+    Raises ValueError for a PHY3 (DLV) capture, `main` or `sub` (`dlv_detect.capture_family`):
+    its two lines are complementary, so sampling the data line at the clock edges yields a
+    bit stream with no information (it alternates), and every sub would match everywhere.
 
     Orientation: `sub` is searched as-loaded first; if that finds nothing it is retried
     with clock/data SWAPPED, so a sub whose lines were assigned opposite to `main`'s
@@ -312,9 +357,9 @@ def locate_subcapture(main, sub, *, max_matches: int = 64,
         {"start_sample": int, "end_sample": int, "score": float}
     Empty list if nothing meets `score_threshold`.
     """
-    from .dlv_detect import is_complementary
+    from .dlv_detect import capture_family
     for role, cap in (("main", main), ("sub", sub)):
-        if is_complementary(cap):
+        if capture_family(cap).kind == "DLV":
             raise ValueError(
                 f"The {role} capture is a PHY3 (DLV) differential pair: its data line is "
                 f"the complement of its clock, so there is no per-UI data bit to match. "
@@ -332,7 +377,7 @@ def locate_subcapture(main, sub, *, max_matches: int = 64,
 
     if not matches:
         _p(0.80, "Searching (clock/data swapped)…")
-        swapped_seq = _timed("reduce sub (swapped)", capture_to_symbols, _swapped(sub))
+        swapped_seq = _timed("reduce sub (swapped)", capture_to_symbols, sub.exchanged())
         swap_matches, swap_best, swap_cuts = _timed(
             "search swapped", _search_one, main_seq, swapped_seq, score_threshold,
             max_matches)
@@ -347,6 +392,7 @@ def locate_subcapture(main, sub, *, max_matches: int = 64,
         diagnostics["best_score"] = best["score"]
         diagnostics["best_start_sample"] = best["start_sample"]
         diagnostics["best_end_sample"] = best["end_sample"]
+        diagnostics["shape_matched"] = best.get("shape_matched", True)
         diagnostics["orientation"] = orientation
         diagnostics["total_matches"] = cuts["total"]
         diagnostics["hits_capped"] = cuts["hits_capped"]

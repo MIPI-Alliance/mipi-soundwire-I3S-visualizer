@@ -18,8 +18,6 @@ not carry a bit's port mode, scrambler flag or display fields.
 from __future__ import annotations
 
 import argparse
-import contextlib
-import logging
 import os
 import sys
 
@@ -107,17 +105,6 @@ def parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     return args, [argv[0], *rest]
 
 
-@contextlib.contextmanager
-def _logging_silenced():
-    """Suppress every log record inside the block, restoring the prior threshold after."""
-    prior = logging.root.manager.disable
-    logging.disable(logging.CRITICAL)
-    try:
-        yield
-    finally:
-        logging.disable(prior)
-
-
 def _report(text: str, out) -> None:
     """Print one report line to `out`. A character the stream's encoding cannot hold (a
     non-ASCII path or message on a legacy code page) is written as a backslash escape, so
@@ -156,44 +143,32 @@ def run_headless(config: str, output: str, out=None) -> int:
               file=sys.stderr)
         return _EXIT_ERROR
 
-    from .model.viz_engine import MAX_AUTHORED_ROWS, build_bus_model, issues_from_model
-    from .swviz.io.csv_handler import CSVHandler
-    from .swviz.io.json_handler import JSONHandler
-    from .swviz.models.interface import Interface
-    from .swviz.viz import VizConfig
-
-    # RowsToDraw is clamped to 1..MAX_AUTHORED_ROWS, the range the UI applies. Read it first
-    # so the clamp can be REPORTED rather than applied behind the caller's back. Parsing the
-    # CSV twice is cheap next to building the model. A CSV that does not load is reported by
-    # build_bus_model below, so the probe only reads rows from a successful load. The probe's
-    # log output is silenced and so is the build of a CSV the probe could not load, so the
-    # handler's message reaches the caller once, in the error line.
-    rows: int | None = None
-    unloadable = False
-    try:
-        probe = VizConfig()
-        with _logging_silenced():
-            loaded = CSVHandler.load_csv(config, Interface(), probe).success
-        unloadable = not loaded
-        wanted = int(probe.rows_to_draw)
-        clamped = max(1, min(wanted, MAX_AUTHORED_ROWS))
-        if loaded and clamped != wanted:
-            print(f"note: {config} asks for {wanted} rows; building {clamped} "
-                  f"(the same range the UI's Export applies)", file=sys.stderr)
-            rows = clamped
-    except Exception:                                     # noqa: BLE001 - the real load reports
-        rows = None
+    import tempfile
 
     from . import import_notes
+    from .model.bus_config import BusConfig, Target
+    from .model.viz_engine import authored_rows, build_bus_model, issues_from_model
+    from .swviz.io.json_handler import JSONHandler
+
+    # The UI's Export Bus Model path: the config is read by the config reader into a
+    # BusConfig, written as the Visualizer-bound text and built from that.
     try:
-        with import_notes.collect() as notes, \
-                (_logging_silenced() if unloadable else contextlib.nullcontext()):
-            bus_model, _iface, _viz = build_bus_model(config, rows)
-    except Exception as exc:                              # noqa: BLE001 - report, don't traceback
+        with import_notes.collect() as notes:
+            cfg = BusConfig.from_csv(config)
+            rows, rows_note = authored_rows(cfg.rows_to_draw)
+            with tempfile.TemporaryDirectory() as d:
+                path = cfg.to_csv_file(os.path.join(d, os.path.basename(config)),
+                                       Target.VISUALIZER)
+                bus_model, _iface, _viz = build_bus_model(path, rows)
+    except (OSError, ValueError) as exc:
         print(f"error: could not build a model from {config}: {exc}", file=sys.stderr)
         return _EXIT_ERROR
     for note in notes:
         print(f"warning: {note}", file=sys.stderr)
+    for replaced in cfg.visualizer_notes():
+        print(f"warning: {replaced}", file=sys.stderr)
+    if rows_note is not None:
+        print(f"note: {rows_note.message}", file=sys.stderr)
 
     try:
         # batch_mode creates the parent directory — a batch caller writing into a fresh

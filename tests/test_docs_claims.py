@@ -4,7 +4,7 @@ import os
 import re
 
 import pytest
-from conftest import current_notes
+from conftest import current_notes, release_notes
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -242,8 +242,8 @@ def test_the_release_notes_state_the_worker_variable_as_the_code_reads_it():
     spec.loader.exec_module(changed_tests)
     assert changed_tests._parse(["--run"], {"SWI3S_TEST_WORKERS": "four"})[2] == "auto"
     assert changed_tests._parse(["--run"], {"SWI3S_TEST_WORKERS": "0"})[2] == "1"
-    notes = current_notes()
-    assert "defaulting to `$SWI3S_TEST_WORKERS` when it is set" not in notes
+    assert "defaulting to `$SWI3S_TEST_WORKERS` when it is set" not in current_notes()
+    notes = release_notes("3.3.0")
     assert ("defaulting to `$SWI3S_TEST_WORKERS` when it is a whole number (0 read as 1) and "
             "else to one per CPU") in notes
     assert "an option count that is not a whole number of at least 1 is refused" in notes
@@ -256,5 +256,4 @@ def test_the_release_notes_say_an_on_off_flag_of_0_or_1_is_read():
     sp = StreamProcessing.from_json({**row, "dc_block": 1, "allow_clipping": 0})
     assert sp is not None and sp.dc_block is True and sp.allow_clipping is False
     assert StreamProcessing.from_json({**row, "dc_block": "yes"}) is None
-    notes = current_notes()
-    assert "an on/off flag that is not true, false, 0 or 1" in notes
+    assert "an on/off flag that is not true, false, 0 or 1" in release_notes("3.3.0")

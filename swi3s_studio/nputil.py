@@ -2,7 +2,28 @@
 can't create an import cycle)."""
 from __future__ import annotations
 
+import math
+import numbers
+from decimal import Decimal
+from typing import Iterator
+
 import numpy as np
+
+
+def blockwise(n: int, block: int = 1 << 20) -> Iterator[slice]:
+    """Consecutive slices covering range(n), each at most `block` long, so a pass over an
+    array of n entries can hold one block's temporaries at a time."""
+    for lo in range(0, n, block):
+        yield slice(lo, min(n, lo + block))
+
+
+def assemble(_name: str, dtype, n: int, blocks) -> np.ndarray:
+    """An array of `n` entries of `dtype` from (offset, values) blocks covering [0, n): the
+    in-memory form of a `put(name, dtype, n, blocks)` sink (store.arrays.Arrays.put)."""
+    out = np.empty(n, dtype=dtype)
+    for off, b in blocks:
+        out[off:off + len(b)] = b
+    return out
 
 
 def searchsorted(arr: np.ndarray, value, side: str = "left"):
@@ -81,3 +102,30 @@ def _in_dtype_of(arr: np.ndarray, value, side: str = "left"):
             above = v > np.asarray(hi, dtype=v.dtype)
             v = np.minimum(v, np.asarray(hi, dtype=v.dtype))
     return v.astype(arr.dtype, copy=False), below, above
+
+
+_WINDOW_LIMIT = 1 << 64
+
+
+def window_bound(value) -> int:
+    """A window bound as the whole number that selects the entries of a sorted integer array
+    at or past it: a fractional bound is its ceiling (a Fraction or Decimal read exactly), a
+    bound beyond ±2^64 (or ±inf) is ±2^64, and NaN, which sorts last, is 2^64. `in_window`
+    reads its bounds through it."""
+    if isinstance(value, (int, np.integer)):
+        whole = int(value)
+    elif isinstance(value, numbers.Rational) or (isinstance(value, Decimal)
+                                                 and value.is_finite()):
+        whole = int(math.ceil(value))
+    else:
+        f = float(value)
+        whole = _WINDOW_LIMIT if math.isnan(f) or f == math.inf else \
+            -_WINDOW_LIMIT if f == -math.inf else math.ceil(f)
+    return min(max(whole, -_WINDOW_LIMIT), _WINDOW_LIMIT)
+
+
+def in_window(marks: np.ndarray, lo, hi) -> np.ndarray:
+    """The entries of sorted `marks` whose sample lies in the window [lo, hi): the rule every
+    windowed mark query keeps."""
+    i0 = int(searchsorted(marks, window_bound(lo), side="left"))
+    return marks[i0:max(i0, int(searchsorted(marks, window_bound(hi), side="left")))]

@@ -17,6 +17,7 @@ The caller is MainWindow.open_visualizer_config.
 """
 from __future__ import annotations
 
+import os
 from typing import Sequence
 
 from PySide6.QtWidgets import (
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..paths import resolve_typed
 from .theme import analyzer_stylesheet
 
 
@@ -141,7 +143,10 @@ class OpenVisualizerConfigDialog(QDialog):
 
     def _accept(self) -> None:
         self.use_authoring = self._from_auth.isChecked()
-        self.path = "" if self.use_authoring else self._path_edit.text().strip()
+        # A typed name with no folder, or a relative one, is in the folder Browse starts in,
+        # else the home folder (`paths.resolve_typed`).
+        self.path = "" if self.use_authoring else resolve_typed(
+            self._path_edit.text().strip(), self._start_dir or os.path.expanduser("~"))
         self.do_update = self._act_update.isChecked()
         self.do_compare = self._act_compare.isChecked()
         if self._link.count():

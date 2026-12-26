@@ -121,7 +121,7 @@ def test_phy3_virtual_pll_recovers_clock():
     nominal = cap.sample_rate_hz / (3_072_000.0 * 4)          # Safe-Lock-4 UI seed
     src = swi3score.DlvSampleSource(cap.clock_edges.astype(np.uint64),
                                     bool(cap.initial_clock), int(cap.sample_rate_hz), 4, nominal)
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     st.dlv = True; st.cds_horizontal_start = 2; st.forced_column_count = 4
     swi3score.Decoder(src, st).run()
     assert abs(src.recovered_ui_samples() - op_ui) < 1.0, (src.recovered_ui_samples(), op_ui)
@@ -203,14 +203,14 @@ def test_phy3_pll_unlock_threshold():
     # One more → unlocked; and the window filter returns the ones in range.
     s._rsp_analysis_cache = (rsp, rsp[:thr + 1], 32.0)
     assert s.pll_unlocked is True
-    win = np.asarray(s.missing_rsp_samples(int(rsp[1]), int(rsp[3])))
-    assert win.tolist() == rsp[1:4].tolist()
+    win = np.asarray(s.missing_rsp_samples(int(rsp[1]), int(rsp[3])))   # [lo, hi)
+    assert win.tolist() == rsp[1:3].tolist()
 
 
 def test_phy3_cursor_row_column_consistent_across_views():
     """A cursor sample in the 16-col audio region must map to the SAME geometry
     everywhere: the column count (Bus Grid), the bus row (Timeline / commands), and the
-    inverse row→sample all agree. DLV `_ui_for_sample` must not index the sparse
+    inverse row→sample all agree. DLV `ui_index` must not index the sparse
     clock_edges, or bus_row_for_sample lands below segment 1's row_base."""
     s = Session.from_demo(3000, cold_start=True, phy=3)
     assert [seg["column_count"] for seg in s.segments] == [4, 16]
@@ -219,12 +219,12 @@ def test_phy3_cursor_row_column_consistent_across_views():
     ui = s.recovered_clock()[1]
     smp = int(seg16["start_sample"] + 8 * 16 * ui)
     assert s.column_count_at(smp) == 16                        # Bus Grid
-    assert s._segment_for_sample(smp)["column_count"] == 16
+    assert s.column_count_at(smp) == 16
     row = s.bus_row_for_sample(smp)                            # Timeline / commands
     assert row >= int(seg16["row_base"]), (row, seg16["row_base"])   # in the 16-col segment
     assert int(s.bus_rows_for_samples(np.array([smp]))[0]) == row    # batch == scalar
     # Inverse maps the row back to a sample within that same row (its RSP anchor).
-    back = s._sample_at_bus_row(row)
+    back = s.sample_at_bus_row(row)
     assert 0 <= smp - back < int(round(16 * ui)), (smp, back)
 
 
@@ -349,6 +349,45 @@ def test_phy3_recovered_clock_speeds_up_at_commit():
     assert n_first == 16, f"first operational row drew {n_first} cycles, not 16 (boundary misclassified)"
 
 
+@pytest.mark.parametrize("cold_start", [True, False])
+def test_the_drawn_dlv_clock_falls_near_the_decoders_sample_point_on_the_demo(cold_start):
+    """The Raw view's recovered clock draws one cycle per column of each row, its period over
+    its columns, falling half a cycle after it rises. On the PHY3 demo, cold start and join (the
+    bound holds on these captures, not on every capture), on every UI of the first rows, of the
+    rows either side of each region start and of the last rows, the falling edge lies within 1.5
+    samples of the decoder's sample point, within half a sample on Column 0."""
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from swi3s_studio.ui.raw_view import RawCaptureView
+
+    s = Session.from_demo(96, cold_start=cold_start, phy=3)
+    clock = s.row_clock
+    rv = RawCaptureView()
+    rv.set_capture(s.capture, dlv=True, audio_start=int(s.audio_start_sample),
+                   recovered_clock=s.recovered_clock(), segments=s.segments)
+    last = clock.rows.stop - 2                   # the last row with a next Row Sync Point
+    picks = {*range(1, 8), *range(last - 6, last)}
+    for g in clock.segments:
+        picks |= set(range(max(1, g.row_base - 3), min(last, g.row_base + 3)))
+    bad = []
+    for n in sorted(picks):
+        rs, nxt = int(clock.row_sync(n)), int(clock.row_sync(n + 1))
+        xs, _ = rv._rec_clock_xy(rs, nxt - 1, 0.0, 1.0)
+        x = np.asarray(xs) * s.sample_rate_hz
+        rise, fall = x[1::5], x[2::5]
+        fall = fall[(rise >= rs - 0.5) & (rise < nxt - 0.5)]
+        u = np.arange(int(clock.ui_of_row(n)), int(clock.ui_of_row(n + 1)))
+        if fall.size != u.size:
+            bad.append((n, "cycles", fall.size, u.size))
+            continue
+        d = np.abs(fall - np.asarray(clock._sample_point(u), dtype=np.float64))
+        if d.max() > 1.5 or d[0] > 0.5:
+            bad.append((n, round(float(d[0]), 2), round(float(d.max()), 2)))
+    assert not bad, bad[:5]
+
+
 def test_phy3_commit_marker_coincides_with_geometry_change():
     """The confirmed-commit marker (Raw view / Timeline) must land on the SAME row where the
     clock and data change to 16 columns — the commit IS the geometry change. The commit's
@@ -366,7 +405,7 @@ def test_phy3_commit_marker_coincides_with_geometry_change():
     marker = int(rsp[np.searchsorted(rsp, eff, side="right") - 1])
     assert marker == geom_change, (marker, geom_change)
     # effective_row round-trips to that same opening edge (marker == clock == command row).
-    assert s._sample_at_bus_row(int(c["effective_row"])) == geom_change
+    assert s.sample_at_bus_row(int(c["effective_row"])) == geom_change
     assert s.bus_row_for_sample(geom_change) == int(c["effective_row"])
 
 

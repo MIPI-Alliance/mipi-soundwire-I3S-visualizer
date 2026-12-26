@@ -1,0 +1,342 @@
+# The review record: each owner a bundle may ship (the interpreter, each installed
+# distribution, PyInstaller) at each reviewed identity, with the notices that ship with it.
+# tools/bundle_notices.py reads it; docs/PACKAGING.md, section 3, gives the fields, and
+# `python3 tools/bundle_review.py` prints what a review reads. Each fingerprint carries the
+# version and platform it was read on.
+
+[interpreter."cpython-3.11.18-macosx-11.0-arm64"]
+fingerprints = ["0d6396da9d8c948f38d90c6da1eb5628cb772ff68a31ea38c875fa2a542558ca"]   # python-build-standalone 20261215, macosx-11.0-arm64
+notices = ["Python/LICENSE.txt", "Python-extras/OpenSSL-3.txt", "Python-extras/zlib.txt"]   # libpython links OpenSSL and zlib
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".inventory]
+"Python-extras/OpenSSL-3.txt" = ["c:ASN1", "c:ASYNC", "c:BIO", "c:BN", "c:CONF", "c:CRYPTO", "c:DES", "c:DH", "c:DSA", "c:EC", "c:ENGINE", "c:ERR", "c:EVP", "c:OBJ", "c:OCSP", "c:OPENSSL", "c:OSSL", "c:PEM", "c:PKCS12", "c:PKCS5", "c:PKCS7", "c:RAND", "c:RSA", "c:SCT", "c:SRP", "c:SSL", "c:UI", "c:WPACKET", "c:X509", "c:X509V3", "c:X509v3", "c:bn", "c:d2i", "c:dtls1", "c:ecp", "c:engine", "c:evp", "c:i2d", "c:ossl", "c:ssl", "c:ssl3", "c:tls", "c:tls1", "c:tls13"]
+"Python-extras/bzip2.txt" = ["c:BZ2"]
+"Python-extras/libffi.txt" = ["c:ffi"]
+"Python-extras/mpdecimal.txt" = ["c:mpd"]
+"Python-extras/liblzma.txt" = ["c:lzma"]
+"Python-extras/SQLite.txt" = ["c:sqlite3"]
+"Python-extras/expat.txt" = ["c:XML"]
+"Python-extras/libedit.txt" = ["c:ed", "c:el", "c:em", "c:history", "c:rl", "c:terminal", "c:vi"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.bzip2]
+files = ["lib/python3.11/lib-dynload/_bz2.cpython-311-darwin.so"]
+notices = ["Python-extras/bzip2.txt"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.libffi]
+files = ["lib/python3.11/lib-dynload/_ctypes.cpython-311-darwin.so"]
+notices = ["Python-extras/libffi.txt"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.mpdecimal]
+files = ["lib/python3.11/lib-dynload/_decimal.cpython-311-darwin.so"]
+notices = ["Python-extras/mpdecimal.txt"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.liblzma]
+files = ["lib/python3.11/lib-dynload/_lzma.cpython-311-darwin.so"]
+notices = ["Python-extras/liblzma.txt"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.SQLite]
+files = ["lib/python3.11/lib-dynload/_sqlite3.cpython-311-darwin.so"]
+notices = ["Python-extras/SQLite.txt"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.expat]
+files = ["lib/python3.11/lib-dynload/pyexpat.cpython-311-darwin.so", "lib/python3.11/lib-dynload/_elementtree.cpython-311-darwin.so"]
+notices = ["Python-extras/expat.txt"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.libuuid]
+files = ["lib/python3.11/lib-dynload/_uuid.cpython-311-darwin.so"]
+notices = ["Python-extras/libuuid.txt"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.readline]
+files = ["lib/python3.11/lib-dynload/readline.cpython-311-darwin.so"]
+notices = ["Python-extras/libedit.txt", "Python-extras/ncurses.txt"]
+[interpreter."cpython-3.11.18-macosx-11.0-arm64".component.curses]
+files = ["lib/python3.11/lib-dynload/_curses.cpython-311-darwin.so", "lib/python3.11/lib-dynload/_curses_panel.cpython-311-darwin.so"]
+notices = ["Python-extras/ncurses.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64"]
+fingerprints = ["30e15917330d1f49adb09a710917f03da6dab30e4eafc2972a57dee07a9bc0ea", "0bbd2d43457dbc07c255734da9d19ff8e644ad21a5abd6bfdc75a995c60db779"]   # python-build-standalone 20261215, linux-aarch64: uv's managed install, then the extracted install_only_stripped archive
+notices = ["Python/LICENSE.txt", "Python-extras/OpenSSL-3.txt", "Python-extras/zlib.txt"]   # libpython links OpenSSL and zlib
+[interpreter."cpython-3.11.18-linux-aarch64".inventory]
+"Python-extras/OpenSSL-3.txt" = ["c:ASN1", "c:ASYNC", "c:BIO", "c:BN", "c:CONF", "c:CRYPTO", "c:DES", "c:DH", "c:DSA", "c:EC", "c:ENGINE", "c:ERR", "c:EVP", "c:OBJ", "c:OCSP", "c:OPENSSL", "c:OSSL", "c:PEM", "c:PKCS12", "c:PKCS5", "c:PKCS7", "c:RAND", "c:RSA", "c:SCT", "c:SRP", "c:SSL", "c:UI", "c:WPACKET", "c:X509", "c:X509V3", "c:X509v3", "c:bn", "c:d2i", "c:dtls1", "c:ecp", "c:engine", "c:evp", "c:i2d", "c:ossl", "c:ssl", "c:ssl3", "c:tls", "c:tls1", "c:tls13"]
+"Python-extras/bzip2.txt" = ["c:BZ2"]
+"Python-extras/libffi.txt" = ["c:ffi"]
+"Python-extras/mpdecimal.txt" = ["c:mpd"]
+"Python-extras/liblzma.txt" = ["c:lzma"]
+"Python-extras/SQLite.txt" = ["c:sqlite3"]
+"Python-extras/expat.txt" = ["c:XML"]
+"Python-extras/libedit.txt" = ["c:ed", "c:el", "c:em", "c:history", "c:rl", "c:terminal", "c:vi"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.bzip2]
+files = ["lib/python3.11/lib-dynload/_bz2.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/bzip2.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.libffi]
+files = ["lib/python3.11/lib-dynload/_ctypes.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/libffi.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.mpdecimal]
+files = ["lib/python3.11/lib-dynload/_decimal.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/mpdecimal.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.liblzma]
+files = ["lib/python3.11/lib-dynload/_lzma.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/liblzma.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.SQLite]
+files = ["lib/python3.11/lib-dynload/_sqlite3.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/SQLite.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.expat]
+files = ["lib/python3.11/lib-dynload/pyexpat.cpython-311-aarch64-linux-gnu.so", "lib/python3.11/lib-dynload/_elementtree.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/expat.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.libuuid]
+files = ["lib/python3.11/lib-dynload/_uuid.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/libuuid.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.readline]
+files = ["lib/python3.11/lib-dynload/readline.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/libedit.txt", "Python-extras/ncurses.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.curses]
+files = ["lib/python3.11/lib-dynload/_curses.cpython-311-aarch64-linux-gnu.so", "lib/python3.11/lib-dynload/_curses_panel.cpython-311-aarch64-linux-gnu.so", "lib/libncursesw.so.6"]
+notices = ["Python-extras/ncurses.txt"]
+[interpreter."cpython-3.11.18-linux-aarch64".component.dbm]
+files = ["lib/python3.11/lib-dynload/_dbm.cpython-311-aarch64-linux-gnu.so"]
+notices = ["Python-extras/Berkeley-DB.txt"]
+[interpreter."cpython-3.11.18-win-arm64"]
+fingerprints = ["0fd187be36bc34badd2c49be069efc9dc47374d98082ebbc822ae1922e849566", "a38040b3269960de70cddce3f3c71b68d1175d56480e113db731b1a64242a4a8"]   # python-build-standalone 20261215, win-arm64: uv's managed install, then the extracted install_only_stripped archive
+notices = ["Python/LICENSE.txt", "Python-extras/zlib.txt"]   # python311.dll links zlib; vcruntime140*.dll is the
+                                                    # Microsoft C runtime, redistributable with no notice
+inventory_source = "python-build-standalone's PYTHON.json for the 20261215 build: each extension's links and licences"
+[interpreter."cpython-3.11.18-win-arm64".component.OpenSSL]
+files = ["DLLs/_ssl.pyd", "DLLs/_hashlib.pyd", "DLLs/libcrypto-3-arm64.dll", "DLLs/libssl-3-arm64.dll"]
+notices = ["Python-extras/OpenSSL-3.txt"]
+[interpreter."cpython-3.11.18-win-arm64".component.bzip2]
+files = ["DLLs/_bz2.pyd"]
+notices = ["Python-extras/bzip2.txt"]
+[interpreter."cpython-3.11.18-win-arm64".component.libffi]
+files = ["DLLs/_ctypes.pyd", "DLLs/libffi-8.dll"]
+notices = ["Python-extras/libffi.txt"]
+[interpreter."cpython-3.11.18-win-arm64".component.mpdecimal]
+files = ["DLLs/_decimal.pyd"]
+notices = ["Python-extras/mpdecimal.txt"]
+[interpreter."cpython-3.11.18-win-arm64".component.liblzma]
+files = ["DLLs/_lzma.pyd"]
+notices = ["Python-extras/liblzma.txt"]
+[interpreter."cpython-3.11.18-win-arm64".component.SQLite]
+files = ["DLLs/_sqlite3.pyd", "DLLs/sqlite3.dll"]
+notices = ["Python-extras/SQLite.txt"]
+[interpreter."cpython-3.11.18-win-arm64".component.expat]
+files = ["DLLs/pyexpat.pyd", "DLLs/_elementtree.pyd"]
+notices = ["Python-extras/expat.txt"]
+[interpreter."cpython-3.11.18-win-arm64".component.libuuid]
+files = ["DLLs/_uuid.pyd"]
+notices = ["Python-extras/libuuid.txt"]
+
+[distribution.colorama]
+fingerprints = ["ec5fb99b2713fe2de6ecbb464fe7fbccb7213b49d6149d27a42bf4239fab639c"]   # 0.4.6, every platform (no platform files)
+
+[distribution.numpy]
+fingerprints = ["8d6884f59fa92900e1a886723be58b5cad2d53387d23867a57b0cea3ba7dae96",   # 2.4.4 macosx-11.0-arm64
+                "8bd0f00dd57f580ad4a7f41a075663bdd4f99b6c9692ad20e3f14074053c1cb1",   # 2.4.4 linux-aarch64
+                "9c471e5143cbe2a2ee2f0ce95ce4aa056977d9f33e482d64cc91ec147744be05"]   # 2.4.4 win-arm64
+also = ["numpy/_core/include/numpy/random/LICENSE.txt"]
+not_notices = ["numpy/ma/LICENSE", "numpy/random/LICENSE.md"]   # the declared copies' sources
+inventory_source = "the bundled-software section of numpy's LICENSE.txt (OpenBLAS, LAPACK, the GCC runtime libraries)"
+[distribution.numpy.inventory]
+"numpy/LICENSE.txt" = ["c:BOOL", "c:BYTE", "c:CDOUBLE", "c:CFLOAT", "c:CLONGDOUBLE", "c:DATETIME", "c:DOUBLE", "c:FLOAT", "c:HALF", "c:INT", "c:LONG", "c:LONGDOUBLE", "c:LONGLONG", "c:NpyIter", "c:OBJECT", "c:PyArray", "c:PyUFunc", "c:SHORT", "c:TIMEDELTA", "c:UBYTE", "c:UINT", "c:ULONG", "c:ULONGLONG", "c:USHORT", "c:aheapsort", "c:amergesort", "c:aquicksort", "c:array", "c:atimsort", "c:get", "c:heapsort", "c:mergesort", "c:npy", "c:quicksort", "c:rational", "c:timsort"]
+"numpy/numpy/fft/pocketfft/LICENSE.md" = ["c++:pocketfft"]
+"numpy/numpy/random/LICENSE.md" = ["c:legacy", "c:random"]
+"-" = ["c++:std"]   # the toolchain's C++ runtime templates (a runtime exception)
+
+[distribution.psutil]
+fingerprints = ["c4f30d2a03c22cc21d4a3f9cc93bcf9518e76cd782c73a06180240a35f150473",   # 7.2.2 macosx-11.0-arm64
+                "9f96557df66fd90d6d565cc3ff72b1843b67f613578da792767da2d4ed553ac6",   # 7.2.2 linux-aarch64
+                "e1e099f57c9056ec60958bd981939f2778f284a8daff58a2b8880adf03bd59c7"]   # 7.2.2 win-arm64
+inventory_source = "psutil's sources: the wheel holds its own code only"
+
+[distribution.pyqtgraph]
+fingerprints = ["82ca6bf072718eeadf69d34fdb77cc8658eceb06006dda08202788aca78bbe03"]   # 0.14.0, every platform (no platform files)
+also = ["pyqtgraph/colors/maps/CC-BY license - applies to CET color map data.txt"]
+
+[distribution.pyside6]
+fingerprints = ["7c6fab80ba712fe68f6198d02f95dffac28ee46087562dd2fbe3dc3bf8e98d4f",   # 6.11.1 macosx-11.0-arm64
+                "d56585bf1cfbfcd88fc87e6f288a75f9e6de84a9ffdefb4da35d3743891159d9",   # 6.11.1 linux-aarch64
+                "5f2fd50b39fccc7fe0af483b7ab54846faaf35628c58a3f1af7b687d39960ca4"]   # 6.11.1 win-arm64
+declared = false   # the LGPL-3.0 option (Qt-for-Python/NOTICE.txt); its Qt files ship by [qt]
+held = ["Qt-for-Python/NOTICE.txt", "Qt-for-Python/LGPL-3.0.txt", "Qt-for-Python/GPL-3.0.txt",
+        "Qt-for-Python/THIRD-PARTY.txt"]
+qt = true
+inventory_source = "the qt_attribution.json files of Qt 6.11, read into Qt-for-Python/THIRD-PARTY.txt"
+[distribution.pyside6.inventory]
+"Qt-for-Python/NOTICE.txt" = ["c++:QtPrivate", "c++:QtMetaContainerPrivate", "c++:QHashPrivate", "c++:QColorConstants", "c++:QtCoreHelper", "c++:QTest", "c++:PySide", "c:SbkPySide6"]
+"-" = ["c++:std"]   # the toolchain's C++ runtime templates (a runtime exception)
+
+[distribution.pyside6-essentials]
+fingerprints = ["90732020d5ab54260192ee9983b6e0be3938e157777a91567258f08f483e3364",   # 6.11.1 macosx-11.0-arm64
+                "cd8565287fd702feff9adcda0e0ecdbfd93f7ed1b51ef638628406e44dc05b28",   # 6.11.1 linux-aarch64
+                "798fcf87b069c61767682ed57c95527300a63e5f1f32d14708db610682ccd66c"]   # 6.11.1 win-arm64
+declared = false   # the LGPL-3.0 option (Qt-for-Python/NOTICE.txt); its Qt files ship by [qt]
+held = ["Qt-for-Python/NOTICE.txt", "Qt-for-Python/LGPL-3.0.txt", "Qt-for-Python/GPL-3.0.txt",
+        "Qt-for-Python/THIRD-PARTY.txt"]
+qt = true
+inventory_source = "the qt_attribution.json files of Qt 6.11, read into Qt-for-Python/THIRD-PARTY.txt"
+[distribution.pyside6-essentials.inventory]
+"Qt-for-Python/THIRD-PARTY.txt" = ["c++:icu_73"]
+"Qt-for-Python/NOTICE.txt" = ["c++:QtPrivate", "c++:QtMetaContainerPrivate", "c++:QHashPrivate", "c++:QColorConstants", "c++:QtCoreHelper", "c++:QTest", "c++:PySide", "c:SbkPySide6"]
+"-" = ["c++:std"]   # the toolchain's C++ runtime templates (a runtime exception)
+
+[distribution.pyside6-addons]
+fingerprints = ["2a3ab13b4e3bff2971268594aa6a35f6770bf705b81b4dbedc15557926022e6b",   # 6.11.1 macosx-11.0-arm64
+                "c034bc14a5d14b23c19f50db9edeccae98843d7b326b4cca623fbd05becc4193",   # 6.11.1 linux-aarch64
+                "dce292f905a18853bdbfc3ece754d14e0c6065b311f6cc7da70a6ae900dd1900"]   # 6.11.1 win-arm64
+declared = false   # the LGPL-3.0 option (Qt-for-Python/NOTICE.txt); its Qt files ship by [qt]
+held = ["Qt-for-Python/NOTICE.txt", "Qt-for-Python/LGPL-3.0.txt", "Qt-for-Python/GPL-3.0.txt",
+        "Qt-for-Python/THIRD-PARTY.txt"]
+qt = true
+inventory_source = "the qt_attribution.json files of Qt 6.11, read into Qt-for-Python/THIRD-PARTY.txt"
+[distribution.pyside6-addons.inventory]
+"Qt-for-Python/NOTICE.txt" = ["c++:QtPrivate", "c++:QtMetaContainerPrivate", "c++:QHashPrivate", "c++:QColorConstants", "c++:QtCoreHelper", "c++:QTest", "c++:PySide", "c:SbkPySide6"]
+"-" = ["c++:std"]   # the toolchain's C++ runtime templates (a runtime exception)
+
+[distribution.shiboken6]
+fingerprints = ["5f293d64eee95d548ca6e6e242e57320d56bd11b5720a53828c739274d445118",   # 6.11.1 macosx-11.0-arm64
+                "f6cb9049a91afe8c1d6717b4d6cf02bceac9875648a084c29ae3658ce4d14a61",   # 6.11.1 linux-aarch64
+                "8ba60f518d6f9044eb0de89f0d5723ee250c186c600df414138d31aea3fc72b2"]   # 6.11.1 win-arm64
+declared = false
+held = ["Qt-for-Python/NOTICE.txt", "Qt-for-Python/LGPL-3.0.txt", "Qt-for-Python/GPL-3.0.txt",
+        "Qt-for-Python/THIRD-PARTY.txt"]
+inventory_source = "the qt_attribution.json files of Qt 6.11, read into Qt-for-Python/THIRD-PARTY.txt"
+[distribution.shiboken6.inventory]
+"Qt-for-Python/NOTICE.txt" = ["c++:Shiboken"]
+"-" = ["c++:std"]   # the toolchain's C++ runtime templates (a runtime exception)
+
+[distribution.pyinstaller]
+fingerprints = ["b23bc06a96a069be9f737c1d3c53c2ca831f3d6182d9ca6bbe5d74dbc24ab1e7",   # 6.22.3 macosx-11.0-arm64
+                "8753eead92aac2c845a10b03768f562d6b3fe0ef67dd22026148ac10f2d6fddb",   # 6.22.3 linux-aarch64
+                "d23e9d17d5949828a9f4f092d1ed49d867f914a65556d24c41b54299bb9d9028"]   # 6.22.3 win-arm64
+inventory_source = "PyInstaller's COPYING.txt and bootloader sources: its own code under the bootloader exception, and zlib on Windows (Python-extras/zlib.txt)"
+held = ["Python-extras/zlib.txt"]
+[distribution.pyinstaller-hooks-contrib]
+fingerprints = ["c39428277d9ccc868b1a4777d7d2627c541d96095532fbe12f131b0d8b717811"]   # 2026.11, every platform (no platform files)
+not_notices = ["_pyinstaller_hooks_contrib/stdhooks/hook-yapf_third_party.py"]   # a hook, named for the package it serves
+[distribution.swi3score]
+built_here = true
+[distribution.swi3score.inventory]
+"swi3score/LICENSE.md" = ["c++:swi3score"]
+"swi3score/licenses/pybind11/LICENSE" = ["c++:pybind11"]
+"-" = ["c++:std"]   # the toolchain's C++ runtime templates (a runtime exception)
+
+[component.FFmpeg]
+notices = ["FFmpeg/NOTICE.txt", "FFmpeg/LGPL-2.1.txt"]
+
+[qt]   # the modules the app and pyqtgraph import and the Qt modules they link, their plugins,
+       # and what they leave out; a key a build collects that is not here stops it
+QtCore = "ship"
+QtGui = "ship"
+QtWidgets = "ship"
+QtSvg = "ship"
+QtMultimedia = "ship"
+QtNetwork = "ship"
+QtOpenGL = "ship"
+QtOpenGLWidgets = "ship"
+QtTest = "ship"
+QtDBus = "ship"
+QtConcurrent = "ship"
+"plugins/iconengines/qsvgicon" = "ship"
+"plugins/imageformats/qgif" = "ship"
+"plugins/imageformats/qicns" = "ship"
+"plugins/imageformats/qico" = "ship"
+"plugins/imageformats/qjpeg" = "ship"
+"plugins/imageformats/qmacheif" = "ship"
+"plugins/imageformats/qmacjp2" = "ship"
+"plugins/imageformats/qsvg" = "ship"
+"plugins/imageformats/qtga" = "ship"
+"plugins/imageformats/qtiff" = "ship"
+"plugins/imageformats/qwbmp" = "ship"
+"plugins/imageformats/qwebp" = "ship"
+"plugins/multimedia/darwinmediaplugin" = "ship"
+"plugins/networkinformation/qapplenetworkinformation" = "ship"
+"plugins/platforms/qcocoa" = "ship"
+"plugins/platforms/qminimal" = "ship"
+"plugins/platforms/qoffscreen" = "ship"
+"plugins/styles/qmacstyle" = "ship"
+"plugins/tls/qcertonlybackend" = "ship"
+"plugins/tls/qopensslbackend" = "ship"
+"plugins/tls/qsecuretransportbackend" = "ship"
+"translations/qt" = "ship"
+"translations/qtbase" = "ship"
+"translations/qtmultimedia" = "ship"
+"files/PySide6" = "ship"
+"files/dist-info" = "ship"
+"files/dist-info-licenses" = "leave_out"
+"files/support" = "ship"
+"pyside6" = "ship"
+QtXcbQpa = "ship"
+QtWaylandClient = "ship"
+QtWlShellIntegration = "ship"
+icudata = "ship"
+icui18n = "ship"
+icuuc = "ship"
+QtFFmpegStub-crypto = "ship"
+QtFFmpegStub-ssl = "ship"
+QtFFmpegStub-va = "ship"
+QtFFmpegStub-va-drm = "ship"
+QtFFmpegStub-va-x11 = "ship"
+msvcp140 = "ship"
+msvcp140_1 = "ship"
+msvcp140_2 = "ship"
+vcruntime140 = "ship"
+"plugins/platforms/qxcb" = "ship"
+"plugins/platforms/qwayland" = "ship"
+"plugins/platforms/qwindows" = "ship"
+"plugins/xcbglintegrations/qxcb-egl-integration" = "ship"
+"plugins/xcbglintegrations/qxcb-glx-integration" = "ship"
+"plugins/wayland-shell-integration/fullscreen-shell-v1" = "ship"
+"plugins/wayland-shell-integration/ivi-shell" = "ship"
+"plugins/wayland-shell-integration/qt-shell" = "ship"
+"plugins/wayland-shell-integration/wl-shell-plugin" = "ship"
+"plugins/wayland-shell-integration/xdg-shell" = "ship"
+"plugins/wayland-graphics-integration-client/dmabuf-server" = "ship"
+"plugins/wayland-graphics-integration-client/drm-egl-server" = "ship"
+"plugins/wayland-graphics-integration-client/qt-plugin-wayland-egl" = "ship"
+"plugins/wayland-graphics-integration-client/shm-emulation-server" = "ship"
+"plugins/wayland-graphics-integration-client/vulkan-server" = "ship"
+"plugins/wayland-decoration-client/adwaita" = "ship"
+"plugins/wayland-decoration-client/bradient" = "ship"
+"plugins/platformthemes/qgtk3" = "ship"
+"plugins/platformthemes/qxdgdesktopportal" = "ship"
+"plugins/platforminputcontexts/composeplatforminputcontextplugin" = "ship"
+"plugins/platforminputcontexts/ibusplatforminputcontextplugin" = "ship"
+"plugins/networkinformation/qconnman" = "ship"
+"plugins/networkinformation/qglib" = "ship"
+"plugins/networkinformation/qnetworkmanager" = "ship"
+"plugins/networkinformation/qnetworklistmanager" = "ship"
+"plugins/multimedia/windowsmediaplugin" = "ship"
+"plugins/styles/qmodernwindowsstyle" = "ship"
+"plugins/tls/qschannelbackend" = "ship"
+avcodec = { verdict = "ship", component = "FFmpeg" }
+avformat = { verdict = "ship", component = "FFmpeg" }
+avutil = { verdict = "ship", component = "FFmpeg" }
+swresample = { verdict = "ship", component = "FFmpeg" }
+swscale = { verdict = "ship", component = "FFmpeg" }
+"plugins/multimedia/ffmpegmediaplugin" = { verdict = "ship", component = "FFmpeg" }
+"QtVirtualKeyboard" = "leave_out"
+"QtVirtualKeyboardQml" = "leave_out"
+"QtVirtualKeyboardSettings" = "leave_out"
+"QtQuick" = "leave_out"
+"QtQml" = "leave_out"
+"QtQmlModels" = "leave_out"
+"QtQmlWorkerScript" = "leave_out"
+"QtQmlMeta" = "leave_out"
+"QtPdf" = "leave_out"
+"QtLottie" = "leave_out"
+"plugins/imageformats/qpdf" = "leave_out"
+"plugins/generic/qtuiotouchplugin" = "leave_out"
+"plugins/platforminputcontexts/qtvirtualkeyboardplugin" = "leave_out"
+"plugins/vectorimageformats/qlottievectorimage" = "leave_out"
+"translations/qtvirtualkeyboard" = "leave_out"
+"tools/assistant" = "leave_out"
+"tools/designer" = "leave_out"
+"tools/linguist" = "leave_out"
+"files/qml" = "leave_out"
+QtMultimediaWidgets = "leave_out"
+QtEglFSDeviceIntegration = "leave_out"
+QtEglFsKmsSupport = "leave_out"
+"translations/qt_help" = "leave_out"
+"plugins/platforms/qdirect2d" = "leave_out"
+"plugins/platforms/qeglfs" = "leave_out"
+"plugins/platforms/qlinuxfb" = "leave_out"
+"plugins/platforms/qminimalegl" = "leave_out"
+"plugins/platforms/qvkkhrdisplay" = "leave_out"
+"plugins/platforms/qvnc" = "leave_out"
+"plugins/generic/qevdevkeyboardplugin" = "leave_out"
+"plugins/generic/qevdevmouseplugin" = "leave_out"
+"plugins/generic/qevdevtabletplugin" = "leave_out"
+"plugins/generic/qevdevtouchplugin" = "leave_out"
+"plugins/egldeviceintegrations/qeglfs-emu-integration" = "leave_out"
+"plugins/egldeviceintegrations/qeglfs-kms-egldevice-integration" = "leave_out"
+"plugins/egldeviceintegrations/qeglfs-x11-integration" = "leave_out"
+"plugins/multimedia/gstreamermediaplugin" = "leave_out"

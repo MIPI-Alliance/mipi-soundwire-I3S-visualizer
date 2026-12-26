@@ -52,7 +52,7 @@ def test_demo_has_no_errors():
 
 def test_filter_proxy():
     _app = QApplication.instance() or QApplication([])
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     cmds = [_cmd(command="Ping", phase="GetStatus", device_mask=0xFFF, start_sample=0),
             _cmd(command="WriteA32", start_sample=10),
             _cmd(command="WriteA32", crc_valid=False, start_sample=20),   # error
@@ -177,7 +177,7 @@ def test_command_row_is_zero_based():
     reads as 0 (Session.row_origin)."""
     from PySide6.QtCore import Qt
     QApplication.instance() or QApplication([])
-    rmap = RegisterMap.load()
+    rmap = RegisterMap.default()
     cmds = [_cmd(bus_row=1, start_sample=0), _cmd(bus_row=82, start_sample=10)]
     # row_origin = 1 (capture's first complete row is internal row 1).
     model = CommandTableModel(cmds, rmap, 1_000_000, row_origin=1)
@@ -250,7 +250,7 @@ def test_search_text_matches_what_the_cells_display():
     _app = QApplication.instance() or QApplication([])
     from swi3s_studio.session import Session
     s = Session.from_demo(4000)
-    model = CommandTableModel(list(s.commands), RegisterMap.load(), 1_000_000)
+    model = CommandTableModel(list(s.commands), RegisterMap.default(), 1_000_000)
     assert model.rowCount() > 0, "the demo produced no commands"
     for row in range(model.rowCount()):
         via_cells = " ".join(str(model.data(model.index(row, c)) or "")

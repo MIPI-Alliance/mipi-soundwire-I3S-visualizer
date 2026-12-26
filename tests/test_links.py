@@ -143,3 +143,95 @@ def test_two_links_at_different_rates_meet_at_the_same_instant():
     t = a.to_ps(4001)                          # 8.002 µs
     assert b.to_sample(t) == 1000             # (8002 ns - 1 ns) / 8 ns = 1000.125
     assert a.to_ps(4001) - b.to_ps(1000) == 1_000
+
+
+# ---- every by-index method against a list model ----
+
+_INDICES = [-4, -3, -1, 0, 2, 3, True, False, 1.0, 1.5, "1", None]
+
+
+def _np_index():
+    import numpy as np
+    return np.int64(1)
+
+
+class _Rated:
+    sample_rate_hz = 1_000_000
+
+
+def _three(active: int) -> LinkSet:
+    s = LinkSet()
+    for i in range(3):
+        s.add(_Rated(), name=f"L{i}")
+    s.set_active(active)
+    return s
+
+
+def _state(s: LinkSet):
+    return [(e.session, e.name) for e in s], s.active_index
+
+
+def _model(method, index, active):
+    """What `method` does to a 3-Link list with `active` at `index` when the index is checked:
+    the expected (entries as names, active index, return), or the exception type."""
+    names = ["L0", "L1", "L2"]
+    if isinstance(index, (bool, float, str)) or index is None:
+        return TypeError
+    i = int(index)
+    if not 0 <= i < 3:
+        return IndexError
+    if method == "getitem":
+        return names, active, names[i]
+    if method == "set_active":
+        return names, i, None
+    if method == "remove":
+        kept = names[:i] + names[i + 1:]
+        new_active = (names.index("L%d" % active) - (i < active) if i != active
+                      else min(i, len(kept) - 1))
+        return kept, new_active, None
+    if method == "rename":
+        names[i] = "renamed"
+        return names, active, None
+    return names, active, "converted"           # convert, either end
+
+
+def _call(s: LinkSet, method, index):
+    if method == "getitem":
+        return s[index].name
+    if method == "set_active":
+        return s.set_active(index)
+    if method == "remove":
+        return s.remove(index)
+    if method == "rename":
+        return s.rename(index, "renamed")
+    if method == "convert-src":
+        s.convert(5, index, 0)
+        return "converted"
+    s.convert(5, 0, index)
+    return "converted"
+
+
+@pytest.mark.parametrize("active", [0, 2])
+@pytest.mark.parametrize("index", _INDICES + ["np1"], ids=repr)
+@pytest.mark.parametrize("method", ["getitem", "set_active", "remove", "rename",
+                                    "convert-src", "convert-dst"])
+def test_every_by_index_method_checks_the_index(method, index, active):
+    """Every LinkSet method that takes a Link index equals the same operation on a list with a
+    checked index, or raises (IndexError for an index outside 0..len-1, a negative one
+    included; TypeError for a bool, float, text or None) naming the Link and leaves the set
+    unchanged. A numpy integer is an index."""
+    if index == "np1":
+        index = _np_index()
+    s = _three(active)
+    before = _state(s)
+    want = _model(method, index, active)
+    if isinstance(want, type):
+        with pytest.raises(want, match="Link"):
+            _call(s, method, index)
+        assert _state(s) == before
+        return
+    names, new_active, ret = want
+    got = _call(s, method, index)
+    assert [e.name for e in s] == names
+    assert s.active_index == new_active
+    assert got == ret

@@ -107,7 +107,7 @@ def test_each_lane_draws_its_own_links_bookmarks(two):
     win._push_bookmarks()
     on = [set(raws[k]._bm_lines) for k in (0, 1)]
     assert on[0] and on[1] and not (on[0] & on[1])
-    assert {lb for _p, lb in audios[1]._bm_lines} == on[1]
+    assert all(set(p.bookmark_lines) == on[1] for p, *_r in audios[1]._plots)
 
 
 def test_a_seek_and_a_drag_in_a_lane_count_in_its_link(two):
@@ -190,7 +190,7 @@ def test_the_layout_round_trips(two):
     prefs = win._link_view_prefs()
     assert prefs["bottom_all"] is True
     win.set_bottom_scope_all(False)
-    win._apply_link_view_prefs(prefs, 1)
+    _apply_pane_links(win, prefs, 1)
     assert win._bottom_all and len(win._raw_lanes.shown()) == 2
 
 
@@ -663,3 +663,13 @@ def test_a_new_audio_lane_plays_with_the_panes_device_and_depth(two):
     # none to match and keeps index 0.
     from swi3s_studio.ui import audio_view
     assert lane.device_index == (1 if audio_view._HAVE_AUDIO else 0)
+
+
+def _apply_pane_links(win, view: dict, active: int) -> None:
+    """What applying a workspace's `view` sets of the pane Links and scopes, every Link
+    loaded as itself."""
+    from swi3s_studio.ui.workspace_controller import _Reading
+    r = _Reading("")
+    where = {i: i for i in range(len(win._links))}
+    win._workspace_ctl._read_pane_links(r, view, where, active, len(win._links))
+    win._workspace_ctl._commit_pane_links(r.entries.get, active)

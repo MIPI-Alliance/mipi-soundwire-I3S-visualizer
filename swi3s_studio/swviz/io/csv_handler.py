@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any, Dict, List, Optional, Tuple
 
+from ...untrusted import clipped
 from ..config.constants import CSVFields, DataPortRanges, InterfaceRanges
 from ..models.enums import DisplayField
 from ..viz import DataPortVizConfig, VizConfig
@@ -110,8 +111,8 @@ _CDS_SCALAR_OF_ROW: Dict[str, Optional[str]] = {
 def _reserved_tail_text(sources: List[str]) -> str:
     """The warning for CDS_TailWidth 3 on `sources` (Manager, Device n), listing every
     source joined by "; " and ending with the grid's 3-UI tail. The caller prefixes the
-    line and field. `bus_config.reserved_cds_tail_note` is the BusConfig and native
-    loader's own wording of the same fact."""
+    line and field. The native loader (CDpConfig.cpp) words the same fact for BusConfig and
+    the decode."""
     width = InterfaceRanges.RESERVED_CDS_TAIL_WIDTH
     return (f"CDS_TailWidth {width} is Reserved (0..2 UI are defined) for "
             f"{'; '.join(f'{s} = {width}' for s in sources)}; the value is kept as written "
@@ -120,8 +121,8 @@ def _reserved_tail_text(sources: List[str]) -> str:
 
 # The per-port fields with a Reserved encoding: CSV row -> (field, Reserved value, the values
 # defined, what the kept value does). A port's Reserved value loads as written and is
-# reported once per row, on the enabled ports that carry a channel. Mirrors
-# bus_config.DP_RESERVED, the other engine's table, in the same order.
+# reported once per row, on the enabled ports that carry a channel. Mirrors the native
+# loader's kDpReserved (CDpConfig.cpp), the other engine's table, in the same order.
 _DP_RESERVED = {
     'TailWidth_REG': ('TailWidth', DataPortRanges.RESERVED_TAIL_WIDTH,
                       '0..2 UI are defined', 'tails are 3 UI'),
@@ -172,21 +173,13 @@ _WHOLE_NUMBER = (
 _FLOAT_CELL = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
 _TRUE_CELLS = ('true', '1', 'yes')
 _FALSE_CELLS = ('false', '0', 'no')
-# The most characters of a file's cell that an error or a warning quotes.
-_QUOTED_CHARS = 60
 # Unrecognised field names that one warning lists before it counts the rest.
 _NAMES_LISTED = 3
 
 
-def _clip(text: str) -> str:
-    """`text` as an error or warning shows a file's text: whole when it has at most
-    _QUOTED_CHARS characters, else the first _QUOTED_CHARS - 1 and an ellipsis."""
-    return text if len(text) <= _QUOTED_CHARS else text[:_QUOTED_CHARS - 1] + '\u2026'
-
-
 def _quote(text: str) -> str:
     """`text` clipped, in single quotes."""
-    return f"'{_clip(text)}'"
+    return f"'{clipped(text)}'"
 
 
 # =============================================================================
@@ -227,12 +220,12 @@ class CSVLoadResult:
         defaults, OPTIONAL_FIELDS excepted. The per-row warnings come first, one message
         each, then one message for the unrecognised fields and one for the missing. The
         unrecognised message lists the first `_NAMES_LISTED` names, each cut to
-        `_QUOTED_CHARS` characters, and counts the rest."""
+        `untrusted.NOTE_CHARS` characters, and counts the rest."""
         out: List[str] = list(self.warnings)
         if self.unrecognized_fields:
             n = len(self.unrecognized_fields)
             names = ", ".join(
-                f"{_clip(name)} (line {line})"
+                f"{clipped(name)} (line {line})"
                 for line, name in self.unrecognized_fields[:_NAMES_LISTED])
             if n > _NAMES_LISTED:
                 names += f" and {n - _NAMES_LISTED} more"
@@ -250,6 +243,13 @@ class CSVLoadResult:
 # =============================================================================
 # CSV Handler Class
 # =============================================================================
+
+def fcp_unused(flow_mode: int) -> bool:
+    """Whether a port in `flow_mode` leaves its flow control port unused: Normal (0) and
+    Tx-Controlled (1) do. Its six FCP registers are then written as 0 (save_csv,
+    BusConfig.clear_unused_fcp)."""
+    return flow_mode in (0, 1)
+
 
 class CSVHandler:
     """Handles CSV file I/O for configuration data.
@@ -376,7 +376,7 @@ class CSVHandler:
 
         Raises:
             ValueError: If value is empty or is not a whole number; the message quotes at
-                most `_QUOTED_CHARS` characters of it
+                most `untrusted.NOTE_CHARS` characters of it
         """
         value = value.strip()
         if not value:
@@ -403,7 +403,7 @@ class CSVHandler:
 
         Raises:
             ValueError: If value is empty or is not a finite number; the message quotes at
-                most `_QUOTED_CHARS` characters of it
+                most `untrusted.NOTE_CHARS` characters of it
         """
         value = value.strip()
         if not value:
@@ -420,7 +420,7 @@ class CSVHandler:
 
         Accepts, in any case: true/false, yes/no, 1/0 (the spellings BusConfig and the
         native loader accept). Any other text raises ValueError quoting at most
-        `_QUOTED_CHARS` characters of it.
+        `untrusted.NOTE_CHARS` characters of it.
 
         Args:
             value: String value to parse
@@ -517,6 +517,14 @@ class CSVHandler:
             return CSVHandler.parse_display_fields(value)
 
         raise ValueError(f"Unknown field type: {field_type}")
+
+    @staticmethod
+    def write_cell(value: Any, field_type: FieldType) -> str:
+        """The cell `save_csv` writes for `value`, one `parse_value` reads back as `value`: a
+        BINARY_INT 0 or above in binary (0b), a negative one in decimal."""
+        if field_type == FieldType.BINARY_INT and value >= 0:
+            return bin(value)
+        return str(value)
 
     # =============================================================================
     # Load Method
@@ -637,7 +645,7 @@ class CSVHandler:
                     if past:
                         result.warnings.append(
                             f"Line {line} ({name}): values past {last} are ignored: "
-                            + ", ".join(f"'{_clip(c)}'" for c in past) + ".")
+                            + ", ".join(f"'{clipped(c)}'" for c in past) + ".")
 
                 def row_values(row: List[str], n: int, line: int, name: str,
                                kind: str) -> Optional[List[str]]:
@@ -1084,30 +1092,108 @@ class CSVHandler:
     # =============================================================================
 
     @staticmethod
-    def _fcp_unused(data_port: Any) -> bool:
-        """True when the port's FlowMode, Normal (0) or Tx-Controlled (1), leaves its flow
-        control port unused; save_csv writes its six FCP registers as 0."""
-        return data_port.config.FlowMode_REG in (0, 1)
+    def save_csv_text(interface: Any, viz_config: VizConfig) -> str:
+        """The CSV text `save_csv` writes for `interface` and `viz_config`."""
+        from ..config.constants import SpecialDevices
+        from ..version import app_version
+        with io.StringIO(newline='') as outfile:
+            writer = csv.writer(outfile, delimiter=',', lineterminator='\n')
 
-    @staticmethod
-    def fcp_cleared_on_save(interface: Any) -> List[str]:
-        """The non-zero FCP registers save_csv writes as 0, one entry per data port that
-        holds any, as 'DP<index> (FCP_X_REG=v, ...)'."""
-        out: List[str] = []
-        for dp_index, data_port in enumerate(interface.data_ports):
-            if not CSVHandler._fcp_unused(data_port):
-                continue
-            fcp = interface.flow_control_ports[dp_index].config
-            held = [f"{attr}={getattr(fcp, attr)}"
-                    for csv_field, attr, _t, _e in CSVHandler.DATAPORT_FIELD_MAP
-                    if csv_field in CSVHandler._FCP_CSV_FIELDS and getattr(fcp, attr)]
-            if held:
-                out.append(f"DP{dp_index} ({', '.join(held)})")
-        return out
+            # Stamp the LIVE Studio version (not a hardcoded literal) so saved
+            # files always reflect the running app.
+            writer.writerow(['AppVersion', app_version()])
+
+            # Write interface parameters using field map. The scalar CDS guard/
+            # tail registers are DERIVED from the per-source rows on load and are
+            # not written; the CDS_*_REG_PerSource rows below are the single source of
+            # truth.
+            for csv_field, attr_name, field_type in CSVHandler.INTERFACE_FIELD_MAP:
+                if csv_field in _CDS_SCALAR_FIELDS:
+                    continue
+                value = getattr(interface, attr_name)
+                writer.writerow([csv_field, str(value)])
+
+            # Write interface viz parameters
+            for csv_field, attr_name, field_type in CSVHandler.INTERFACE_VIZ_FIELD_MAP:
+                value = getattr(viz_config, attr_name)
+                writer.writerow([csv_field, str(value)])
+
+            # Per-source CDS rows (Manager + 12 devices): these 13-wide rows carry
+            # the authoritative per-source values, so a converted v2 file shows
+            # every source's CDS setting explicitly. The guard's enable and polarity
+            # rows are written from their own lists.
+            writer.writerow([CDS_GUARD_ENABLE_PER_SOURCE]
+                            + ['1' if e else '0'
+                               for e in interface.CDS_GuardEnable_PerSource])
+            writer.writerow([CDS_GUARD_POLARITY_PER_SOURCE]
+                            + ['1' if p else '0'
+                               for p in interface.CDS_GuardPolarity_PerSource])
+            for csv_field, (attr, *_rest) in _CDS_INT_PER_SOURCE.items():
+                writer.writerow([csv_field]
+                                + [str(int(v)) for v in getattr(interface, attr)])
+
+            # Write device assignment fields (from interface, not dataport)
+            # DeviceNumber_REG
+            device_values = []
+            for dp_index in range(len(interface.data_ports)):
+                device = interface.get_dp_device(dp_index)
+                # If in manager, device number doesn't matter for CSV, write 0
+                if device == SpecialDevices.MANAGER:
+                    device_values.append('0')
+                else:
+                    device_values.append(str(device))
+            writer.writerow([DATA_PORT_DEVICE_NUMBER] + device_values)
+
+            # InManager
+            manager_values = []
+            for dp_index in range(len(interface.data_ports)):
+                is_manager = interface.is_dp_in_manager(dp_index)
+                manager_values.append(str(is_manager))
+            writer.writerow([DATA_PORT_IN_MANAGER] + manager_values)
+
+            # Write data port parameters using field mapping.
+            # C15: when FlowMode is Normal (0) or Tx-Controlled (1) the FCP is
+            # not in use, so emit 0/False for all six FCP_* fields regardless
+            # of the config value.
+            for csv_field, attr_name, field_type, _ in CSVHandler.DATAPORT_FIELD_MAP:
+                values = []
+                is_fcp_field = csv_field in CSVHandler._FCP_CSV_FIELDS
+                for dp_index, data_port in enumerate(interface.data_ports):
+                    if is_fcp_field and fcp_unused(data_port.config.FlowMode_REG):
+                        # FCP disabled for this DP: force zero/False on the wire.
+                        value = False if field_type == FieldType.BOOL else 0
+                    else:
+                        source_config = (
+                            interface.flow_control_ports[dp_index].config
+                            if is_fcp_field
+                            else data_port.config
+                        )
+                        value = getattr(source_config, attr_name)
+                    values.append(CSVHandler.write_cell(value, field_type))
+                writer.writerow([csv_field] + values)
+
+            # Write data port viz parameters
+            for csv_field, attr_name, field_type in CSVHandler.DATAPORT_VIZ_FIELD_MAP:
+                values = []
+                for dp_index in range(len(viz_config.data_ports)):
+                    value = getattr(viz_config.data_ports[dp_index], attr_name)
+                    # Format based on field type
+                    if field_type == FieldType.DISPLAY_FIELDS:
+                        values.append(CSVHandler.display_fields_to_str(value))
+                    elif csv_field == DATA_PORT_NUMBER and value < 0:
+                        # Resolve the unset sentinel to the column index so the
+                        # analyzer/converter always read a concrete DP number.
+                        values.append(str(dp_index))
+                    else:
+                        values.append(str(value))
+                writer.writerow([csv_field] + values)
+
+            return outfile.getvalue()
 
     @staticmethod
     def save_csv(filename: str, interface: Any, viz_config: VizConfig) -> None:
-        """Save configuration to CSV file.
+        """Save configuration to CSV file (`save_csv_text`), built whole and moved onto the
+        target once complete, so a failed write leaves an existing file as it was.
 
         Args:
             filename: Path to CSV file to create
@@ -1117,110 +1203,10 @@ class CSVHandler:
         Raises:
             OSError: If file cannot be written
         """
-        from ..config.constants import SpecialDevices
-        from ..version import app_version
         logger = logging.getLogger('swi3s_visualizer.io')
         try:
-            # The text is built whole and moved onto the target once complete, so a failed
-            # write leaves an existing file as it was.
-            with io.StringIO(newline='') as outfile:
-                writer = csv.writer(outfile, delimiter=',', lineterminator='\n')
-
-                # Stamp the LIVE Studio version (not a hardcoded literal) so saved
-                # files always reflect the running app.
-                writer.writerow(['AppVersion', app_version()])
-
-                # Write interface parameters using field map. The scalar CDS guard/
-                # tail registers are DERIVED from the per-source rows on load and are
-                # not written; the CDS_*_REG_PerSource rows below are the single source of
-                # truth.
-                for csv_field, attr_name, field_type in CSVHandler.INTERFACE_FIELD_MAP:
-                    if csv_field in _CDS_SCALAR_FIELDS:
-                        continue
-                    value = getattr(interface, attr_name)
-                    writer.writerow([csv_field, str(value)])
-
-                # Write interface viz parameters
-                for csv_field, attr_name, field_type in CSVHandler.INTERFACE_VIZ_FIELD_MAP:
-                    value = getattr(viz_config, attr_name)
-                    writer.writerow([csv_field, str(value)])
-
-                # Per-source CDS rows (Manager + 12 devices): these 13-wide rows carry
-                # the authoritative per-source values, so a converted v2 file shows
-                # every source's CDS setting explicitly. The guard's enable and polarity
-                # rows are written from their own lists.
-                writer.writerow([CDS_GUARD_ENABLE_PER_SOURCE]
-                                + ['1' if e else '0'
-                                   for e in interface.CDS_GuardEnable_PerSource])
-                writer.writerow([CDS_GUARD_POLARITY_PER_SOURCE]
-                                + ['1' if p else '0'
-                                   for p in interface.CDS_GuardPolarity_PerSource])
-                for csv_field, (attr, *_rest) in _CDS_INT_PER_SOURCE.items():
-                    writer.writerow([csv_field]
-                                    + [str(int(v)) for v in getattr(interface, attr)])
-
-                # Write device assignment fields (from interface, not dataport)
-                # DeviceNumber_REG
-                device_values = []
-                for dp_index in range(len(interface.data_ports)):
-                    device = interface.get_dp_device(dp_index)
-                    # If in manager, device number doesn't matter for CSV, write 0
-                    if device == SpecialDevices.MANAGER:
-                        device_values.append('0')
-                    else:
-                        device_values.append(str(device))
-                writer.writerow([DATA_PORT_DEVICE_NUMBER] + device_values)
-
-                # InManager
-                manager_values = []
-                for dp_index in range(len(interface.data_ports)):
-                    is_manager = interface.is_dp_in_manager(dp_index)
-                    manager_values.append(str(is_manager))
-                writer.writerow([DATA_PORT_IN_MANAGER] + manager_values)
-
-                # Write data port parameters using field mapping.
-                # C15: when FlowMode is Normal (0) or Tx-Controlled (1) the FCP is
-                # not in use, so emit 0/False for all six FCP_* fields regardless
-                # of the config value; fcp_cleared_on_save lists the values cleared.
-                for csv_field, attr_name, field_type, _ in CSVHandler.DATAPORT_FIELD_MAP:
-                    values = []
-                    is_fcp_field = csv_field in CSVHandler._FCP_CSV_FIELDS
-                    for dp_index, data_port in enumerate(interface.data_ports):
-                        if is_fcp_field and CSVHandler._fcp_unused(data_port):
-                            # FCP disabled for this DP: force zero/False on the wire.
-                            value = False if field_type == FieldType.BOOL else 0
-                        else:
-                            source_config = (
-                                interface.flow_control_ports[dp_index].config
-                                if is_fcp_field
-                                else data_port.config
-                            )
-                            value = getattr(source_config, attr_name)
-                        # Format based on field type
-                        if field_type == FieldType.BINARY_INT:
-                            values.append(bin(value))
-                        else:
-                            values.append(str(value))
-                    writer.writerow([csv_field] + values)
-
-                # Write data port viz parameters
-                for csv_field, attr_name, field_type in CSVHandler.DATAPORT_VIZ_FIELD_MAP:
-                    values = []
-                    for dp_index in range(len(viz_config.data_ports)):
-                        value = getattr(viz_config.data_ports[dp_index], attr_name)
-                        # Format based on field type
-                        if field_type == FieldType.DISPLAY_FIELDS:
-                            values.append(CSVHandler.display_fields_to_str(value))
-                        elif csv_field == DATA_PORT_NUMBER and value < 0:
-                            # Resolve the unset sentinel to the column index so the
-                            # analyzer/converter always read a concrete DP number.
-                            values.append(str(dp_index))
-                        else:
-                            values.append(str(value))
-                    writer.writerow([csv_field] + values)
-
-                _write_text_whole(filename, outfile.getvalue(), newline='')
-
+            _write_text_whole(filename, CSVHandler.save_csv_text(interface, viz_config),
+                              newline='')
             logger.info(f'Successfully saved CSV file: {filename}')
         except (OSError, IOError) as e:
             logger.error(f'Failed to write CSV file {filename}: {e}')

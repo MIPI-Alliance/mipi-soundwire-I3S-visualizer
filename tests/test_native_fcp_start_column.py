@@ -25,6 +25,7 @@ import os
 
 import pytest
 import swi3score
+from config_text import text_of
 from test_native_decoder_run import _sine
 
 _FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
@@ -34,10 +35,10 @@ _COLUMNS = 16
 _DRQ_DEVICES = (2, 3)            # RX_CONTROLLED, ASYNC
 
 
-def _decode(levels, csv=None):
-    st = swi3score.DecoderSettings()
+def _decode(levels, csv=None, *, cold):
+    st = swi3score.DecoderSettings(starts_at_cold_start=cold)
     if csv:
-        st.config_csv_path = csv
+        st.config_text = text_of(csv)
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, _SAMPLES_PER_UI), st)
     dec.run()
     return dec
@@ -53,7 +54,7 @@ def _drq_to_sample_end(dec):
 @pytest.fixture(scope="module")
 def flow_levels():
     levels = swi3score.make_demo_levels_flow_control(120)
-    ref = _decode(levels)
+    ref = _decode(levels, cold=True)
     assert ref.segments()[-1]["column_count"] == _COLUMNS
     assert ref.flow_control_stats()["fails"] == 0
     return levels, ref
@@ -65,7 +66,7 @@ def test_csv_decode_from_mid_row_keeps_drq_column(flow_levels, offset):
     want = set(_drq_to_sample_end(ref))
     assert want, "the reference decode carries no DRQ-gated samples"
     start = ref.segments()[-1]["start_ui"] + 64 * _COLUMNS + offset
-    got = _drq_to_sample_end(_decode(levels[start:], _CSV))
+    got = _drq_to_sample_end(_decode(levels[start:], _CSV, cold=False))
     assert got, f"offset {offset}: no DRQ-gated samples decoded"
     assert set(got) <= want, (
         f"offset {offset}: DRQ-to-sample distances {dict(got)}, wire decode {sorted(want)}")
@@ -79,7 +80,7 @@ def _move_decode(dscr, h_start, offset, delay=0, scrambled=False, bit_width=0, s
     levels = swi3score.make_fcp_move_levels(96, dscr, h_start, offset, delay, scrambled,
                                             bit_width, skipping_numerator=skipping[0],
                                             skipping_denominator=skipping[1])
-    st = swi3score.DecoderSettings()
+    st = swi3score.DecoderSettings(starts_at_cold_start=True)
     for k, v in settings.items():
         setattr(st, k, v)
     dec = swi3score.Decoder(swi3score.MemorySampleSource(levels, 98_304_000, _SAMPLES_PER_UI), st)
@@ -143,11 +144,15 @@ def test_a_drq_in_the_last_ui_of_an_interval_follows_that_intervals_skip(dscr):
     assert {(k % 2, ui) for k, ui in read} == {(0, _INTERVAL_UIS - 1)}, sorted(read)[:8]
 
 
-@pytest.mark.parametrize("args", [(1, 0), (2, 2), (-1, 2), (1, 5)])
-def test_a_skipping_ratio_outside_the_fixtures_range_raises(args):
+@pytest.mark.parametrize("args,message", [
+    ((1, 0), "skipping_denominator 0 is outside 1..4095"),
+    ((2, 2), "skipping_numerator be below it"),
+    ((-1, 2), "skipping_numerator -1 is outside 0..4094"),
+    ((1, 5), "skipping_denominator must divide intervals_per_phase")])
+def test_a_skipping_ratio_outside_the_fixtures_range_raises(args, message):
     """The denominator is 1..4095 and divides the 96 intervals per phase, the numerator below
     the denominator."""
-    with pytest.raises(ValueError, match="skipping_denominator must be"):
+    with pytest.raises(ValueError, match=message):
         swi3score.make_fcp_move_levels(96, skipping_numerator=args[0],
                                        skipping_denominator=args[1])
 
@@ -161,7 +166,7 @@ def test_a_scrambled_port_descrambles_its_tx_present(dscr):
     audio = sorted(dec.audio(), key=lambda a: a["index"])
     assert len(audio) > 96
     assert [a["value"] for a in audio] == [_sine(0, i, 15) for i in range(len(audio))]
-    raw, _ = _move_decode(dscr, 13, 12, scrambled=True, scrambler_overrides=[(0, 0, False)])
+    raw, _ = _move_decode(dscr, 13, 12, scrambled=True, scrambler_overrides=[(0, 0, 0)])
     assert raw.flow_control_stats()["fails"] > 0, "test premise: TX_PRESENT is scrambled"
 
 
@@ -177,6 +182,7 @@ def test_a_drq_reaching_into_the_data_window_raises(h_start, bit_width):
 
 @pytest.mark.parametrize("intervals", [1, 64])
 def test_a_count_too_small_for_the_setup_reports_the_count_passed(intervals):
-    with pytest.raises(ValueError, match=f"intervals_per_phase {intervals} leaves no room"):
+    with pytest.raises(ValueError,
+                       match=f"intervals_per_phase {intervals} (is outside|leaves no room)"):
         swi3score.make_fcp_move_levels(intervals)
     assert swi3score.make_fcp_move_levels(65)

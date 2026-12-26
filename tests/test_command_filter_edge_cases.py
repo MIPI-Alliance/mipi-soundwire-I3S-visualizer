@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 from swi3s_studio.ui.command_table import (
     AllLinksCommandModel,
     CommandTableModel,
-    eval_filter,
+    compile_filter,
     parse_filter,
 )
 
@@ -18,7 +18,7 @@ pytestmark = pytest.mark.gui
 
 
 def _match(query, hay):
-    return eval_filter(parse_filter(query), hay)
+    return compile_filter(parse_filter(query))(hay)
 
 
 def test_an_operator_with_a_missing_operand_leaves_the_other_side_alone():

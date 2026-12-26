@@ -16,7 +16,7 @@ import tempfile
 import pytest
 
 from swi3s_studio.model import viz_engine
-from swi3s_studio.model.bus_config import BusConfig
+from swi3s_studio.model.bus_config import BusConfig, Device, Manager
 
 pytestmark = pytest.mark.gui
 
@@ -40,7 +40,7 @@ def _smart_amp_cfg() -> BusConfig:
     for slot, (dev, num, name) in enumerate(_PORTS):
         dp = cfg.dataports[slot]
         dp.enabled = True
-        dp.device_number = dev
+        dp.device = Manager() if dev == -1 else Device(dev)
         dp.dp_number = num
         dp.name = name
         dp.port_direction = (slot % 2 == 0)      # alternate sink/source

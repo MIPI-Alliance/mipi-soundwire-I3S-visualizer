@@ -25,8 +25,9 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from config_text import text_of
 
-from swi3s_studio.model.bus_config import BusConfig
+from swi3s_studio.model.bus_config import BusConfig, Device
 from swi3s_studio.model.grid_slots import GridSlot
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +39,7 @@ def _cfg(port_mode: int) -> BusConfig:
     cfg = BusConfig(num_columns=6, row_rate_khz=3072.0)
     dp = cfg.dataports[0]
     dp.enabled = True
-    dp.device_number = 0
+    dp.device = Device(0)
     dp.port_direction = False
     dp.port_mode = port_mode
     dp.enable_ch = 0b11
@@ -53,7 +54,7 @@ def _cfg(port_mode: int) -> BusConfig:
 def _native_cells(port_mode: int) -> list:
     import swi3score
     with tempfile.TemporaryDirectory() as d:
-        return swi3score.grid_from_csv(_cfg(port_mode).to_csv_file(os.path.join(d, "c.csv")), 4)
+        return swi3score.grid_from_config(text_of(_cfg(port_mode).to_csv_file(os.path.join(d, "c.csv"))), 4)
 
 
 def _swviz_cells(port_mode: int) -> list:
@@ -132,7 +133,7 @@ def test_test_mode_mismatch_compares_the_forced_bit(source_mode, sink_mode, mism
     cfg = _cfg(source_mode)
     sink = cfg.dataports[1]
     sink.enabled = True
-    sink.device_number = 1
+    sink.device = Device(1)
     sink.port_direction = True
     sink.port_mode = sink_mode
     sink.enable_ch = 0b11

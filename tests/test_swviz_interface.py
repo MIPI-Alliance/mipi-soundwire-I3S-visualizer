@@ -12,6 +12,7 @@ config is written into, port-to-device assignment, and the PHY3 Row layout.
 * In PHY3 mode S1 is Column 0, then S1's tail, then its handover, then the CDS.
 """
 import pytest
+from config_text import text_of
 
 from swi3s_studio.swviz.config.constants import SpecialDevices
 from swi3s_studio.swviz.models.interface import Interface
@@ -73,7 +74,7 @@ def test_the_row_rate_limits_are_the_config_csv_readers(tmp_path):
         lines = path.read_text(encoding="utf-8").splitlines()
         lines = [f"RowRate,{rate}" if ln.startswith("RowRate,") else ln for ln in lines]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return [w for w in swi3score.csv_warnings(str(path)) if "RowRate" in w]
+        return [w for w in swi3score.read_config(text_of(str(path))).warnings if "RowRate" in w]
 
     low, high = Interface.MIN_ROW_RATE, Interface.MAX_ROW_RATE
     assert warnings_for(low) == [] and warnings_for(high) == []
